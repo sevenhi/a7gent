@@ -54,6 +54,8 @@ pub struct CodexExecExecutor {
     pub codex_bin: String,
     /// 模型与推理档位可选。
     pub model: Option<String>,
+    /// 上游上下文预算。
+    pub budget: crate::executor::ContextBudget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,7 @@ impl CodexExecExecutor {
             checks: Vec::new(),
             codex_bin: "codex".to_string(),
             model: None,
+            budget: crate::executor::ContextBudget::default(),
         }
     }
 
@@ -104,15 +107,12 @@ impl CodexExecExecutor {
             p.push_str(
                 "你在一支多 Agent 团队里，下面是上游同事已完成的产出，必须基于它继续工作：\n",
             );
-            for item in upstream {
-                p.push_str(&format!(
-                    "\n## 来自「{}」（{}）\n",
-                    item.task_title, item.role
-                ));
-                for (kind, content) in &item.artifacts {
-                    let trimmed: String = content.chars().take(4000).collect();
-                    p.push_str(&format!("### {kind}\n{trimmed}\n"));
-                }
+            let (rendered, truncated) = crate::executor::render_upstream(upstream, self.budget);
+            p.push_str(&rendered);
+            if truncated {
+                p.push_str(
+                    "\n（注：上游内容为控制上下文长度已部分截断，需要细节时请自行读取相关文件。）\n",
+                );
             }
             p.push_str("\n---\n\n");
         }
@@ -437,15 +437,33 @@ mod tests {
         };
 
         assert!(!sink.events.is_empty(), "必须产生过程事件");
+        // Agent 每次选用的命令不同（cat / find / git / ls），不能断言某一种具体动作。
+        // 真正该断言的是：动作被语义化了，而不是全落在 Other。
+        let specific = sink
+            .events
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    e.activity,
+                    Activity::Reading
+                        | Activity::RunningCommand
+                        | Activity::Editing
+                        | Activity::Responding
+                        | Activity::CallingTool
+                )
+            })
+            .count();
         assert!(
-            sink.events
-                .iter()
-                .any(|(_, e)| e.activity == Activity::Reading),
-            "应能识别出读取动作: {:?}",
+            specific > 0,
+            "应至少识别出一个具体动作: {:?}",
             sink.events
                 .iter()
                 .map(|(_, e)| e.activity)
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            sink.events.iter().all(|(_, e)| !e.summary.is_empty()),
+            "每条事件都应有非空的人读摘要"
         );
         assert!(
             sink.raw.iter().any(|l| l.contains("thread.started")),

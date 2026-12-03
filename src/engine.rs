@@ -43,6 +43,13 @@ impl From<rusqlite::Error> for EngineError {
     }
 }
 
+/// 存储层的可恢复错误（损坏、schema 不匹配）转成引擎错误，保留原因。
+impl From<crate::store::StoreError> for EngineError {
+    fn from(e: crate::store::StoreError) -> Self {
+        EngineError::Store(e.to_string())
+    }
+}
+
 pub struct Engine<'a> {
     store: &'a mut Store,
     run_id: RunId,
@@ -119,6 +126,188 @@ impl<'a> Engine<'a> {
     }
 
     /// 带过程事件的推进：执行器上报的每条事件都会写进时间线。
+    /// 并行推进一轮：并行计算，串行落盘。
+    ///
+    /// 为什么不直接共享 `Store`：`rusqlite::Connection` 不是 `Sync`。
+    /// 因此每个任务在线程内独立执行并缓冲事件，join 后按计划顺序串行写库，
+    /// 保证事件顺序确定、可测试。
+    pub fn step_parallel(
+        &mut self,
+        factory: &(dyn crate::executor::ExecutorFactory + Sync),
+        sink: &mut dyn crate::runtime::ProcessSink,
+        max_threads: usize,
+    ) -> Result<StepReport, EngineError> {
+        use std::sync::mpsc;
+
+        let mut report = self.empty_report();
+        self.ensure_running(&mut report)?;
+
+        let states = self.store.task_states(self.run_id)?;
+        for id in scheduler::tasks_to_skip(&self.plan, &states) {
+            self.transition_task(id, TaskState::Skipped, "上游任务失败", &mut report)?;
+            report.skipped.push(id);
+        }
+
+        let states = self.store.task_states(self.run_id)?;
+        let ready = scheduler::ready_tasks(
+            &self.plan,
+            &ScheduleInput {
+                states,
+                running: Vec::new(),
+            },
+        );
+        if ready.is_empty() {
+            self.update_run_state(&mut report)?;
+            return Ok(report);
+        }
+
+        // 先把它们全部标记为 Ready/Running，再并行执行。
+        let mut jobs = Vec::new();
+        for id in ready {
+            let task = self
+                .plan
+                .task(id)
+                .expect("scheduler returns ids from plan")
+                .clone();
+            let upstream = self.upstream_inputs(&task)?;
+            self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
+            self.transition_task(id, TaskState::Running, "派发", &mut report)?;
+            report.started.push(id);
+            jobs.push((id, task, upstream));
+        }
+
+        // 每个任务一个线程；用信号量限制同时在跑的数量。
+        // 注意：不能"拿到许可就执行整个任务"，那样等于串行。
+        // 这里用 mpsc 收集结果，许可在 join 前释放。
+        let (tx, rx) = mpsc::channel();
+        let permits = std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1)));
+
+        for (id, task, upstream) in jobs {
+            let tx = tx.clone();
+            let permits = permits.clone();
+            let exec = factory.create();
+            std::thread::Builder::new()
+                .name(format!("a7-task-{id}"))
+                .spawn(move || {
+                    // 等待一个空闲槽位。
+                    loop {
+                        {
+                            let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
+                            if *p > 0 {
+                                *p -= 1;
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    let mut exec = exec;
+                    let mut buf = crate::runtime::CollectingSink::default();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        exec.execute_task(&task, &upstream, &mut buf)
+                    }));
+                    let payload = match result {
+                        Ok(Ok(outcome)) => Ok((outcome, buf.events)),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("任务执行 panic".to_string()),
+                    };
+                    // 先释放槽位，再回传结果。
+                    {
+                        let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
+                        *p += 1;
+                    }
+                    let _ = tx.send((id, payload));
+                })
+                .map_err(|e| EngineError::Store(format!("无法创建执行线程: {e}")))?;
+        }
+        drop(tx);
+
+        let mut results: std::collections::BTreeMap<TaskId, Result<_, String>> =
+            std::collections::BTreeMap::new();
+        for (id, payload) in rx {
+            results.insert(id, payload);
+        }
+
+        // 串行落盘：按计划顺序处理，保证事件顺序确定。
+        for task in self.plan.tasks.clone() {
+            let Some(payload) = results.remove(&task.id) else {
+                continue;
+            };
+            match payload {
+                Ok((outcome, events)) => {
+                    let mut merged = self.store.evidence(self.run_id, task.id)?;
+                    merged.merge_agent(&outcome.evidence);
+                    self.store.save_evidence(self.run_id, task.id, &merged)?;
+
+                    for (_tid, ev) in &events {
+                        sink.on_event(task.id, ev);
+                        self.store.append_event(
+                            self.run_id,
+                            Some(task.id),
+                            "agent",
+                            "task.activity",
+                            serde_json::json!({
+                                "seq": ev.seq,
+                                "activity": ev.activity,
+                                "summary": ev.summary,
+                                "detail": ev.detail,
+                            }),
+                            (self.clock)(),
+                        )?;
+                    }
+                    self.store.append_event(
+                        self.run_id,
+                        Some(task.id),
+                        "executor",
+                        "task.self_report",
+                        serde_json::json!({ "text": outcome.self_report }),
+                        (self.clock)(),
+                    )?;
+
+                    match gate::evaluate(&task.gates, &merged) {
+                        Ok(()) => {
+                            self.transition_task(
+                                task.id,
+                                TaskState::Succeeded,
+                                "门禁通过",
+                                &mut report,
+                            )?;
+                            report.succeeded.push(task.id);
+                        }
+                        Err(failures) => {
+                            let only_human = failures.len() == 1 && failures[0].gate == "human";
+                            if only_human {
+                                self.transition_task(
+                                    task.id,
+                                    TaskState::AwaitingInput,
+                                    "等待用户确认",
+                                    &mut report,
+                                )?;
+                                report.awaiting_human.push(task.id);
+                                self.set_run_state(RunState::Blocked, &mut report)?;
+                            } else {
+                                let reason = failures
+                                    .iter()
+                                    .map(|f| f.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("; ");
+                                self.attempt_or_fail(task.id, &mut report)?;
+                                report.failed.push((task.id, reason));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.attempt_or_fail(task.id, &mut report)?;
+                    report.failed.push((task.id, e));
+                }
+            }
+        }
+
+        // 事件回放给 sink，顺序与落盘一致。
+        self.update_run_state(&mut report)?;
+        Ok(report)
+    }
+
     pub fn step_with_sink(
         &mut self,
         exec: &mut dyn Executor,
@@ -281,6 +470,155 @@ impl<'a> Engine<'a> {
         )?;
         self.set_run_state(RunState::Ready, &mut report)?;
         Ok(())
+    }
+
+    /// 取消整次运行：所有非终态任务 → Cancelled，Run → Cancelled。
+    ///
+    /// 幂等：已终态再取消返回 Ok，不重复写事件。
+    pub fn cancel(&mut self, reason: &str) -> Result<(), EngineError> {
+        let mut report = self.empty_report();
+
+        let current = self
+            .store
+            .run_state(self.run_id)?
+            .unwrap_or(RunState::Draft);
+        if current == RunState::Cancelled {
+            return Ok(());
+        }
+        if current.is_terminal() {
+            return Err(EngineError::Store(format!(
+                "Run 已结束（{current:?}），无法取消"
+            )));
+        }
+
+        // 先收任务，再收 Run：顺序保证收敛后不存在"Run 已取消但任务还在跑"。
+        let states = self.store.task_states(self.run_id)?;
+        for (id, state) in states {
+            if state.is_terminal() {
+                continue;
+            }
+            if !state.can_transition_to(TaskState::Cancelled) {
+                // 白名单若有缺口，明确报错而不是静默跳过。
+                return Err(EngineError::Store(format!(
+                    "任务 {id} 处于 {state:?}，缺少到 Cancelled 的迁移"
+                )));
+            }
+            self.transition_task(id, TaskState::Cancelled, reason, &mut report)?;
+        }
+
+        self.set_run_state(RunState::Cancelled, &mut report)?;
+        self.store.append_event(
+            self.run_id,
+            None,
+            "user",
+            "run.cancelled",
+            serde_json::json!({ "reason": reason }),
+            (self.clock)(),
+        )?;
+        Ok(())
+    }
+
+    /// 暂停：只在 Running 且没有任务正在执行时允许。
+    pub fn pause(&mut self) -> Result<(), EngineError> {
+        let mut report = self.empty_report();
+
+        let current = self
+            .store
+            .run_state(self.run_id)?
+            .unwrap_or(RunState::Draft);
+        if current != RunState::Running {
+            return Err(EngineError::Store(format!(
+                "只有 Running 才能暂停（当前 {current:?}）"
+            )));
+        }
+        // 不允许"暂停了但任务还在跑"。
+        if let Some((id, _)) = self
+            .store
+            .task_states(self.run_id)?
+            .into_iter()
+            .find(|(_, s)| *s == TaskState::Running)
+        {
+            return Err(EngineError::Store(format!(
+                "任务 {id} 仍在执行，不能暂停；请等待本轮结束"
+            )));
+        }
+
+        self.set_run_state(RunState::Paused, &mut report)?;
+        self.store.append_event(
+            self.run_id,
+            None,
+            "user",
+            "run.paused",
+            serde_json::json!({}),
+            (self.clock)(),
+        )?;
+        Ok(())
+    }
+
+    /// 继续：Paused → Running。
+    pub fn resume(&mut self) -> Result<(), EngineError> {
+        let mut report = self.empty_report();
+        let current = self
+            .store
+            .run_state(self.run_id)?
+            .unwrap_or(RunState::Draft);
+        if current != RunState::Paused {
+            return Err(EngineError::Store(format!(
+                "只有 Paused 才能继续（当前 {current:?}）"
+            )));
+        }
+        self.set_run_state(RunState::Running, &mut report)?;
+        self.store.append_event(
+            self.run_id,
+            None,
+            "user",
+            "run.resumed",
+            serde_json::json!({}),
+            (self.clock)(),
+        )?;
+        Ok(())
+    }
+
+    /// 仅供测试：把任务直接置为某个状态，用于构造"执行中"的场景。
+    #[doc(hidden)]
+    pub fn set_task_state_stub(
+        &mut self,
+        task_id: TaskId,
+        state: TaskState,
+    ) -> Result<(), EngineError> {
+        self.store
+            .transition_task_atomic_stub(self.run_id, task_id, state)?;
+        Ok(())
+    }
+
+    /// 仅供测试：直接设定 Run 状态，用于构造"任务执行中"的场景。
+    #[doc(hidden)]
+    pub fn set_run_state_stub(&mut self, state: RunState) -> Result<(), EngineError> {
+        let mut report = self.empty_report();
+        self.set_run_state(state, &mut report)
+    }
+
+    /// 当前等待人工确认的任务，供调用方决定放行哪些。
+    pub fn awaiting_tasks(&self) -> Result<Vec<TaskId>, EngineError> {
+        Ok(self
+            .store
+            .task_states(self.run_id)?
+            .into_iter()
+            .filter(|(_, s)| *s == TaskState::AwaitingInput)
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    fn empty_report(&self) -> StepReport {
+        StepReport {
+            started: vec![],
+            succeeded: vec![],
+            failed: vec![],
+            skipped: vec![],
+            awaiting_human: vec![],
+            run_state: RunState::Draft,
+            events: vec![],
+        }
     }
 
     /// 放行一个人工门禁任务，并继续推进。

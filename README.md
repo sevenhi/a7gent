@@ -1,6 +1,6 @@
 # a7gent
 
-流程驱动的多 Agent 工作台。**当前 v0.2**：编排核心 + 真实 Codex 执行 + 结构化过程事件。
+流程驱动的多 Agent 工作台。**当前 v0.3**：可恢复编排内核 + 取消/暂停 + 真实并行 + 受控上下文 + 双 Agent 运行时 + 可订阅事件流。
 
 ## 现在能做什么
 
@@ -8,9 +8,19 @@
 # 演示模式：用脚本化证据验证调度与门禁链路
 cargo run -- run bug-fix "修复滚动抖动" --approve
 
-# 真实模式：驱动真实 Codex 执行，实时打印它正在做什么
+# 真实模式：驱动真实 Agent 执行，实时打印它正在做什么
 cargo run -- run investigation "说明 lib.rs 做什么" --real --cwd /path/to/repo --approve
+cargo run -- run investigation "说明 lib.rs 做什么" --claude --cwd /path/to/repo --approve
+
+# 事件流：供 UI 订阅
+cargo run -- serve --bind 127.0.0.1:7777 --db ./a7gent.db
+#   GET /health
+#   GET /runs
+#   GET /runs/{id}/snapshot
+#   GET /runs/{id}/events?after=<seq>   (SSE)
 ```
+
+用 `--db` 让 `run` 持久化，`serve` 才能读到同一份数据。
 
 真实模式输出示例（每一步都是人能读懂的一句话，不是原始 JSON）：
 
@@ -62,11 +72,18 @@ Runtime    在哪台设备执行         ← 可替换边界（v0.1 尚未实现
 | 下游必须收到上游产物 | `src/engine.rs` | `tests/acceptance.rs` |
 | 只读任务强制只读沙箱 | `src/runtime/codex_exec.rs` | 单元测试 |
 | 过程事件不丢未知类型 | `src/runtime/codex.rs` | 录制回放测试 |
+| 存储损坏返回错误而非 panic | `src/store.rs` | `store::robustness_tests` |
+| 取消后无 Running 残留 | `src/engine.rs` | `tests/acceptance.rs` |
+| 有任务在跑时不能暂停 | `src/engine.rs` | `tests/acceptance.rs` |
+| 并行下事件顺序确定 | `src/engine.rs` | `tests/acceptance.rs` |
+| 上下文超出预算显式截断 | `src/executor.rs` | `executor::budget_tests` |
+| 内部机制事件不进用户视图 | `src/runtime/claude.rs` | 单元测试 |
+| SSE 补历史并发送终止事件 | `src/server.rs` | `tests/server.rs` |
 
 ## 开发
 
 ```bash
-cargo test          # 64 单元 + 21 端到端
+cargo test          # 85 单元 + 34 端到端
 cargo clippy --all-targets
 cargo fmt --check
 ```
@@ -88,10 +105,21 @@ ProcessEvent { seq, activity, summary, detail }
 
 事件形状来自**真实运行录制的 fixture**（`tests/fixtures/`），不是从文档猜的。
 
+## 已实现的过程可视化
+
+四种 Agent 方言差异全部收敛在 parser 内，`ProcessEvent` 不变：
+
+| 运行时 | 解析器 | 事件来源 |
+|---|---|---|
+| Codex | `runtime::codex` | 真实录制 fixture |
+| Claude Code | `runtime::claude` | 真实录制 fixture |
+
+噪声处理：`thinking_tokens` 按 500 token 聚合，钩子/权限检查/进度等内部事件静默，
+但仍保留在原始行日志里可查。
+
 ## 下一步（未实现）
 
-1. 更多 Runtime：Claude Code `stream-json`、ACP 通用适配。
-2. 事件流对外暴露（WebSocket + snapshot/sequence），供 UI 订阅。
+1. 通用 ACP 适配，减少每种 CLI 单独写 parser。
+2. 前端 UI：直接消费 `snapshot` + `events`。
 3. 设备（Fleet）与 Provider 生命周期管理。
 4. Workflow 规划器：由目标生成 Plan，而不是只从固定模板取。
-5. 并行执行：当前 `step` 是同步串行的，`max_parallel` 只在调度计算层面生效。

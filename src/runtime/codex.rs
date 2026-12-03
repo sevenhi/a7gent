@@ -184,6 +184,11 @@ pub fn classify_command(command: &str) -> Activity {
     }
 }
 
+/// 供其他方言复用：命令 → 活动分类。
+pub fn classify_command_for_claude(command: &str) -> Activity {
+    classify_command(command)
+}
+
 fn first_line(text: &str, max_chars: usize) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     if line.chars().count() <= max_chars {

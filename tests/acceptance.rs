@@ -2,7 +2,7 @@
 //!
 //! 这些测试只走公开 API，模拟外部调用方（CLI / 未来的 HTTP 层）。
 
-use a7gent::domain::{Access, CheckPhase, RunId, RunState, TaskState, Verdict};
+use a7gent::domain::{Access, CheckPhase, RunId, RunState, TaskId, TaskState, Verdict};
 use a7gent::engine::{drive, Engine, EngineError};
 use a7gent::executor::{outcome, Executor, ScriptedExecutor};
 use a7gent::plan::{Gate, Plan, TaskSpec};
@@ -757,4 +757,283 @@ fn downstream_receives_upstream_artifacts() {
     assert_eq!(second_upstream[0].role, "investigator");
     assert_eq!(second_upstream[0].artifacts.len(), 1);
     assert_eq!(second_upstream[0].artifacts[0].0, "report");
+}
+
+// ---------- 阶段 B：取消与暂停 ----------
+
+/// B4-1：取消后没有 Running 残留，所有任务终态。
+#[test]
+fn b1_cancel_leaves_no_running_task() {
+    let plan = workflow::bug_fix("x");
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let mut exec = demo_for(&plan);
+        engine.step(&mut exec).unwrap();
+
+        engine.cancel("用户中止").unwrap();
+    }
+
+    assert_eq!(store.run_state(run).unwrap(), Some(RunState::Cancelled));
+    let states = store.task_states(run).unwrap();
+    assert!(
+        states.iter().all(|(_, s)| s.is_terminal()),
+        "取消后仍有非终态任务: {states:?}"
+    );
+    assert!(
+        !states.iter().any(|(_, s)| *s == TaskState::Running),
+        "取消后不应有 Running"
+    );
+}
+
+/// B4-2：任务正在执行时 pause 必须失败，且不改变状态。
+#[test]
+fn b2_pause_rejected_while_task_running() {
+    let plan = workflow::investigation("x");
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    engine.approve_plan().unwrap();
+
+    let task = plan.tasks[0].id;
+    engine
+        .set_task_state_stub(task, TaskState::Running)
+        .unwrap();
+    engine.set_run_state_stub(RunState::Running).unwrap();
+
+    let err = engine.pause().expect_err("有任务在跑时不能暂停");
+    assert!(err.to_string().contains("仍在执行"), "{err}");
+    assert_eq!(
+        engine.run_state().unwrap(),
+        Some(RunState::Running),
+        "失败的 pause 不得改变状态"
+    );
+}
+
+/// B4-3：空闲时 pause → resume 能继续完成。
+#[test]
+fn b3_pause_then_resume_completes() {
+    let plan = workflow::investigation("x");
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    let mut exec = demo_for(&plan);
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine.step(&mut exec).unwrap();
+        engine.pause().unwrap();
+        assert_eq!(engine.run_state().unwrap(), Some(RunState::Paused));
+        engine.resume().unwrap();
+        assert_eq!(engine.run_state().unwrap(), Some(RunState::Running));
+        drive(&mut engine, &mut exec, 8).unwrap();
+        engine.approve(plan.tasks[1].id).unwrap();
+        engine.accept().unwrap();
+    }
+    assert_eq!(store.run_state(run).unwrap(), Some(RunState::Accepted));
+}
+
+/// B4-4：重复取消不产生重复事件。
+#[test]
+fn b4_cancel_is_idempotent() {
+    let plan = workflow::investigation("x");
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine.cancel("第一次").unwrap();
+        engine.cancel("第二次").unwrap();
+    }
+
+    let cancelled = store
+        .events(run)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "run.cancelled")
+        .count();
+    assert_eq!(cancelled, 1, "取消事件应只写一次");
+}
+
+// ---------- 阶段 C：并行执行 ----------
+
+/// C5-1：三个只读任务真的同时跑（wall clock 断言）。
+#[test]
+fn c1_readonly_tasks_run_concurrently() {
+    use a7gent::executor::{ScriptedFactory, TaskOutcome};
+    use std::time::{Duration, Instant};
+
+    let mut tasks = Vec::new();
+    for i in 0..3 {
+        tasks.push(TaskSpec::new(format!("r{i}"), "dev", Access::Read));
+    }
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks,
+        max_parallel: 3,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    let delay = Duration::from_millis(400);
+    let factory = ScriptedFactory::new(TaskOutcome::default()).with_delay(delay);
+
+    let mut sink = a7gent::runtime::NoopSink;
+    let started = Instant::now();
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let report = engine.step_parallel(&factory, &mut sink, 3).unwrap();
+        assert_eq!(report.started.len(), 3);
+    }
+    let elapsed = started.elapsed();
+
+    // 串行至少 1200ms；并行应接近 400ms。留足余量判定。
+    assert!(
+        elapsed < delay * 2,
+        "三个 {delay:?} 任务应并行完成，实际耗时 {elapsed:?}"
+    );
+}
+
+/// C5-2：即使 max_parallel=4，两个写任务也只派发一个。
+#[test]
+fn c2_write_tasks_still_serialized_in_parallel_mode() {
+    use a7gent::executor::{ScriptedFactory, TaskOutcome};
+
+    let w1 = TaskSpec::new("w1", "dev", Access::Write);
+    let w2 = TaskSpec::new("w2", "dev", Access::Write);
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![w1, w2],
+        max_parallel: 4,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    let factory = ScriptedFactory::new(TaskOutcome::default());
+    let mut sink = a7gent::runtime::NoopSink;
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    engine.approve_plan().unwrap();
+
+    let report = engine.step_parallel(&factory, &mut sink, 4).unwrap();
+    assert_eq!(
+        report.started.len(),
+        1,
+        "写任务必须串行: {:?}",
+        report.started
+    );
+}
+
+/// C5-3：并行下事件顺序稳定（同样输入两次运行，顺序一致）。
+#[test]
+fn c3_event_order_is_deterministic_across_runs() {
+    use a7gent::executor::ScriptedFactory;
+
+    fn run_once() -> Vec<String> {
+        let mut tasks = Vec::new();
+        for i in 0..3 {
+            tasks.push(TaskSpec::new(format!("r{i}"), "dev", Access::Read).gate(
+                Gate::ArtifactRequired {
+                    kind: "report".into(),
+                },
+            ));
+        }
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks,
+            max_parallel: 3,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = new_run(&mut store, &plan);
+        let factory = ScriptedFactory::new(outcome().artifact("report"));
+        let mut sink = a7gent::runtime::NoopSink;
+        {
+            let mut engine = Engine::new(&mut store, run).unwrap();
+            engine.approve_plan().unwrap();
+            engine.step_parallel(&factory, &mut sink, 3).unwrap();
+        }
+        // 比较"事件种类 + 任务标题"的序列：UUID 每次都不同，不能作为顺序判据。
+        let titles: std::collections::BTreeMap<TaskId, String> =
+            plan.tasks.iter().map(|t| (t.id, t.title.clone())).collect();
+        store
+            .events(run)
+            .unwrap()
+            .into_iter()
+            .map(|e| match e.task_id {
+                Some(id) => format!("{}:{}", e.kind, titles[&id]),
+                None => format!("{}:-", e.kind),
+            })
+            .collect()
+    }
+
+    assert_eq!(run_once(), run_once(), "并行后事件顺序必须稳定");
+}
+
+/// C5-4：一个任务 panic 不拖垮其他任务，且被记录为失败。
+#[test]
+fn c4_panicking_task_does_not_kill_others() {
+    use a7gent::executor::{ExecError, Executor, ExecutorFactory, TaskOutcome};
+
+    struct Panicky;
+    impl Executor for Panicky {
+        fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+            if task.title == "boom" {
+                panic!("模拟执行器崩溃");
+            }
+            Ok(outcome().artifact("report"))
+        }
+    }
+    struct F;
+    impl ExecutorFactory for F {
+        fn create(&self) -> Box<dyn Executor + Send> {
+            Box::new(Panicky)
+        }
+    }
+
+    let a = TaskSpec::new("ok1", "dev", Access::Read).gate(Gate::ArtifactRequired {
+        kind: "report".into(),
+    });
+    let a_id = a.id;
+    let b = TaskSpec::new("boom", "dev", Access::Read).gate(Gate::ArtifactRequired {
+        kind: "report".into(),
+    });
+    let b_id = b.id;
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![a, b],
+        max_parallel: 2,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    let mut sink = a7gent::runtime::NoopSink;
+    let report = {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine.step_parallel(&F, &mut sink, 2).unwrap()
+    };
+
+    assert!(report.succeeded.contains(&a_id), "正常任务应完成");
+    assert!(
+        report.failed.iter().any(|(id, _)| *id == b_id),
+        "panic 的任务应记为失败: {:?}",
+        report.failed
+    );
+    assert_eq!(
+        store.task_state(run, b_id).unwrap(),
+        Some(TaskState::Failed)
+    );
 }

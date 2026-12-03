@@ -112,8 +112,15 @@ fn print_tasks(store: &Store, plan: &a7gent::plan::Plan, run: RunId) {
 
 fn usage() -> ExitCode {
     eprintln!("用法:");
-    eprintln!("  a7gent run <template> \"<objective>\" [--approve]");
-    eprintln!("  a7gent run <template> \"<objective>\" --real --cwd <path> [--approve]");
+    eprintln!("  a7gent run <template> \"<objective>\" [选项]");
+    eprintln!("  a7gent serve [--bind <addr>] [--db <path>]");
+    eprintln!();
+    eprintln!("run 选项:");
+    eprintln!("  --approve            自动放行人工门禁并验收");
+    eprintln!("  --real --cwd <path>  用真实 Codex 执行（默认演示执行器）");
+    eprintln!("  --claude --cwd <path> 用真实 Claude Code 执行");
+    eprintln!("  --parallel <n>       并行执行（默认 1，即串行）");
+    eprintln!("  --db <path>          持久化到该数据库（默认内存，仅本次有效）");
     eprintln!();
     eprintln!("可用模板: investigation | bug-fix | feature");
     ExitCode::from(2)
@@ -121,6 +128,36 @@ fn usage() -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // 子命令：事件流服务
+    if args.first().map(String::as_str) == Some("serve") {
+        let bind = args
+            .iter()
+            .position(|a| a == "--bind")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1:7777".to_string());
+        let db = args
+            .iter()
+            .position(|a| a == "--db")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| "a7gent.db".to_string());
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config = a7gent::server::ServerConfig {
+            bind,
+            db_path: std::path::PathBuf::from(db),
+        };
+        println!("按 Ctrl-C 停止");
+        return match a7gent::server::serve(config, shutdown) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("服务启动失败: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if args.len() < 3 || args[0] != "run" {
         return usage();
     }
@@ -143,7 +180,22 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut store = match Store::open_in_memory() {
+    let db_path = args
+        .iter()
+        .position(|a| a == "--db")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let store = match &db_path {
+        Some(path) => {
+            println!("持久化: {path}");
+            Store::open(path)
+        }
+        None => {
+            println!("持久化: 内存（本次运行结束后丢弃；用 --db 保留以便订阅）");
+            Store::open_in_memory()
+        }
+    };
+    let mut store = match store {
         Ok(s) => s,
         Err(e) => {
             eprintln!("打开存储失败: {e}");
@@ -160,22 +212,40 @@ fn main() -> ExitCode {
     println!("Workflow {} v{}", plan.workflow, plan.workflow_version);
     println!("目标: {objective}");
 
+    let claude = args.iter().any(|a| a == "--claude");
+    let parallel: usize = args
+        .iter()
+        .position(|a| a == "--parallel")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+
     let mut real_exec;
+    let mut claude_exec;
     let mut demo_exec;
-    let exec: &mut dyn Executor = if real {
+    let exec: &mut dyn Executor = if real || claude {
         let path = cwd.clone().unwrap_or_else(|| ".".to_string());
         if !std::path::Path::new(&path).is_dir() {
             eprintln!("工作目录不存在: {path}");
             return ExitCode::FAILURE;
         }
-        println!("执行器: 真实 codex（{}）", path);
-        real_exec = a7gent::runtime::codex_exec::CodexExecExecutor::new(&path);
-        &mut real_exec
+        if claude {
+            println!("执行器: 真实 Claude Code（{}）", path);
+            claude_exec = a7gent::runtime::claude_exec::ClaudeExecExecutor::new(&path);
+            &mut claude_exec
+        } else {
+            println!("执行器: 真实 Codex（{}）", path);
+            real_exec = a7gent::runtime::codex_exec::CodexExecExecutor::new(&path);
+            &mut real_exec
+        }
     } else {
         println!("执行器: 演示（模拟证据，不调用真实 Agent）");
         demo_exec = DemoExecutor::for_plan(&plan);
         &mut demo_exec
     };
+    if parallel > 1 {
+        println!("注意: --parallel 仅对真实执行器生效；演示执行器按串行推进计划");
+    }
     let mut awaiting: Vec<TaskId> = Vec::new();
     let final_state = {
         let mut engine = match Engine::new(&mut store, run) {

@@ -41,6 +41,109 @@ pub struct UpstreamInput {
     pub artifacts: Vec<(String, String)>,
 }
 
+/// 上游产物注入下游 prompt 时的预算。超出必须显式标注，不允许静默丢弃。
+#[derive(Debug, Clone, Copy)]
+pub struct ContextBudget {
+    /// 单次执行注入上游内容的总字符上限。
+    pub total_chars: usize,
+    /// 单个产物的字符上限。
+    pub per_artifact_chars: usize,
+}
+
+impl Default for ContextBudget {
+    fn default() -> Self {
+        Self {
+            total_chars: 12_000,
+            per_artifact_chars: 4_000,
+        }
+    }
+}
+
+/// 按预算渲染上游上下文，返回 (渲染文本, 是否发生截断)。
+pub fn render_upstream(upstream: &[UpstreamInput], budget: ContextBudget) -> (String, bool) {
+    let mut out = String::new();
+    let mut truncated = false;
+    let mut remaining = budget.total_chars;
+
+    for item in upstream {
+        out.push_str(&format!(
+            "\n## 来自「{}」（{}）\n",
+            item.task_title, item.role
+        ));
+        for (kind, content) in &item.artifacts {
+            let original_len = content.chars().count();
+            let take = budget.per_artifact_chars.min(original_len).min(remaining);
+            out.push_str(&format!("\n### {kind}\n"));
+            if take == 0 {
+                // 总预算耗尽：明确写出，不要假装没有这个产物。
+                out.push_str(&format!("[已省略：预算耗尽，原文 {original_len} 字符]\n"));
+                truncated = true;
+                continue;
+            }
+            let body: String = content.chars().take(take).collect();
+            out.push_str(&body);
+            out.push('\n');
+            remaining -= take;
+            if take < original_len {
+                out.push_str(&format!(
+                    "\n…[已截断：原文 {original_len} 字符，此处显示 {take} 字符]\n"
+                ));
+                truncated = true;
+            }
+        }
+    }
+    (out, truncated)
+}
+
+/// 并行执行需要的工厂：每个任务一个独立执行器（`&mut` 不能跨线程共享）。
+pub trait ExecutorFactory {
+    fn create(&self) -> Box<dyn Executor + Send>;
+}
+
+/// 固定的脚本化工厂，便于测试并行行为。
+pub struct ScriptedFactory {
+    outcome: TaskOutcome,
+    /// 每个任务的模拟耗时，用于断言并行确实生效。
+    delay_per_task: std::time::Duration,
+}
+
+impl ScriptedFactory {
+    pub fn new(outcome: TaskOutcome) -> Self {
+        Self {
+            outcome,
+            delay_per_task: std::time::Duration::ZERO,
+        }
+    }
+
+    pub fn with_delay(mut self, delay: std::time::Duration) -> Self {
+        self.delay_per_task = delay;
+        self
+    }
+}
+
+struct DelayedExecutor {
+    outcome: TaskOutcome,
+    delay: std::time::Duration,
+}
+
+impl Executor for DelayedExecutor {
+    fn execute(&mut self, _task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        Ok(self.outcome.clone())
+    }
+}
+
+impl ExecutorFactory for ScriptedFactory {
+    fn create(&self) -> Box<dyn Executor + Send> {
+        Box::new(DelayedExecutor {
+            outcome: self.outcome.clone(),
+            delay: self.delay_per_task,
+        })
+    }
+}
+
 pub trait Executor {
     fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError>;
 
@@ -164,5 +267,82 @@ mod tests {
         let task = TaskSpec::new("mystery", "dev", Access::Read);
         let mut exec = ScriptedExecutor::new();
         assert_eq!(exec.execute(&task).unwrap(), TaskOutcome::default());
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn up(title: &str, kind: &str, content: &str) -> UpstreamInput {
+        UpstreamInput {
+            task_title: title.into(),
+            role: "dev".into(),
+            artifacts: vec![(kind.into(), content.into())],
+        }
+    }
+
+    /// D3-1：超长产物被截断，且带明确标记与原始长度。
+    #[test]
+    fn long_artifact_is_truncated_with_marker() {
+        let long = "x".repeat(10_000);
+        let (text, truncated) = render_upstream(
+            &[up("a", "report", &long)],
+            ContextBudget {
+                total_chars: 5_000,
+                per_artifact_chars: 1_000,
+            },
+        );
+        assert!(truncated);
+        assert!(text.contains("已截断"), "应有截断标记: {text}");
+        assert!(text.contains("10000"), "应写出原始长度: {text}");
+        assert!(
+            text.chars().count() < 2_000,
+            "实际长度 {}",
+            text.chars().count()
+        );
+    }
+
+    /// D3-2：多个上游任务时总注入量不超过 total_chars（加少量标记开销）。
+    #[test]
+    fn total_budget_is_respected_across_artifacts() {
+        let chunk = "y".repeat(9_000);
+        let upstream = vec![
+            up("a", "report", &chunk),
+            up("b", "report", &chunk),
+            up("c", "report", &chunk),
+        ];
+        let budget = ContextBudget {
+            total_chars: 3_000,
+            per_artifact_chars: 2_000,
+        };
+        let (text, truncated) = render_upstream(&upstream, budget);
+        assert!(truncated);
+        let body_chars = text.chars().filter(|c| *c == 'y').count();
+        assert!(
+            body_chars <= budget.total_chars,
+            "注入正文 {body_chars} 超过预算 {}",
+            budget.total_chars
+        );
+        // 被挤掉的产物必须明确写出，而不是静默消失
+        assert!(text.contains("预算耗尽") || text.contains("已截断"));
+    }
+
+    /// D3-3：短产物不截断、不加标记。
+    #[test]
+    fn short_artifact_is_untouched() {
+        let (text, truncated) =
+            render_upstream(&[up("a", "report", "short body")], ContextBudget::default());
+        assert!(!truncated);
+        assert!(text.contains("short body"));
+        assert!(!text.contains("已截断"));
+    }
+
+    /// D3-4：无上游时不产生任何内容。
+    #[test]
+    fn empty_upstream_renders_nothing() {
+        let (text, truncated) = render_upstream(&[], ContextBudget::default());
+        assert!(text.is_empty());
+        assert!(!truncated);
     }
 }

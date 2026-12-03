@@ -10,5 +10,6 @@ pub mod gate;
 pub mod plan;
 pub mod runtime;
 pub mod scheduler;
+pub mod server;
 pub mod store;
 pub mod workflow;

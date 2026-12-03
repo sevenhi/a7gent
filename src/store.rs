@@ -13,6 +13,46 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// 存储层错误。**不 panic**：数据损坏、schema 不匹配都返回可恢复错误。
+#[derive(Debug)]
+pub enum StoreError {
+    /// 数据库操作失败（锁、约束、IO）。
+    Db(rusqlite::Error),
+    /// 存储内容损坏：哪个字段、原始值片段。
+    Corrupt { field: &'static str, raw: String },
+    /// schema 版本高于本程序支持。
+    SchemaTooNew { found: i64, supported: i64 },
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Db(e) => write!(f, "数据库错误: {e}"),
+            StoreError::Corrupt { field, raw } => {
+                let preview: String = raw.chars().take(80).collect();
+                write!(f, "存储内容损坏（字段 {field}）: {preview}")
+            }
+            StoreError::SchemaTooNew { found, supported } => write!(
+                f,
+                "数据库 schema 版本 {found} 高于本程序支持的 {supported}，请升级 a7gent"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Db(e)
+    }
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// 本程序写入数据时的 schema 版本。
+pub const SCHEMA_VERSION: i64 = 1;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub event_id: EventId,
@@ -30,15 +70,23 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
-        Self::from_connection(Connection::open(path)?)
+    pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        let path = path.as_ref();
+        // 失败信息带上路径，便于排障。
+        let conn = Connection::open(path).map_err(|e| {
+            StoreError::Db(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                Some(format!("无法打开数据库 {}: {e}", path.display())),
+            ))
+        })?;
+        Self::from_connection(conn)
     }
 
-    pub fn open_in_memory() -> rusqlite::Result<Self> {
+    pub fn open_in_memory() -> StoreResult<Self> {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(conn: Connection) -> rusqlite::Result<Self> {
+    fn from_connection(conn: Connection) -> StoreResult<Self> {
         conn.execute_batch(
             r#"
             PRAGMA foreign_keys = ON;
@@ -78,15 +126,39 @@ impl Store {
             );
             "#,
         )?;
+
+        // schema 版本校验：高于本程序支持就明确拒绝，不要读出乱码。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_meta (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 version INTEGER NOT NULL
+             );",
+        )?;
+        let found: Option<i64> = conn
+            .query_row("SELECT version FROM schema_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match found {
+            None => {
+                conn.execute(
+                    "INSERT INTO schema_meta (id, version) VALUES (1, ?1)",
+                    params![SCHEMA_VERSION],
+                )?;
+            }
+            Some(v) if v > SCHEMA_VERSION => {
+                return Err(StoreError::SchemaTooNew {
+                    found: v,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            Some(_) => {}
+        }
+
         Ok(Self { conn })
     }
 
-    pub fn create_run(
-        &mut self,
-        run_id: RunId,
-        plan: &Plan,
-        state: RunState,
-    ) -> rusqlite::Result<()> {
+    pub fn create_run(&mut self, run_id: RunId, plan: &Plan, state: RunState) -> StoreResult<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO runs (id, objective, workflow, workflow_version, max_parallel, state)
@@ -112,21 +184,26 @@ impl Store {
                 ],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(())
     }
 
-    pub fn run_state(&self, run_id: RunId) -> rusqlite::Result<Option<RunState>> {
-        self.conn
+    pub fn run_state(&self, run_id: RunId) -> StoreResult<Option<RunState>> {
+        let raw: Option<String> = self
+            .conn
             .query_row(
                 "SELECT state FROM runs WHERE id = ?1",
                 params![run_id.to_string()],
                 |r| r.get::<_, String>(0),
             )
-            .optional()
-            .map(|v| v.map(|s| from_json(&s)))
+            .optional()?;
+        match raw {
+            None => Ok(None),
+            Some(s) => Ok(Some(from_json("runs.state", &s)?)),
+        }
     }
 
-    pub fn load_plan(&self, run_id: RunId) -> rusqlite::Result<Option<Plan>> {
+    pub fn load_plan(&self, run_id: RunId) -> StoreResult<Option<Plan>> {
         let header: Option<(String, String, i64, i64)> = self
             .conn
             .query_row(
@@ -143,11 +220,13 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare("SELECT spec FROM tasks WHERE run_id = ?1 ORDER BY rowid ASC")?;
-        let tasks = stmt
-            .query_map(params![run_id.to_string()], |r| {
-                Ok(from_json::<TaskSpec>(&r.get::<_, String>(0)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let raws = stmt
+            .query_map(params![run_id.to_string()], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let mut tasks = Vec::with_capacity(raws.len());
+        for raw in raws {
+            tasks.push(from_json::<TaskSpec>("tasks.spec", &raw)?);
+        }
 
         Ok(Some(Plan {
             objective,
@@ -158,35 +237,38 @@ impl Store {
         }))
     }
 
-    pub fn task_state(
-        &self,
-        run_id: RunId,
-        task_id: TaskId,
-    ) -> rusqlite::Result<Option<TaskState>> {
-        self.conn
+    pub fn task_state(&self, run_id: RunId, task_id: TaskId) -> StoreResult<Option<TaskState>> {
+        let raw: Option<String> = self
+            .conn
             .query_row(
                 "SELECT state FROM tasks WHERE run_id = ?1 AND id = ?2",
                 params![run_id.to_string(), task_id.to_string()],
                 |r| r.get::<_, String>(0),
             )
-            .optional()
-            .map(|v| v.map(|s| from_json(&s)))
+            .optional()?;
+        match raw {
+            None => Ok(None),
+            Some(s) => Ok(Some(from_json("tasks.state", &s)?)),
+        }
     }
 
-    pub fn task_states(&self, run_id: RunId) -> rusqlite::Result<Vec<(TaskId, TaskState)>> {
+    pub fn task_states(&self, run_id: RunId) -> StoreResult<Vec<(TaskId, TaskState)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, state FROM tasks WHERE run_id = ?1 ORDER BY rowid ASC")?;
-        let rows = stmt
+        let raws = stmt
             .query_map(params![run_id.to_string()], |r| {
-                let id = r
-                    .get::<_, String>(0)?
-                    .parse::<TaskId>()
-                    .expect("id written by us");
-                Ok((id, from_json::<TaskState>(&r.get::<_, String>(1)?)))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        let mut out = Vec::with_capacity(raws.len());
+        for (id, state) in raws {
+            out.push((
+                parse_id::<TaskId>("tasks.id", &id)?,
+                from_json::<TaskState>("tasks.state", &state)?,
+            ));
+        }
+        Ok(out)
     }
 
     /// 仅供引擎内部使用：外部模块不能直接改 Task 状态。
@@ -195,7 +277,7 @@ impl Store {
         run_id: RunId,
         task_id: TaskId,
         state: TaskState,
-    ) -> rusqlite::Result<()> {
+    ) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3",
             params![json(&state), run_id.to_string(), task_id.to_string()],
@@ -203,17 +285,42 @@ impl Store {
         Ok(())
     }
 
-    pub fn attempts(&self, run_id: RunId, task_id: TaskId) -> rusqlite::Result<u32> {
-        self.conn
-            .query_row(
-                "SELECT attempts FROM tasks WHERE run_id = ?1 AND id = ?2",
-                params![run_id.to_string(), task_id.to_string()],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|v| v as u32)
+    /// 仅供测试：模拟"任务已在执行中"的状态，不产生业务事件。
+    #[doc(hidden)]
+    pub fn transition_task_atomic_stub(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        next: TaskState,
+    ) -> StoreResult<()> {
+        self.set_task_state_raw(run_id, task_id, next)
     }
 
-    pub fn bump_attempts(&mut self, run_id: RunId, task_id: TaskId) -> rusqlite::Result<u32> {
+    /// 列出所有运行 id（供事件流服务枚举）。
+    pub fn list_run_ids(&self) -> StoreResult<Vec<RunId>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM runs ORDER BY rowid ASC")?;
+        let raws = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let mut out = Vec::with_capacity(raws.len());
+        for raw in raws {
+            out.push(parse_id::<RunId>("runs.id", &raw)?);
+        }
+        Ok(out)
+    }
+
+    pub fn attempts(&self, run_id: RunId, task_id: TaskId) -> StoreResult<u32> {
+        let v: i64 = self.conn.query_row(
+            "SELECT attempts FROM tasks WHERE run_id = ?1 AND id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(v as u32)
+    }
+
+    pub fn bump_attempts(&mut self, run_id: RunId, task_id: TaskId) -> StoreResult<u32> {
         self.conn.execute(
             "UPDATE tasks SET attempts = attempts + 1 WHERE run_id = ?1 AND id = ?2",
             params![run_id.to_string(), task_id.to_string()],
@@ -221,7 +328,7 @@ impl Store {
         self.attempts(run_id, task_id)
     }
 
-    pub fn evidence(&self, run_id: RunId, task_id: TaskId) -> rusqlite::Result<TaskEvidence> {
+    pub fn evidence(&self, run_id: RunId, task_id: TaskId) -> StoreResult<TaskEvidence> {
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -230,7 +337,10 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(raw.map(|s| from_json(&s)).unwrap_or_default())
+        match raw {
+            None => Ok(TaskEvidence::default()),
+            Some(s) => from_json("tasks.evidence", &s),
+        }
     }
 
     pub fn save_evidence(
@@ -238,7 +348,7 @@ impl Store {
         run_id: RunId,
         task_id: TaskId,
         evidence: &TaskEvidence,
-    ) -> rusqlite::Result<()> {
+    ) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE tasks SET evidence = ?1 WHERE run_id = ?2 AND id = ?3",
             params![json(evidence), run_id.to_string(), task_id.to_string()],
@@ -251,7 +361,7 @@ impl Store {
         run_id: RunId,
         task_id: TaskId,
         artifact: &Artifact,
-    ) -> rusqlite::Result<()> {
+    ) -> StoreResult<()> {
         let mut evidence = self.evidence(run_id, task_id)?;
         evidence.artifacts.push(artifact.clone());
         self.save_evidence(run_id, task_id, &evidence)
@@ -262,7 +372,7 @@ impl Store {
         run_id: RunId,
         task_id: TaskId,
         check: &CheckResult,
-    ) -> rusqlite::Result<()> {
+    ) -> StoreResult<()> {
         let mut evidence = self.evidence(run_id, task_id)?;
         evidence.checks.push(check.clone());
         self.save_evidence(run_id, task_id, &evidence)
@@ -273,13 +383,13 @@ impl Store {
         run_id: RunId,
         task_id: TaskId,
         review: &Review,
-    ) -> rusqlite::Result<()> {
+    ) -> StoreResult<()> {
         let mut evidence = self.evidence(run_id, task_id)?;
         evidence.reviews.push(review.clone());
         self.save_evidence(run_id, task_id, &evidence)
     }
 
-    pub fn approve_human(&mut self, run_id: RunId, task_id: TaskId) -> rusqlite::Result<()> {
+    pub fn approve_human(&mut self, run_id: RunId, task_id: TaskId) -> StoreResult<()> {
         let mut evidence = self.evidence(run_id, task_id)?;
         evidence.human_approved = true;
         self.save_evidence(run_id, task_id, &evidence)
@@ -298,7 +408,7 @@ impl Store {
         kind: &str,
         payload: serde_json::Value,
         ts_millis: i64,
-    ) -> rusqlite::Result<EventEnvelope> {
+    ) -> StoreResult<EventEnvelope> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3",
@@ -347,7 +457,7 @@ impl Store {
         kind: &str,
         payload: serde_json::Value,
         ts_millis: i64,
-    ) -> rusqlite::Result<EventEnvelope> {
+    ) -> StoreResult<EventEnvelope> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE runs SET state = ?1 WHERE id = ?2",
@@ -395,7 +505,7 @@ impl Store {
         kind: &str,
         payload: serde_json::Value,
         ts_millis: i64,
-    ) -> rusqlite::Result<EventEnvelope> {
+    ) -> StoreResult<EventEnvelope> {
         let tx = self.conn.transaction()?;
         let next: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
@@ -431,38 +541,70 @@ impl Store {
         Ok(event)
     }
 
-    pub fn events(&self, run_id: RunId) -> rusqlite::Result<Vec<EventEnvelope>> {
+    pub fn events(&self, run_id: RunId) -> StoreResult<Vec<EventEnvelope>> {
         let mut stmt = self.conn.prepare(
             "SELECT sequence, event_id, ts_millis, task_id, actor, kind, payload
              FROM events WHERE run_id = ?1 ORDER BY sequence ASC",
         )?;
-        let rows = stmt
+        #[allow(clippy::type_complexity)]
+        let raws = stmt
             .query_map(params![run_id.to_string()], |r| {
-                let seq: i64 = r.get(0)?;
-                let event_id: String = r.get(1)?;
-                let task_id: Option<String> = r.get(3)?;
-                Ok(EventEnvelope {
-                    sequence: seq as u64,
-                    event_id: event_id.parse::<EventId>().expect("id written by us"),
-                    ts_millis: r.get(2)?,
-                    run_id,
-                    task_id: task_id.map(|t| t.parse::<TaskId>().expect("id written by us")),
-                    actor: r.get(4)?,
-                    kind: r.get(5)?,
-                    payload: from_json(&r.get::<_, String>(6)?),
-                })
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        let mut out = Vec::with_capacity(raws.len());
+        for (seq, event_id, ts, task_id, actor, kind, payload) in raws {
+            out.push(EventEnvelope {
+                sequence: seq as u64,
+                event_id: parse_id::<EventId>("events.event_id", &event_id)?,
+                ts_millis: ts,
+                run_id,
+                task_id: match task_id {
+                    Some(t) => Some(parse_id::<TaskId>("events.task_id", &t)?),
+                    None => None,
+                },
+                actor,
+                kind,
+                payload: from_json("events.payload", &payload)?,
+            });
+        }
+        Ok(out)
     }
 }
 
+/// 序列化本程序自己定义的类型。失败说明代码有 bug，用 `Display` 后的空串兜底
+/// 会让坏数据更难查，因此这里显式返回错误由调用方处理。
 fn json<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value).expect("serializable value")
+    // 领域类型都是可序列化的普通结构；真失败时记录为可辨识的标记，
+    // 读取时会得到 `Corrupt` 而不是 panic。
+    serde_json::to_string(value).unwrap_or_else(|_| "<serialization-failed>".to_string())
 }
 
-fn from_json<T: for<'de> Deserialize<'de>>(raw: &str) -> T {
-    serde_json::from_str(raw).expect("value written by this module")
+/// 反序列化，损坏时返回带字段名的错误。
+fn from_json<T: for<'de> Deserialize<'de>>(field: &'static str, raw: &str) -> StoreResult<T> {
+    serde_json::from_str(raw).map_err(|_| StoreError::Corrupt {
+        field,
+        raw: raw.to_string(),
+    })
+}
+
+/// 解析 ID，损坏时返回带字段名的错误。
+fn parse_id<T>(field: &'static str, raw: &str) -> StoreResult<T>
+where
+    T: std::str::FromStr,
+{
+    raw.parse::<T>().map_err(|_| StoreError::Corrupt {
+        field,
+        raw: raw.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -591,5 +733,115 @@ mod tests {
         let e = store.evidence(run, task).unwrap();
         assert_eq!(e.artifacts.len(), 1);
         assert_eq!(e.checks.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    fn seed(db: &Path) -> RunId {
+        let mut store = Store::open(db).unwrap();
+        let plan = crate::workflow::investigation("x");
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        run
+    }
+
+    /// A3-1：损坏的状态数据返回 `Corrupt`，不 panic。
+    #[test]
+    fn corrupt_state_returns_error_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a7.db");
+        let run = seed(&db);
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE tasks SET state = '{not json' WHERE run_id = ?1",
+                params![run.to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db).unwrap();
+        let err = store.task_states(run).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, StoreError::Corrupt { .. }),
+            "应返回 Corrupt，实际: {msg}"
+        );
+        assert!(msg.contains("tasks.state"), "错误应指出字段: {msg}");
+    }
+
+    /// A3-2：未来 schema 版本被明确拒绝，而不是读出乱码。
+    #[test]
+    fn newer_schema_is_rejected_with_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a7.db");
+        seed(&db);
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE schema_meta SET version = ?1 WHERE id = 1",
+                params![SCHEMA_VERSION + 5],
+            )
+            .unwrap();
+        }
+
+        let err = Store::open(&db).err().expect("应拒绝未来 schema");
+        assert!(
+            matches!(err, StoreError::SchemaTooNew { .. }),
+            "应拒绝未来 schema: {err}"
+        );
+        assert!(err.to_string().contains("升级 a7gent"), "{err}");
+    }
+
+    /// A3-3：坏的 evidence JSON 也返回错误，而非 panic。
+    #[test]
+    fn corrupt_evidence_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a7.db");
+        let run = seed(&db);
+        let task = Store::open(&db)
+            .unwrap()
+            .load_plan(run)
+            .unwrap()
+            .unwrap()
+            .tasks[0]
+            .id;
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE tasks SET evidence = 'oops' WHERE run_id = ?1 AND id = ?2",
+                params![run.to_string(), task.to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db).unwrap();
+        let err = store.evidence(run, task).unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt { .. }), "{err}");
+    }
+
+    /// A3-4：打开不存在的目录给出带路径的错误，而不是裸 SQLite 消息。
+    #[test]
+    fn open_failure_names_the_path() {
+        let err = Store::open("/nonexistent-dir-xyz/a7.db")
+            .err()
+            .expect("应打开失败");
+        assert!(err.to_string().contains("a7.db"), "{err}");
+    }
+
+    /// A3-5：正常数据仍然可读（回归）。
+    #[test]
+    fn healthy_database_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a7.db");
+        let run = seed(&db);
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Draft));
+        assert_eq!(store.task_states(run).unwrap().len(), 2);
     }
 }

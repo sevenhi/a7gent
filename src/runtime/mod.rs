@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod claude;
+pub mod claude_exec;
 pub mod codex;
 pub mod codex_exec;
 
@@ -27,6 +29,8 @@ pub enum Activity {
     Editing,
     /// 调用外部工具。
     CallingTool,
+    /// Agent 在推理（低频汇报，不逐 token 刷屏）。
+    Thinking,
     /// Agent 在输出面向用户的文字。
     Responding,
     /// 一轮结束。
@@ -45,6 +49,7 @@ impl Activity {
             Activity::RunningCommand => "运行命令",
             Activity::Editing => "修改文件",
             Activity::CallingTool => "调用工具",
+            Activity::Thinking => "思考中",
             Activity::Responding => "整理结论",
             Activity::TurnFinished => "本轮结束",
             Activity::Other => "执行中",
