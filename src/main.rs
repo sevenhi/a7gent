@@ -7,9 +7,10 @@
 //! 现阶段执行器是脚本化的演示执行器，用来证明调度与门禁链路真的在跑。
 
 use a7gent::domain::{CheckPhase, RunId, RunState, TaskId, TaskState, Verdict};
-use a7gent::engine::{drive, Engine};
+use a7gent::engine::{drive_with_sink, Engine};
 use a7gent::executor::{outcome, Executor, ScriptedExecutor, TaskOutcome};
 use a7gent::plan::TaskSpec;
+use a7gent::runtime::{ProcessEvent, ProcessSink};
 use a7gent::store::Store;
 use a7gent::workflow;
 use std::collections::BTreeMap;
@@ -64,6 +65,15 @@ impl Executor for DemoExecutor {
     }
 }
 
+/// 实时把执行过程打印成人读的一行，而不是原始 JSON。
+struct CliSink;
+
+impl ProcessSink for CliSink {
+    fn on_event(&mut self, _task_id: TaskId, event: &ProcessEvent) {
+        println!("    · {}", event.summary);
+    }
+}
+
 fn print_timeline(store: &Store, run: RunId) {
     println!("\n时间线:");
     for event in store.events(run).unwrap_or_default() {
@@ -103,6 +113,7 @@ fn print_tasks(store: &Store, plan: &a7gent::plan::Plan, run: RunId) {
 fn usage() -> ExitCode {
     eprintln!("用法:");
     eprintln!("  a7gent run <template> \"<objective>\" [--approve]");
+    eprintln!("  a7gent run <template> \"<objective>\" --real --cwd <path> [--approve]");
     eprintln!();
     eprintln!("可用模板: investigation | bug-fix | feature");
     ExitCode::from(2)
@@ -116,6 +127,12 @@ fn main() -> ExitCode {
     let template = &args[1];
     let objective = &args[2];
     let auto_approve = args.iter().any(|a| a == "--approve");
+    let real = args.iter().any(|a| a == "--real");
+    let cwd = args
+        .iter()
+        .position(|a| a == "--cwd")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
 
     let Some(plan) = workflow::by_name(template, objective) else {
         eprintln!("未知模板: {template}");
@@ -143,7 +160,22 @@ fn main() -> ExitCode {
     println!("Workflow {} v{}", plan.workflow, plan.workflow_version);
     println!("目标: {objective}");
 
-    let mut exec = DemoExecutor::for_plan(&plan);
+    let mut real_exec;
+    let mut demo_exec;
+    let exec: &mut dyn Executor = if real {
+        let path = cwd.clone().unwrap_or_else(|| ".".to_string());
+        if !std::path::Path::new(&path).is_dir() {
+            eprintln!("工作目录不存在: {path}");
+            return ExitCode::FAILURE;
+        }
+        println!("执行器: 真实 codex（{}）", path);
+        real_exec = a7gent::runtime::codex_exec::CodexExecExecutor::new(&path);
+        &mut real_exec
+    } else {
+        println!("执行器: 演示（模拟证据，不调用真实 Agent）");
+        demo_exec = DemoExecutor::for_plan(&plan);
+        &mut demo_exec
+    };
     let mut awaiting: Vec<TaskId> = Vec::new();
     let final_state = {
         let mut engine = match Engine::new(&mut store, run) {
@@ -160,7 +192,8 @@ fn main() -> ExitCode {
         }
         println!("已批准计划，开始执行");
 
-        let reports = match drive(&mut engine, &mut exec, 32) {
+        let mut sink = CliSink;
+        let reports = match drive_with_sink(&mut engine, exec, &mut sink, 32) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("运行失败: {e}");

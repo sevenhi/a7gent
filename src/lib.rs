@@ -8,6 +8,7 @@ pub mod engine;
 pub mod executor;
 pub mod gate;
 pub mod plan;
+pub mod runtime;
 pub mod scheduler;
 pub mod store;
 pub mod workflow;

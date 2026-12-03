@@ -127,11 +127,11 @@ crates 内（v0.1 单包多模块）
 | M1 | 调度与门禁 | 依赖顺序、写串行、门禁拦截有测试 |
 | M2 | SQLite 持久化与恢复 | 重开数据库状态一致，不重复派发 |
 | M3 | CLI 垂直演示 | `a7gent run` 跑完 bug-fix 并输出时间线 |
-| M4 | 真实 Runtime（ACP） | 真实 Agent 跑通 investigation |
+| M4 | 真实 Runtime（Codex `exec --json`） | 真实 Agent 跑通 investigation，过程事件可读 |
 | M5 | UI + 过程可视化 | 阶段/活动/产物可见 |
 | M6 | 多设备 + Provider 生命周期 | 远程设备安装与运行 |
 
-本仓库当前完成 M0–M3。
+本仓库当前完成 M0–M4（Codex 单一 Runtime）。
 
 ## 11. 验收标准（M0–M3）
 

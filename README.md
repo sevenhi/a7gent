@@ -1,16 +1,29 @@
 # a7gent
 
-流程驱动的多 Agent 工作台。**当前为 v0.1 垂直切片**：只实现编排核心，不接真实 Agent、无 UI。
+流程驱动的多 Agent 工作台。**当前 v0.2**：编排核心 + 真实 Codex 执行 + 结构化过程事件。
 
 ## 现在能做什么
 
 ```bash
+# 演示模式：用脚本化证据验证调度与门禁链路
 cargo run -- run bug-fix "修复滚动抖动" --approve
-cargo run -- run feature "增加任务依赖"        # 会停在人工验收
-cargo run -- run investigation "看看现状"
+
+# 真实模式：驱动真实 Codex 执行，实时打印它正在做什么
+cargo run -- run investigation "说明 lib.rs 做什么" --real --cwd /path/to/repo --approve
 ```
 
-输出包含每个任务的状态、证据计数，以及完整的状态迁移时间线。
+真实模式输出示例（每一步都是人能读懂的一句话，不是原始 JSON）：
+
+```text
+执行器: 真实 codex（/tmp/repo）
+已批准计划，开始执行
+    · 会话已建立
+    · 开始处理任务
+    · 阅读代码…
+    · 阅读代码 · 完成
+    · 整理结论: 这个函数把两个整数相加…
+    · 本轮结束
+```
 
 ## 设计边界
 
@@ -46,20 +59,39 @@ Runtime    在哪台设备执行         ← 可替换边界（v0.1 尚未实现
 | 状态与事件同事务写入 | `src/store.rs` | `tests/acceptance.rs` |
 | 崩溃遗留 Running 回收为失败 | `src/engine.rs` | `tests/acceptance.rs` |
 | 被拒绝的验收无副作用 | `src/engine.rs` | `tests/acceptance.rs` |
+| 下游必须收到上游产物 | `src/engine.rs` | `tests/acceptance.rs` |
+| 只读任务强制只读沙箱 | `src/runtime/codex_exec.rs` | 单元测试 |
+| 过程事件不丢未知类型 | `src/runtime/codex.rs` | 录制回放测试 |
 
 ## 开发
 
 ```bash
-cargo test          # 48 单元 + 20 端到端
+cargo test          # 64 单元 + 21 端到端
 cargo clippy --all-targets
 cargo fmt --check
 ```
 
 需要 Rust stable。无其他系统依赖（SQLite 已 bundled）。
 
+## 过程可视化
+
+`src/runtime/` 把不同 Agent 的协议收敛成统一事件：
+
+```rust
+ProcessEvent { seq, activity, summary, detail }
+```
+
+- `summary`：给人看的一句话（"阅读代码"、"运行命令 · 退出码 3"）；
+- `detail`：给机器看的原始命令、输出、退出码，UI 默认折叠；
+- `activity`：`Reading` / `RunningCommand` / `Editing` / `Responding` … 由确定性规则分类；
+- 未知事件保留原文，不丢弃。
+
+事件形状来自**真实运行录制的 fixture**（`tests/fixtures/`），不是从文档猜的。
+
 ## 下一步（未实现）
 
-1. `Executor` 的真实实现：ACP / Claude Code / Codex 子进程。
-2. 事件流对外暴露（WebSocket + snapshot/sequence），供 UI 与 CLI 订阅。
+1. 更多 Runtime：Claude Code `stream-json`、ACP 通用适配。
+2. 事件流对外暴露（WebSocket + snapshot/sequence），供 UI 订阅。
 3. 设备（Fleet）与 Provider 生命周期管理。
 4. Workflow 规划器：由目标生成 Plan，而不是只从固定模板取。
+5. 并行执行：当前 `step` 是同步串行的，`max_parallel` 只在调度计算层面生效。

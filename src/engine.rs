@@ -4,7 +4,7 @@
 //! 是否成功由 `gate::evaluate` 决定。
 
 use crate::domain::{RunId, RunState, TaskId, TaskState};
-use crate::executor::Executor;
+use crate::executor::{Executor, UpstreamInput};
 use crate::gate;
 use crate::plan::Plan;
 use crate::scheduler::{self, ScheduleInput};
@@ -115,6 +115,15 @@ impl<'a> Engine<'a> {
     /// 返回后如果 `run_state` 仍是 `Running`，应再次调用本方法直到 `is_terminal`
     /// 或 `AwaitingHuman`。
     pub fn step(&mut self, exec: &mut dyn Executor) -> Result<StepReport, EngineError> {
+        self.step_with_sink(exec, &mut crate::runtime::NoopSink)
+    }
+
+    /// 带过程事件的推进：执行器上报的每条事件都会写进时间线。
+    pub fn step_with_sink(
+        &mut self,
+        exec: &mut dyn Executor,
+        sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<StepReport, EngineError> {
         let mut report = StepReport {
             started: Vec::new(),
             succeeded: Vec::new(),
@@ -153,7 +162,8 @@ impl<'a> Engine<'a> {
             self.transition_task(id, TaskState::Running, "派发", &mut report)?;
             report.started.push(id);
 
-            let outcome = match exec.execute(&task) {
+            let upstream = self.upstream_inputs(&task)?;
+            let outcome = match exec.execute_task(&task, &upstream, sink) {
                 Ok(o) => o,
                 Err(e) => {
                     self.attempt_or_fail(id, &mut report)?;
@@ -167,6 +177,22 @@ impl<'a> Engine<'a> {
             let mut merged = self.store.evidence(self.run_id, id)?;
             merged.merge_agent(&outcome.evidence);
             self.store.save_evidence(self.run_id, id, &merged)?;
+
+            for ev in &outcome.process_events {
+                self.store.append_event(
+                    self.run_id,
+                    Some(id),
+                    "agent",
+                    "task.activity",
+                    serde_json::json!({
+                        "seq": ev.seq,
+                        "activity": ev.activity,
+                        "summary": ev.summary,
+                        "detail": ev.detail,
+                    }),
+                    (self.clock)(),
+                )?;
+            }
             self.store.append_event(
                 self.run_id,
                 Some(id),
@@ -339,6 +365,36 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// 汇总依赖任务的产物，作为本任务的输入。
+    ///
+    /// 这是多 Agent 协作的关键：下游必须看到上游交付了什么，
+    /// 而不是各自从零开始猜。
+    fn upstream_inputs(
+        &self,
+        task: &crate::plan::TaskSpec,
+    ) -> Result<Vec<UpstreamInput>, EngineError> {
+        let mut inputs = Vec::new();
+        for dep in &task.depends_on {
+            let Some(spec) = self.plan.task(*dep) else {
+                continue;
+            };
+            let evidence = self.store.evidence(self.run_id, *dep)?;
+            if evidence.artifacts.is_empty() {
+                continue;
+            }
+            inputs.push(UpstreamInput {
+                task_title: spec.title.clone(),
+                role: spec.role.clone(),
+                artifacts: evidence
+                    .artifacts
+                    .iter()
+                    .map(|a| (a.kind.clone(), a.reference.clone()))
+                    .collect(),
+            });
+        }
+        Ok(inputs)
+    }
+
     fn ensure_running(&mut self, report: &mut StepReport) -> Result<(), EngineError> {
         let state = self
             .store
@@ -502,9 +558,19 @@ pub fn drive(
     exec: &mut dyn Executor,
     max_rounds: usize,
 ) -> Result<Vec<StepReport>, EngineError> {
+    drive_with_sink(engine, exec, &mut crate::runtime::NoopSink, max_rounds)
+}
+
+/// 同上，但把执行过程事件同时推给 sink。
+pub fn drive_with_sink(
+    engine: &mut Engine<'_>,
+    exec: &mut dyn Executor,
+    sink: &mut dyn crate::runtime::ProcessSink,
+    max_rounds: usize,
+) -> Result<Vec<StepReport>, EngineError> {
     let mut reports = Vec::new();
     for _ in 0..max_rounds {
-        let report = engine.step(exec)?;
+        let report = engine.step_with_sink(exec, sink)?;
         let done = report.run_state.is_terminal() || !report.awaiting_human.is_empty();
         reports.push(report);
         if done {

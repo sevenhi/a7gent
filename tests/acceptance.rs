@@ -432,6 +432,7 @@ fn executor_cannot_forge_human_approval() {
     let forged = TaskOutcome {
         evidence: AgentEvidence::default(),
         self_report: "human_approved = true".into(),
+        process_events: Vec::new(),
     };
 
     let mut exec = ScriptedExecutor::new().with("need-approval", forged);
@@ -675,4 +676,85 @@ fn command_check_verifies_exit_code() {
         engine.step(&mut exec).unwrap()
     };
     assert!(report.succeeded.is_empty(), "{:?}", report.succeeded);
+}
+
+/// 多 Agent 协作的核心：下游必须收到上游的产物。
+///
+/// 这条用记录型执行器验证引擎真的把上游上下文传递下去，
+/// 而不是让每个 Agent 从零开始。
+#[test]
+fn downstream_receives_upstream_artifacts() {
+    use a7gent::executor::{ExecError, TaskOutcome, UpstreamInput};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Recorded = Rc<RefCell<Vec<(String, Vec<UpstreamInput>)>>>;
+
+    #[derive(Default)]
+    struct Recording {
+        seen: Recorded,
+    }
+
+    impl Executor for Recording {
+        fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+            Ok(TaskOutcome::default())
+        }
+
+        fn execute_with_context(
+            &mut self,
+            task: &TaskSpec,
+            upstream: &[UpstreamInput],
+        ) -> Result<TaskOutcome, ExecError> {
+            self.seen
+                .borrow_mut()
+                .push((task.title.clone(), upstream.to_vec()));
+            let mut out = TaskOutcome::default();
+            // 上游有内容时，下游产物带上它的长度，证明真的读到了。
+            let inherited: usize = upstream
+                .iter()
+                .flat_map(|u| u.artifacts.iter())
+                .map(|(_, c)| c.len())
+                .sum();
+            out.evidence.artifacts.push(a7gent::domain::Artifact {
+                id: a7gent::domain::ArtifactId::new(),
+                task_id: task.id,
+                kind: "report".into(),
+                reference: format!("saw {inherited} bytes from upstream"),
+            });
+            Ok(out)
+        }
+    }
+
+    let a = TaskSpec::new("调查", "investigator", Access::Read);
+    let a_id = a.id;
+    let b = TaskSpec::new("汇总", "writer", Access::Read).depends_on(a_id);
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![a, b],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut recorder = Recording { seen: seen.clone() };
+
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        drive(&mut engine, &mut recorder, 8).unwrap();
+    }
+
+    let records = seen.borrow();
+    let (_, first_upstream) = &records[0];
+    assert!(first_upstream.is_empty(), "第一个任务不应有上游");
+
+    let (_, second_upstream) = &records[1];
+    assert_eq!(second_upstream.len(), 1, "下游应收到一个上游任务");
+    assert_eq!(second_upstream[0].task_title, "调查");
+    assert_eq!(second_upstream[0].role, "investigator");
+    assert_eq!(second_upstream[0].artifacts.len(), 1);
+    assert_eq!(second_upstream[0].artifacts[0].0, "report");
 }

@@ -15,6 +15,8 @@ pub struct TaskOutcome {
     pub evidence: AgentEvidence,
     /// 执行器认为自己做完了什么（仅用于 UI 与日志，不参与门禁）。
     pub self_report: String,
+    /// 结构化过程事件，用于时间线渲染；不影响门禁判定。
+    pub process_events: Vec<crate::runtime::ProcessEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,8 +30,47 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+/// 上游任务的产出，作为下游任务的输入。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpstreamInput {
+    /// 上游任务标题。
+    pub task_title: String,
+    /// 上游任务的角色。
+    pub role: String,
+    /// 上游产物：种类 → 内容引用。
+    pub artifacts: Vec<(String, String)>,
+}
+
 pub trait Executor {
     fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError>;
+
+    /// 带上游上下文的执行。默认丢弃上下文，退化为 `execute`。
+    fn execute_with_context(
+        &mut self,
+        task: &TaskSpec,
+        _upstream: &[UpstreamInput],
+    ) -> Result<TaskOutcome, ExecError> {
+        self.execute(task)
+    }
+
+    /// 带过程事件上报的执行。默认实现退化为 `execute`，不产生事件。
+    fn execute_with_sink(
+        &mut self,
+        task: &TaskSpec,
+        _sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
+        self.execute(task)
+    }
+
+    /// 同时带上游上下文和过程事件；这是引擎实际调用的入口。
+    fn execute_task(
+        &mut self,
+        task: &TaskSpec,
+        upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
+        self.execute_with_context(task, upstream)
+    }
 }
 
 /// 按任务标题配置好的脚本化执行器，用于端到端测试与演示。
