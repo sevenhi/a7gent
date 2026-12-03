@@ -1,0 +1,256 @@
+//! 计划编译与 DAG 校验。
+//!
+//! 计划是"这次具体做什么"。所有结构约束在这里一次校验完，
+//! 调度器因此可以假定计划已经合法。
+
+use crate::domain::{Access, TaskId};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gate {
+    /// 必须提交指定种类的产物。
+    ArtifactRequired { kind: String },
+    /// 指定的检查必须通过（`passed == true`）。
+    CommandCheck { check_id: String },
+    /// 同一 check_id 必须"修复前失败、修复后通过"。
+    ReproductionChanged { check_id: String },
+    /// 必须有一份指定角色给出 Pass 的评审。
+    AgentReview { reviewer_role: String },
+    /// 必须由人确认。永远不能自动通过。
+    HumanApproval,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskSpec {
+    pub id: TaskId,
+    pub title: String,
+    pub role: String,
+    pub access: Access,
+    pub depends_on: Vec<TaskId>,
+    pub gates: Vec<Gate>,
+    pub max_attempts: u32,
+}
+
+impl TaskSpec {
+    pub fn new(title: impl Into<String>, role: impl Into<String>, access: Access) -> Self {
+        Self {
+            id: TaskId::new(),
+            title: title.into(),
+            role: role.into(),
+            access,
+            depends_on: Vec::new(),
+            gates: Vec::new(),
+            max_attempts: 1,
+        }
+    }
+
+    pub fn depends_on(mut self, dep: TaskId) -> Self {
+        self.depends_on.push(dep);
+        self
+    }
+
+    pub fn gate(mut self, gate: Gate) -> Self {
+        self.gates.push(gate);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Plan {
+    pub objective: String,
+    pub workflow: String,
+    pub workflow_version: u32,
+    pub tasks: Vec<TaskSpec>,
+    pub max_parallel: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanError(pub String);
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+impl Plan {
+    pub fn validate(&self) -> Result<(), PlanError> {
+        if self.tasks.is_empty() {
+            return Err(PlanError("计划至少需要一个任务".into()));
+        }
+        if self.max_parallel == 0 {
+            return Err(PlanError("max_parallel 必须大于 0".into()));
+        }
+
+        let mut by_id: BTreeMap<TaskId, &TaskSpec> = BTreeMap::new();
+        for task in &self.tasks {
+            if by_id.insert(task.id, task).is_some() {
+                return Err(PlanError(format!("任务 id 重复: {}", task.id)));
+            }
+            if task.role.trim().is_empty() {
+                return Err(PlanError(format!("任务 {} 缺少角色", task.title)));
+            }
+            if task.max_attempts == 0 {
+                return Err(PlanError(format!(
+                    "任务 {} 的 max_attempts 必须大于 0",
+                    task.title
+                )));
+            }
+        }
+
+        for task in &self.tasks {
+            let mut seen = BTreeSet::new();
+            for dep in &task.depends_on {
+                if dep == &task.id {
+                    return Err(PlanError(format!("任务 {} 依赖自身", task.title)));
+                }
+                if !by_id.contains_key(dep) {
+                    return Err(PlanError(format!(
+                        "任务 {} 依赖了不存在的任务 {}",
+                        task.title, dep
+                    )));
+                }
+                if !seen.insert(*dep) {
+                    return Err(PlanError(format!(
+                        "任务 {} 重复声明依赖 {}",
+                        task.title, dep
+                    )));
+                }
+            }
+        }
+
+        if let Some(cycle) = self.find_cycle(&by_id) {
+            let names: Vec<String> = cycle.iter().map(|id| by_id[id].title.clone()).collect();
+            return Err(PlanError(format!("依赖成环: {}", names.join(" -> "))));
+        }
+
+        Ok(())
+    }
+
+    /// Kahn 拓扑排序；返回剩余环节点（如果存在）。
+    fn find_cycle(&self, by_id: &BTreeMap<TaskId, &TaskSpec>) -> Option<Vec<TaskId>> {
+        let mut indegree: BTreeMap<TaskId, usize> = BTreeMap::new();
+        let mut children: BTreeMap<TaskId, Vec<TaskId>> = BTreeMap::new();
+        for task in &self.tasks {
+            indegree.entry(task.id).or_insert(0);
+            for dep in &task.depends_on {
+                *indegree.entry(task.id).or_insert(0) += 1;
+                children.entry(*dep).or_default().push(task.id);
+            }
+        }
+
+        let mut queue: VecDeque<TaskId> = indegree
+            .iter()
+            .filter(|(_, &v)| v == 0)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut visited = 0usize;
+        while let Some(id) = queue.pop_front() {
+            visited += 1;
+            for child in children.get(&id).cloned().unwrap_or_default() {
+                if let Some(v) = indegree.get_mut(&child) {
+                    *v -= 1;
+                    if *v == 0 {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+
+        if visited == by_id.len() {
+            return None;
+        }
+
+        // 只返回仍然有入度的节点，让错误信息指向真正的环。
+        let mut ring: Vec<TaskId> = indegree
+            .into_iter()
+            .filter(|(_, v)| *v > 0)
+            .map(|(k, _)| k)
+            .collect();
+        ring.sort();
+        Some(ring)
+    }
+
+    pub fn task(&self, id: TaskId) -> Option<&TaskSpec> {
+        self.tasks.iter().find(|t| t.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(tasks: Vec<TaskSpec>) -> Plan {
+        Plan {
+            objective: "test".into(),
+            workflow: "test".into(),
+            workflow_version: 1,
+            tasks,
+            max_parallel: 2,
+        }
+    }
+
+    #[test]
+    fn rejects_empty_plan() {
+        assert!(plan(vec![]).validate().is_err());
+    }
+
+    #[test]
+    fn rejects_missing_dependency() {
+        let a = TaskSpec::new("a", "dev", Access::Read);
+        let b = TaskSpec::new("b", "dev", Access::Read).depends_on(TaskId::new());
+        let err = plan(vec![a, b]).validate().unwrap_err();
+        assert!(err.0.contains("不存在"), "got {}", err);
+    }
+
+    #[test]
+    fn rejects_self_dependency() {
+        let mut a = TaskSpec::new("a", "dev", Access::Read);
+        let id = a.id;
+        a.depends_on.push(id);
+        assert!(plan(vec![a]).validate().is_err());
+    }
+
+    #[test]
+    fn rejects_cycle_and_names_tasks() {
+        let a = TaskSpec::new("alpha", "dev", Access::Read);
+        let a_id = a.id;
+        let b = TaskSpec::new("beta", "dev", Access::Read).depends_on(a_id);
+        let b_id = b.id;
+        let mut a = a;
+        a.depends_on.push(b_id);
+        let err = plan(vec![a, b]).validate().unwrap_err();
+        assert!(err.0.contains("成环"), "got {}", err);
+        assert!(
+            err.0.contains("alpha") && err.0.contains("beta"),
+            "got {}",
+            err
+        );
+    }
+
+    #[test]
+    fn accepts_diamond() {
+        let a = TaskSpec::new("a", "dev", Access::Read);
+        let a_id = a.id;
+        let b = TaskSpec::new("b", "dev", Access::Read).depends_on(a_id);
+        let b_id = b.id;
+        let c = TaskSpec::new("c", "dev", Access::Read).depends_on(a_id);
+        let c_id = c.id;
+        let d = TaskSpec::new("d", "dev", Access::Read)
+            .depends_on(b_id)
+            .depends_on(c_id);
+        assert!(plan(vec![a, b, c, d]).validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_zero_parallelism() {
+        let a = TaskSpec::new("a", "dev", Access::Read);
+        let mut p = plan(vec![a]);
+        p.max_parallel = 0;
+        assert!(p.validate().is_err());
+    }
+}
