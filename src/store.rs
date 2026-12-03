@@ -42,6 +42,7 @@ impl Store {
         conn.execute_batch(
             r#"
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY,
@@ -123,19 +124,6 @@ impl Store {
             )
             .optional()
             .map(|v| v.map(|s| from_json(&s)))
-    }
-
-    /// 仅供引擎内部使用：外部模块不能直接改 Run 状态。
-    pub(crate) fn set_run_state_raw(
-        &mut self,
-        run_id: RunId,
-        state: RunState,
-    ) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "UPDATE runs SET state = ?1 WHERE id = ?2",
-            params![json(&state), run_id.to_string()],
-        )?;
-        Ok(())
     }
 
     pub fn load_plan(&self, run_id: RunId) -> rusqlite::Result<Option<Plan>> {
@@ -297,6 +285,107 @@ impl Store {
         self.save_evidence(run_id, task_id, &evidence)
     }
 
+    /// 状态迁移与对应事件在同一事务内写入。
+    ///
+    /// 崩溃恢复看到的状态一定伴随事件；不会出现"状态变了但时间线里没有"。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transition_task_atomic(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        next: TaskState,
+        actor: &str,
+        kind: &str,
+        payload: serde_json::Value,
+        ts_millis: i64,
+    ) -> rusqlite::Result<EventEnvelope> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3",
+            params![json(&next), run_id.to_string(), task_id.to_string()],
+        )?;
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+            params![run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        let event = EventEnvelope {
+            event_id: EventId::new(),
+            sequence: next_seq as u64,
+            ts_millis,
+            run_id,
+            task_id: Some(task_id),
+            actor: actor.to_string(),
+            kind: kind.to_string(),
+            payload: payload.clone(),
+        };
+        tx.execute(
+            "INSERT INTO events
+                (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                run_id.to_string(),
+                next_seq,
+                event.event_id.to_string(),
+                ts_millis,
+                task_id.to_string(),
+                actor,
+                kind,
+                payload.to_string(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// Run 状态迁移与事件同事务写入。
+    pub(crate) fn transition_run_atomic(
+        &mut self,
+        run_id: RunId,
+        next: RunState,
+        actor: &str,
+        kind: &str,
+        payload: serde_json::Value,
+        ts_millis: i64,
+    ) -> rusqlite::Result<EventEnvelope> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE runs SET state = ?1 WHERE id = ?2",
+            params![json(&next), run_id.to_string()],
+        )?;
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+            params![run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        let event = EventEnvelope {
+            event_id: EventId::new(),
+            sequence: next_seq as u64,
+            ts_millis,
+            run_id,
+            task_id: None,
+            actor: actor.to_string(),
+            kind: kind.to_string(),
+            payload: payload.clone(),
+        };
+        tx.execute(
+            "INSERT INTO events
+                (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)",
+            params![
+                run_id.to_string(),
+                next_seq,
+                event.event_id.to_string(),
+                ts_millis,
+                actor,
+                kind,
+                payload.to_string(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
     /// 追加事件；`sequence` 在事务内分配，调用方无需维护。
     pub fn append_event(
         &mut self,
@@ -432,7 +521,16 @@ mod tests {
             store
                 .set_task_state_raw(run, task, TaskState::Ready)
                 .unwrap();
-            store.set_run_state_raw(run, RunState::Ready).unwrap();
+            store
+                .transition_run_atomic(
+                    run,
+                    RunState::Ready,
+                    "test",
+                    "test",
+                    serde_json::json!({}),
+                    0,
+                )
+                .unwrap();
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.task_state(run, task).unwrap(), Some(TaskState::Ready));

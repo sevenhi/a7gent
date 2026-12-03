@@ -42,11 +42,15 @@ Runtime    在哪台设备执行         ← 可替换边界（v0.1 尚未实现
 | 执行前必须显式批准计划 | `src/engine.rs` | `tests/acceptance.rs` |
 | 状态写口不对执行器开放 | `src/store.rs` | `tests/acceptance.rs` |
 | 执行器无法伪造人工放行 | `src/domain.rs` | `tests/acceptance.rs` |
+| 门禁取最新证据（重试不掩盖失败） | `src/gate.rs` | `tests/acceptance.rs` |
+| 状态与事件同事务写入 | `src/store.rs` | `tests/acceptance.rs` |
+| 崩溃遗留 Running 回收为失败 | `src/engine.rs` | `tests/acceptance.rs` |
+| 被拒绝的验收无副作用 | `src/engine.rs` | `tests/acceptance.rs` |
 
 ## 开发
 
 ```bash
-cargo test          # 48 单元 + 15 端到端
+cargo test          # 48 单元 + 20 端到端
 cargo clippy --all-targets
 cargo fmt --check
 ```

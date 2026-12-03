@@ -4,7 +4,7 @@
 
 use a7gent::domain::{Access, CheckPhase, RunId, RunState, TaskState, Verdict};
 use a7gent::engine::{drive, Engine, EngineError};
-use a7gent::executor::{outcome, ScriptedExecutor};
+use a7gent::executor::{outcome, Executor, ScriptedExecutor};
 use a7gent::plan::{Gate, Plan, TaskSpec};
 use a7gent::store::Store;
 use a7gent::workflow;
@@ -270,22 +270,68 @@ fn ac8_success_is_traceable_to_evidence() {
         drive(&mut engine, &mut exec, 64).unwrap()
     };
 
-    let verify = plan.tasks.iter().find(|t| t.title == "同场景复验").unwrap();
-    assert_eq!(
-        store.task_state(run, verify.id).unwrap(),
-        Some(TaskState::Succeeded)
-    );
-    let evidence = store.evidence(run, verify.id).unwrap();
-    assert!(
-        evidence.artifacts.iter().any(|a| a.kind == "verification"),
-        "复验任务必须有 verification 产物"
-    );
-    assert!(
-        evidence
-            .checks
+    // PLAN 第 8 条要求"每个任务"的成功都可追溯，所以逐任务核对全部门禁。
+    let states = store.task_states(run).unwrap();
+    let mut checked = 0;
+    for task in &plan.tasks {
+        let state = states
             .iter()
-            .any(|c| c.check_id == "tests" && c.passed),
-        "复验任务必须有通过的 tests 检查"
+            .find(|(id, _)| *id == task.id)
+            .map(|(_, s)| *s)
+            .unwrap();
+        if state != TaskState::Succeeded {
+            continue;
+        }
+        checked += 1;
+        let evidence = store.evidence(run, task.id).unwrap();
+        for gate in &task.gates {
+            match gate {
+                Gate::ArtifactRequired { kind } => assert!(
+                    evidence.artifacts.iter().any(|a| &a.kind == kind),
+                    "任务 {} 缺少产物 {kind}",
+                    task.title
+                ),
+                Gate::CommandCheck { check_id } => assert!(
+                    evidence
+                        .checks
+                        .iter()
+                        .any(|c| &c.check_id == check_id && c.passed),
+                    "任务 {} 缺少通过的检查 {check_id}",
+                    task.title
+                ),
+                Gate::ReproductionChanged { check_id } => {
+                    assert!(
+                        evidence.checks.iter().any(|c| &c.check_id == check_id
+                            && c.phase == CheckPhase::Before
+                            && !c.passed),
+                        "任务 {} 缺少修复前失败记录",
+                        task.title
+                    );
+                    assert!(
+                        evidence.checks.iter().any(|c| &c.check_id == check_id
+                            && c.phase == CheckPhase::After
+                            && c.passed),
+                        "任务 {} 缺少修复后通过记录",
+                        task.title
+                    );
+                }
+                Gate::AgentReview { reviewer_role } => assert!(
+                    evidence
+                        .reviews
+                        .iter()
+                        .any(|r| &r.reviewer_role == reviewer_role && r.verdict == Verdict::Pass),
+                    "任务 {} 缺少 {reviewer_role} 的通过评审",
+                    task.title
+                ),
+                Gate::HumanApproval => {
+                    assert!(evidence.human_approved, "任务 {} 缺少人工放行", task.title)
+                }
+            }
+        }
+    }
+    assert!(
+        checked >= 5,
+        "应逐任务检查至少 5 个成功任务，实际 {checked}"
     );
 
     // 人工门禁未放行前不应自动验收。
@@ -452,4 +498,181 @@ fn state_writers_are_not_public_api() {
         !source.contains("pub fn set_run_state("),
         "不得暴露无校验的公开 Run 状态写口"
     );
+}
+
+/// 回归：重试后，历史"通过"的检查不能掩盖本次失败。
+#[test]
+fn retry_cannot_hide_current_failure_behind_old_pass() {
+    let mut t = TaskSpec::new("flaky", "dev", Access::Write)
+        .gate(Gate::CommandCheck {
+            check_id: "c".into(),
+        })
+        .gate(Gate::ArtifactRequired {
+            kind: "diff".into(),
+        });
+    t.max_attempts = 2;
+    let task_id = t.id;
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![t],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    // 第一次：检查通过，但缺 diff → 失败重试
+    // 第二次：diff 补齐，但检查失败 → 本次不通过，任务必须失败
+    let mut exec =
+        ScriptedExecutor::new().with("flaky", outcome().check("c", CheckPhase::After, true));
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine.step(&mut exec).unwrap();
+    }
+    let mut exec2 = ScriptedExecutor::new().with(
+        "flaky",
+        outcome()
+            .artifact("diff")
+            .check("c", CheckPhase::After, false),
+    );
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.step(&mut exec2).unwrap();
+    }
+
+    assert_eq!(
+        store.task_state(run, task_id).unwrap(),
+        Some(TaskState::Failed),
+        "本次检查失败不能被上一次的成功记录掩盖"
+    );
+}
+
+/// 回归：崩溃遗留的 Running 任务必须被回收为失败，不能永久卡住 Run。
+#[test]
+fn stale_running_is_recovered_as_failed() {
+    let plan = workflow::investigation("x");
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+    let task_id = plan.tasks[0].id;
+
+    // 模拟崩溃：执行器 panic 中断，此时状态已经写成 Running 但没有结果。
+    struct Crashing;
+    impl Executor for Crashing {
+        fn execute(
+            &mut self,
+            _t: &TaskSpec,
+        ) -> Result<a7gent::executor::TaskOutcome, a7gent::executor::ExecError> {
+            panic!("simulated crash");
+        }
+    }
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let mut exec = Crashing;
+        let _ = engine.step(&mut exec);
+    }));
+    assert!(crashed.is_err(), "构造函数应 panic");
+    drop(std::panic::take_hook());
+    let _ = task_id;
+
+    // 重开引擎时应把它标成失败。
+    {
+        let _engine = Engine::new(&mut store, run).unwrap();
+    }
+    assert_eq!(
+        store.task_state(run, task_id).unwrap(),
+        Some(TaskState::Failed)
+    );
+    let events = store.events(run).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "task.recovered_as_failed"),
+        "恢复动作必须留下事件"
+    );
+}
+
+/// 回归：状态迁移与事件必须同时存在（同一事务）。
+#[test]
+fn every_state_change_has_a_matching_event() {
+    let plan = workflow::investigation("x");
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+    let mut exec = demo_for(&plan);
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        drive(&mut engine, &mut exec, 8).unwrap();
+    }
+
+    let events = store.events(run).unwrap();
+    let state_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "task.state_changed")
+        .collect();
+    let states = store.task_states(run).unwrap();
+    assert!(
+        state_events.len() >= states.len(),
+        "每个任务的状态变化都应有事件: {} 事件 vs {} 任务",
+        state_events.len(),
+        states.len()
+    );
+}
+
+/// 回归：`accept` 被拒绝时不得留下任何状态副作用。
+#[test]
+fn rejected_accept_has_no_side_effect() {
+    let plan = workflow::investigation("x");
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    let before = store.run_state(run).unwrap();
+    let before_tasks = store.task_states(run).unwrap();
+    let before_events = store.events(run).unwrap().len();
+
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        assert!(engine.accept().is_err());
+    }
+
+    assert_eq!(store.run_state(run).unwrap(), before);
+    assert_eq!(store.task_states(run).unwrap(), before_tasks);
+    assert_eq!(store.events(run).unwrap().len(), before_events);
+}
+
+/// 回归：`CommandCheck` 必须校验退出码，`passed` 标记不能单独决定结果。
+#[test]
+fn command_check_verifies_exit_code() {
+    use a7gent::domain::CheckResult;
+
+    let task = TaskSpec::new("a", "dev", Access::Write).gate(Gate::CommandCheck {
+        check_id: "c".into(),
+    });
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![task],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+
+    // passed=true 但退出码是 1：自相矛盾，必须判失败。
+    let mut forged = outcome();
+    forged.evidence.checks.push(CheckResult {
+        check_id: "c".into(),
+        phase: CheckPhase::After,
+        passed: true,
+        exit_code: Some(1),
+        output_ref: None,
+    });
+
+    let mut exec = ScriptedExecutor::new().with("a", forged);
+    let report = {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine.step(&mut exec).unwrap()
+    };
+    assert!(report.succeeded.is_empty(), "{:?}", report.succeeded);
 }

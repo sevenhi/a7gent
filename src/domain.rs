@@ -147,11 +147,17 @@ impl RunState {
         matches!(
             (self, next),
             (Draft, Planning)
+                | (Draft, Cancelled)
+                | (Draft, Failed)
                 | (Planning, AwaitingApproval)
+                | (Planning, Cancelled)
+                | (Planning, Failed)
                 | (AwaitingApproval, Ready)
                 | (AwaitingApproval, Cancelled)
+                | (AwaitingApproval, Failed)
                 | (Ready, Running)
                 | (Ready, Cancelled)
+                | (Ready, Failed)
                 | (Running, Paused)
                 | (Running, Blocked)
                 | (Running, Reviewing)
@@ -159,12 +165,14 @@ impl RunState {
                 | (Running, Cancelled)
                 | (Paused, Running)
                 | (Paused, Cancelled)
+                | (Paused, Failed)
                 | (Blocked, Running)
                 | (Blocked, Failed)
                 | (Blocked, Cancelled)
                 | (Reviewing, Accepted)
                 | (Reviewing, Running)
                 | (Reviewing, Failed)
+                | (Reviewing, Cancelled)
         )
     }
 }

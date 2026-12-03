@@ -67,7 +67,10 @@ Task: Pending → Ready → Running → Succeeded
 5. 计划不得有环、不得引用不存在的依赖、不得超过 `max_tasks`。
 6. 结果未知（进程消失且无结果）标 `Failed` 或 `Unknown`，不得视为成功。
 7. 执行前必须显式调用 `approve_plan()`；`step()` 不会代替用户批准计划。
-8. 状态写口是 `pub(crate)` 的 raw 接口，只有引擎能改状态；执行器只能提交 `AgentEvidence`。
+8. 状态写口是 `pub(crate)` 的接口，只有引擎能改状态；执行器只能提交 `AgentEvidence`。
+9. 状态迁移与对应事件在同一 SQLite 事务内写入。
+10. 门禁取同一 check_id 的**最新**记录，重试后旧记录不能掩盖本次失败。
+11. 启动时把遗留的 `Running` 任务视为结果未知，标记 `Failed` 并记录事件。
 
 ## 6. 门禁
 

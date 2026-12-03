@@ -37,7 +37,13 @@ pub fn evaluate(gates: &[Gate], evidence: &TaskEvidence) -> Result<(), Vec<GateF
                 .map(|_| ())
                 .ok_or_else(|| GateFailure::new(format!("artifact:{kind}"), "缺少必需产物")),
             Gate::CommandCheck { check_id } => {
-                match evidence.checks.iter().find(|c| &c.check_id == check_id) {
+                // 取最新一条：重试后旧记录不能掩盖本次失败。
+                match evidence
+                    .checks
+                    .iter()
+                    .rev()
+                    .find(|c| &c.check_id == check_id)
+                {
                     None => Err(GateFailure::new(
                         format!("check:{check_id}"),
                         "没有该检查的记录",
@@ -45,17 +51,25 @@ pub fn evaluate(gates: &[Gate], evidence: &TaskEvidence) -> Result<(), Vec<GateF
                     Some(c) if !c.passed => {
                         Err(GateFailure::new(format!("check:{check_id}"), "检查未通过"))
                     }
+                    // passed 标记必须和退出码一致，否则视为矛盾证据。
+                    Some(c) if c.exit_code.is_some_and(|code| code != 0) => Err(GateFailure::new(
+                        format!("check:{check_id}"),
+                        format!("退出码非 0: {:?}", c.exit_code),
+                    )),
                     Some(_) => Ok(()),
                 }
             }
             Gate::ReproductionChanged { check_id } => {
+                // 同样取最新一条，避免历史记录掩盖本次结果。
                 let before = evidence
                     .checks
                     .iter()
+                    .rev()
                     .find(|c| &c.check_id == check_id && c.phase == CheckPhase::Before);
                 let after = evidence
                     .checks
                     .iter()
+                    .rev()
                     .find(|c| &c.check_id == check_id && c.phase == CheckPhase::After);
                 match (before, after) {
                     (None, _) => Err(GateFailure::new(

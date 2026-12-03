@@ -69,6 +69,27 @@ impl<'a> Engine<'a> {
             .ok_or_else(|| EngineError::Store("run 不存在".into()))?;
         plan.validate()
             .map_err(|e| EngineError::InvalidPlan(e.to_string()))?;
+
+        // 崩溃恢复：上一个进程留下的 Running 没有结果，按 PLAN 第 5 节
+        // 标记为 Failed，绝不允许它永久占用 Run。
+        let stale: Vec<TaskId> = store
+            .task_states(run_id)?
+            .into_iter()
+            .filter(|(_, s)| *s == TaskState::Running)
+            .map(|(id, _)| id)
+            .collect();
+        for id in stale {
+            store.set_task_state_raw(run_id, id, TaskState::Failed)?;
+            store.append_event(
+                run_id,
+                Some(id),
+                "core",
+                "task.recovered_as_failed",
+                serde_json::json!({ "reason": "进程重启时任务仍在 Running，结果未知" }),
+                now_millis(),
+            )?;
+        }
+
         Ok(Self {
             store,
             run_id,
@@ -284,13 +305,28 @@ impl<'a> Engine<'a> {
             run_state: RunState::Reviewing,
             events: vec![],
         };
-        self.update_run_state(&mut report)?;
-        if report.run_state != RunState::Reviewing {
+        // 先校验，再写任何状态：拒绝请求不能产生副作用。
+        let current = self
+            .store
+            .run_state(self.run_id)?
+            .unwrap_or(RunState::Draft);
+        if current != RunState::Reviewing {
             return Err(EngineError::Store(format!(
-                "Run 不在待验收状态（当前 {:?}）",
-                report.run_state
+                "Run 不在待验收状态（当前 {current:?}）"
             )));
         }
+        let states = self.store.task_states(self.run_id)?;
+        if let Some((id, state)) = states.iter().find(|(_, s)| !s.is_terminal()) {
+            return Err(EngineError::Store(format!(
+                "还有未完成任务 {id}（{state:?}），不能验收"
+            )));
+        }
+        if let Some((id, state)) = states.iter().find(|(_, s)| s.is_failure()) {
+            return Err(EngineError::Store(format!(
+                "任务 {id} 失败（{state:?}），不能验收"
+            )));
+        }
+        report.run_state = current;
         self.set_run_state(RunState::Accepted, &mut report)?;
         self.store.append_event(
             self.run_id,
@@ -347,14 +383,6 @@ impl<'a> Engine<'a> {
             .unwrap_or(RunState::Running);
         if current != next {
             self.set_run_state(next, report)?;
-            self.store.append_event(
-                self.run_id,
-                None,
-                "core",
-                "run.state_changed",
-                serde_json::json!({ "from": current, "to": next }),
-                (self.clock)(),
-            )?;
         } else {
             report.run_state = next;
         }
@@ -380,10 +408,10 @@ impl<'a> Engine<'a> {
                 "非法状态迁移 {task_id}: {current:?} -> {next:?}"
             )));
         }
-        self.store.set_task_state_raw(self.run_id, task_id, next)?;
-        let event = self.store.append_event(
+        let event = self.store.transition_task_atomic(
             self.run_id,
-            Some(task_id),
+            task_id,
+            next,
             "core",
             "task.state_changed",
             serde_json::json!({ "from": current, "to": next, "reason": reason }),
@@ -447,7 +475,15 @@ impl<'a> Engine<'a> {
                 "非法 Run 状态迁移: {current:?} -> {next:?}"
             )));
         }
-        self.store.set_run_state_raw(self.run_id, next)?;
+        let event = self.store.transition_run_atomic(
+            self.run_id,
+            next,
+            "core",
+            "run.state_changed",
+            serde_json::json!({ "from": current, "to": next }),
+            (self.clock)(),
+        )?;
+        report.events.push(event);
         report.run_state = next;
         Ok(())
     }
