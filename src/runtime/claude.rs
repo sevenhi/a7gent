@@ -88,9 +88,7 @@ impl ClaudeStreamParser {
             | ("system", "task_started")
             | ("system", "task_progress")
             | ("system", "task_notification")
-            | ("system", "tool_progress") => {
-                ProcessEvent::new(seq, Activity::Other, String::new())
-            }
+            | ("system", "tool_progress") => ProcessEvent::new(seq, Activity::Other, String::new()),
             ("assistant", _) => self.assistant_event(seq, value),
             ("user", _) => self.user_event(seq, value),
             // 工具进度不是动作本身，静默。
@@ -453,10 +451,7 @@ mod tests {
             "task_progress",
         ] {
             let line = format!(r#"{{"type":"system","subtype":"{subtype}"}}"#);
-            assert!(
-                p.push_line(&line).is_none(),
-                "{subtype} 不应产生可见事件"
-            );
+            assert!(p.push_line(&line).is_none(), "{subtype} 不应产生可见事件");
         }
         // 但真正的会话建立仍然可见。
         assert!(p
