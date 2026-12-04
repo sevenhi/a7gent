@@ -71,6 +71,16 @@ pub struct TaskSpec {
     /// 引擎要执行的检查。门禁通过 `check_id` 引用它们。
     #[serde(default)]
     pub checks: Vec<CheckSpec>,
+    /// 失败时打回哪个上游任务（必须是祖先）。`None` 表示只重试自身。
+    #[serde(default)]
+    pub reject_to: Option<TaskId>,
+    /// 上游最多被打回几次。超出后转人工决策，而不是直接失败。
+    #[serde(default = "default_max_reworks")]
+    pub max_reworks: u32,
+}
+
+fn default_max_reworks() -> u32 {
+    2
 }
 
 impl TaskSpec {
@@ -84,6 +94,8 @@ impl TaskSpec {
             gates: Vec::new(),
             max_attempts: 1,
             checks: Vec::new(),
+            reject_to: None,
+            max_reworks: default_max_reworks(),
         }
     }
 
@@ -94,6 +106,12 @@ impl TaskSpec {
 
     pub fn gate(mut self, gate: Gate) -> Self {
         self.gates.push(gate);
+        self
+    }
+
+    /// 声明"失败时打回这个上游任务"。
+    pub fn reject_to(mut self, upstream: TaskId) -> Self {
+        self.reject_to = Some(upstream);
         self
     }
 
@@ -178,12 +196,50 @@ impl Plan {
             }
         }
 
+        // `reject_to` 必须是祖先，否则返工会绕成环或指向无关任务（M6）。
+        for task in &self.tasks {
+            if let Some(target) = task.reject_to {
+                if target == task.id {
+                    return Err(PlanError(format!("任务 {} 不能打回自己", task.title)));
+                }
+                if !by_id.contains_key(&target) {
+                    return Err(PlanError(format!(
+                        "任务 {} 的打回目标 {target} 不存在",
+                        task.title
+                    )));
+                }
+                let ancestors = self.ancestors_of(task.id, &by_id);
+                if !ancestors.contains(&target) {
+                    return Err(PlanError(format!(
+                        "任务 {} 的打回目标必须是它的祖先",
+                        task.title
+                    )));
+                }
+            }
+        }
+
         if let Some(cycle) = self.find_cycle(&by_id) {
             let names: Vec<String> = cycle.iter().map(|id| by_id[id].title.clone()).collect();
             return Err(PlanError(format!("依赖成环: {}", names.join(" -> "))));
         }
 
         Ok(())
+    }
+
+    /// 某任务的全部祖先（沿 `depends_on` 反向遍历）。
+    fn ancestors_of(&self, id: TaskId, by_id: &BTreeMap<TaskId, &TaskSpec>) -> BTreeSet<TaskId> {
+        let mut out = BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if let Some(t) = by_id.get(&cur) {
+                for dep in &t.depends_on {
+                    if out.insert(*dep) {
+                        stack.push(*dep);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Kahn 拓扑排序；返回剩余环节点（如果存在）。

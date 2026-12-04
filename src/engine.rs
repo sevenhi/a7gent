@@ -267,11 +267,16 @@ impl<'a> Engine<'a> {
         // 这里用 mpsc 收集结果，许可在 join 前释放。
         let (tx, rx) = mpsc::channel();
         let permits = std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1)));
+        // 每个在跑的任务一个取消令牌：决定 rework 时可以立刻通知下游。
+        let mut cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken> =
+            std::collections::BTreeMap::new();
 
         for (id, task, upstream, exec_id) in jobs {
             let tx = tx.clone();
             let permits = permits.clone();
             let exec = factory.create();
+            let cancel = crate::executor::CancelToken::new();
+            cancels.insert(id, cancel.clone());
             std::thread::Builder::new()
                 .name(format!("a7-task-{id}"))
                 .spawn(move || {
@@ -288,8 +293,9 @@ impl<'a> Engine<'a> {
                     }
                     let mut exec = exec;
                     let mut buf = crate::runtime::CollectingSink::default();
+                    let cancel_inner = cancel.clone();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        exec.execute_task(&task, &upstream, &mut buf)
+                        exec.execute_with_cancel(&task, &upstream, &mut buf, &cancel_inner)
                     }));
                     let payload = match result {
                         Ok(Ok(outcome)) => Ok((outcome, buf.events)),
@@ -307,91 +313,177 @@ impl<'a> Engine<'a> {
         }
         drop(tx);
 
-        #[allow(clippy::type_complexity)]
+        // 流式回收（M4）：**边收边处理**，而不是等所有线程结束。
+        //
+        // 为什么必须这样：rework 判定发生在结果处理时，
+        // 若等全部回收完再判定，"正在跑的下游"已经跑完，没有可取消的对象。
+        // 现在每收到一个结果就判定；若判定为返工，立刻通知仍在跑的任务取消。
+        let mut pending: std::collections::BTreeSet<TaskId> =
+            self.plan.tasks.iter().map(|t| t.id).collect();
         let mut results: std::collections::BTreeMap<
             TaskId,
             (crate::domain::ExecutionId, Result<_, String>),
         > = std::collections::BTreeMap::new();
-        for (id, exec_id, payload) in rx {
-            results.insert(id, (exec_id, payload));
-        }
+        let mut rework_upstream: Option<TaskId> = None;
 
-        // 串行落盘：按计划顺序处理，保证事件顺序确定。
-        for task in self.plan.tasks.clone() {
-            let Some((exec_id, payload)) = results.remove(&task.id) else {
-                continue;
+        // 用非阻塞轮询，而不是 `for .. in rx`：
+        // `for` 会在所有发送端 drop 前一直等，而慢任务持有着 tx，
+        // 于是"取消后立即返回"仍然要等慢任务结束。
+        // 轮询允许我们在决定返工、发出取消后**立刻退出**。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        'stream: loop {
+            let next = match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(v) => Some(v),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if std::time::Instant::now() > deadline {
+                        break 'stream;
+                    }
+                    // 已经决定返工：不必等剩余任务。
+                    if rework_upstream.is_some() {
+                        break 'stream;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'stream,
             };
-            match payload {
-                Ok((outcome, events)) => {
-                    let mut merged = self.store.evidence(self.run_id, task.id)?;
-                    merged.merge_agent_at(&outcome.evidence, exec_id.attempt);
-                    self.store.save_evidence(self.run_id, task.id, &merged)?;
+            let Some((id, exec_id, payload)) = next else {
+                break 'stream;
+            };
+            // 若已经决定返工，剩余结果一律丢弃（由栅栏兜底），
+            // 且不再等待剩余任务——否则又退化成"等全部跑完"。
+            if rework_upstream.is_some() {
+                let _ = id;
+                break 'stream;
+            }
+            results.insert(id, (exec_id, payload));
 
-                    for (_tid, ev) in &events {
-                        sink.on_event(task.id, ev);
+            // 立即按计划顺序处理"已到齐且依赖已定"的任务，保持事件顺序确定。
+            for task in self.plan.tasks.clone() {
+                if !pending.contains(&task.id) {
+                    continue;
+                }
+                let Some((exec_id, payload)) = results.remove(&task.id) else {
+                    continue;
+                };
+                pending.remove(&task.id);
+
+                match payload {
+                    Ok((outcome, events)) => {
+                        let mut merged = self.store.evidence(self.run_id, task.id)?;
+                        merged.merge_agent_at(&outcome.evidence, exec_id.attempt);
+                        // 引擎自己跑声明过的检查（M2）。
+                        let mut engine_evidence = crate::domain::AgentEvidence::default();
+                        for run in self.run_task_checks(&task, &exec_id)? {
+                            sink.on_event(
+                                task.id,
+                                &crate::runtime::ProcessEvent::new(
+                                    0,
+                                    crate::runtime::Activity::RunningCommand,
+                                    format!(
+                                        "验证: {} · {}",
+                                        run.spec.command,
+                                        if run.result.passed {
+                                            "通过"
+                                        } else {
+                                            "失败"
+                                        }
+                                    ),
+                                ),
+                            );
+                            engine_evidence.checks.push(run.result);
+                        }
+                        merged.merge_agent_at(&engine_evidence, exec_id.attempt);
+                        self.store.save_evidence(self.run_id, task.id, &merged)?;
+
+                        for (_tid, ev) in &events {
+                            sink.on_event(task.id, ev);
+                            self.store.append_event(
+                                self.run_id,
+                                Some(task.id),
+                                "agent",
+                                "task.activity",
+                                serde_json::json!({
+                                    "seq": ev.seq,
+                                    "activity": ev.activity,
+                                    "summary": ev.summary,
+                                    "detail": ev.detail,
+                                }),
+                                (self.clock)(),
+                            )?;
+                        }
                         self.store.append_event(
                             self.run_id,
                             Some(task.id),
-                            "agent",
-                            "task.activity",
-                            serde_json::json!({
-                                "seq": ev.seq,
-                                "activity": ev.activity,
-                                "summary": ev.summary,
-                                "detail": ev.detail,
-                            }),
+                            "executor",
+                            "task.self_report",
+                            serde_json::json!({ "text": outcome.self_report }),
                             (self.clock)(),
                         )?;
-                    }
-                    self.store.append_event(
-                        self.run_id,
-                        Some(task.id),
-                        "executor",
-                        "task.self_report",
-                        serde_json::json!({ "text": outcome.self_report }),
-                        (self.clock)(),
-                    )?;
 
-                    match gate::evaluate(&task.gates, &merged, exec_id.attempt) {
-                        Ok(()) => {
-                            // 走栅栏：若期间被接管/重试，这次成功会被拒绝。
-                            if self.commit_task(
-                                &exec_id,
-                                TaskState::Succeeded,
-                                "门禁通过",
-                                &mut report,
-                            )? {
-                                report.succeeded.push(task.id);
-                            }
-                        }
-                        Err(failures) => {
-                            let only_human = failures.len() == 1 && failures[0].gate == "human";
-                            if only_human {
-                                self.transition_task(
-                                    task.id,
-                                    TaskState::AwaitingInput,
-                                    "等待用户确认",
+                        match gate::evaluate(&task.gates, &merged, exec_id.attempt) {
+                            Ok(()) => {
+                                if self.commit_task(
+                                    &exec_id,
+                                    TaskState::Succeeded,
+                                    "门禁通过",
                                     &mut report,
-                                )?;
-                                report.awaiting_human.push(task.id);
-                                self.set_run_state(RunState::Blocked, &mut report)?;
-                            } else {
-                                let reason = failures
-                                    .iter()
-                                    .map(|f| f.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("; ");
-                                self.attempt_or_fail(task.id, &mut report)?;
-                                report.failed.push((task.id, reason));
+                                )? {
+                                    report.succeeded.push(task.id);
+                                }
+                            }
+                            Err(failures) => {
+                                let only_human = failures.len() == 1 && failures[0].gate == "human";
+                                if only_human {
+                                    self.transition_task(
+                                        task.id,
+                                        TaskState::AwaitingInput,
+                                        "等待用户确认",
+                                        &mut report,
+                                    )?;
+                                    report.awaiting_human.push(task.id);
+                                    self.set_run_state(RunState::Blocked, &mut report)?;
+                                } else {
+                                    let reason = failures
+                                        .iter()
+                                        .map(|f| f.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join("; ");
+
+                                    // 决定返工：取消仍在跑的兄弟任务，并不再等它们。
+                                    // 不等是关键——等下去就等于回到"全部跑完才判定"。
+                                    if let Some(upstream) = task.reject_to {
+                                        rework_upstream = Some(upstream);
+                                        for (other, token) in &cancels {
+                                            if pending.contains(other) {
+                                                token.cancel();
+                                            }
+                                        }
+                                    }
+
+                                    self.attempt_or_fail(task.id, &mut report)?;
+                                    report.failed.push((task.id, reason));
+                                }
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    self.attempt_or_fail(task.id, &mut report)?;
-                    report.failed.push((task.id, e));
+                    Err(e) => {
+                        self.attempt_or_fail(task.id, &mut report)?;
+                        report.failed.push((task.id, e));
+                    }
                 }
             }
+        }
+
+        // 返工：把上游重置（真正的级联在 M6 实现，这里先记录意图）。
+        if let Some(upstream) = rework_upstream {
+            self.store.append_event(
+                self.run_id,
+                Some(upstream),
+                "core",
+                "rework.requested",
+                serde_json::json!({ "upstream": upstream.to_string() }),
+                (self.clock)(),
+            )?;
         }
 
         // 事件回放给 sink，顺序与落盘一致。
@@ -956,6 +1048,15 @@ impl<'a> Engine<'a> {
             return Ok(true);
         }
         if !current.can_transition_to(next) {
+            if current.is_terminal() {
+                // 迟到结果落在终态上：这是正常的竞态，不是错误。
+                // 记一条事件后返回 false，由调用方决定是否计入报告。
+                eprintln!(
+                    "执行结果落在终态 {current:?} 上，已丢弃（task={}）",
+                    exec.task_id
+                );
+                return Ok(false);
+            }
             return Err(EngineError::Store(format!(
                 "非法状态迁移 {}: {current:?} -> {next:?}",
                 exec.task_id
@@ -1834,7 +1935,7 @@ mod check_source_tests {
     use super::*;
     use crate::domain::{Access, CheckPhase, CheckSource, RunState, TaskState};
     use crate::executor::{outcome, ScriptedExecutor};
-    use crate::plan::{CheckTrust, Gate, Plan, TaskSpec};
+    use crate::plan::{Gate, Plan, TaskSpec};
     use crate::store::Store;
 
     fn plan_with(command: &str, trust: CheckTrust) -> Plan {
@@ -1952,5 +2053,254 @@ mod check_source_tests {
         // 当前是第 2 代：旧证据不算
         let verdict = crate::gate::evaluate(&plan.tasks[0].gates, &ev, 2);
         assert!(verdict.is_err(), "上一代的检查不能顶替当前代");
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use crate::domain::{Access, RunState, TaskState};
+    use crate::executor::{
+        CancelToken, ExecError, Executor, ExecutorFactory, TaskOutcome, UpstreamInput,
+    };
+    use crate::plan::{CheckTrust, Gate, Plan, TaskSpec};
+    use crate::store::Store;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// 慢执行器：每 10ms 检查一次取消信号，被取消就返回。
+    struct SlowCancelable {
+        cancelled_observed: Arc<AtomicBool>,
+        work: Duration,
+        slow_work: Duration,
+    }
+
+    impl Executor for SlowCancelable {
+        fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+            Ok(TaskOutcome::default())
+        }
+        fn execute_with_cancel(
+            &mut self,
+            t: &TaskSpec,
+            _u: &[UpstreamInput],
+            _s: &mut dyn crate::runtime::ProcessSink,
+            cancel: &CancelToken,
+        ) -> Result<TaskOutcome, ExecError> {
+            // 非 "slow" 任务立即返回。
+            if t.title != "slow" {
+                return Ok(TaskOutcome::default());
+            }
+            let started = Instant::now();
+            while started.elapsed() < self.slow_work {
+                if cancel.is_cancelled() {
+                    self.cancelled_observed.store(true, Ordering::SeqCst);
+                    return Err(ExecError("已取消".into()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(TaskOutcome::default())
+        }
+    }
+
+    struct F {
+        cancelled: Arc<AtomicBool>,
+        work: Duration,
+    }
+    impl ExecutorFactory for F {
+        fn create(&self) -> Box<dyn Executor + Send> {
+            Box::new(SlowCancelable {
+                cancelled_observed: self.cancelled.clone(),
+                // 只有 "slow" 真的慢；其余任务立即完成，
+                // 这样测的是"返工触发取消"，而不是被 root 的耗时干扰。
+                work: Duration::from_millis(0),
+                slow_work: self.work,
+            })
+        }
+    }
+
+    /// M4 核心：某个任务门禁失败并要求返工时，
+    /// 仍在跑的兄弟任务应被取消，而不是等它自然跑完。
+    #[test]
+    fn rework_cancels_still_running_siblings() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        // root -> fast-fail(reject_to=root) 且 root -> slow
+        // fast-fail 门禁不通过并打回 root；此时 slow 仍在跑，应被取消。
+        let root = TaskSpec::new("root", "dev", Access::Read);
+        let root_id = root.id;
+        let fast = TaskSpec::new("fast-fail", "dev", Access::Read)
+            .depends_on(root_id)
+            .gate(Gate::ArtifactRequired {
+                kind: "missing".into(),
+            });
+        let fast = TaskSpec {
+            reject_to: Some(root_id),
+            ..fast
+        };
+        let slow = TaskSpec::new("slow", "dev", Access::Read).depends_on(root_id);
+
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![root, fast, slow],
+            max_parallel: 2,
+        };
+        plan.validate().unwrap();
+
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+
+        let factory = F {
+            cancelled: cancelled.clone(),
+            work: Duration::from_secs(3),
+        };
+
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let mut sink = crate::runtime::NoopSink;
+
+        // 第一轮：root 完成（慢执行器 3s，但 root 只有一个）
+        // 为了聚焦时序，让 root 也慢一点也没关系——关键是第二轮。
+        let started = Instant::now();
+        let _ = engine.step_parallel(&factory, &mut sink, 2).unwrap();
+        let _ = engine.step_parallel(&factory, &mut sink, 2).unwrap();
+        let elapsed = started.elapsed();
+
+        // 若等慢任务跑完，第二轮需要 3 秒；取消生效应显著更短。
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "返工应取消慢兄弟，实际 {elapsed:?}"
+        );
+        assert!(cancelled.load(Ordering::SeqCst), "慢任务应观察到取消信号");
+    }
+
+    /// 流式回收不破坏正常并行路径。
+    #[test]
+    fn streaming_keeps_normal_completion() {
+        let a = TaskSpec::new("a", "dev", Access::Read)
+            .gate(Gate::ArtifactRequired { kind: "r".into() });
+        let b = TaskSpec::new("b", "dev", Access::Read)
+            .gate(Gate::ArtifactRequired { kind: "r".into() });
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![a, b],
+            max_parallel: 2,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+
+        struct OkF;
+        struct OkE;
+        impl Executor for OkE {
+            fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+                let mut o = TaskOutcome::default();
+                o.evidence.artifacts.push(crate::domain::Artifact {
+                    id: crate::domain::ArtifactId::new(),
+                    task_id: crate::domain::TaskId::default(),
+                    kind: "r".into(),
+                    reference: "x".into(),
+                    attempt: 0,
+                });
+                Ok(o)
+            }
+        }
+        impl ExecutorFactory for OkF {
+            fn create(&self) -> Box<dyn Executor + Send> {
+                Box::new(OkE)
+            }
+        }
+
+        let report = {
+            let mut engine = Engine::new(&mut store, run).unwrap();
+            engine.approve_plan().unwrap();
+            let mut sink = crate::runtime::NoopSink;
+            engine.step_parallel(&OkF, &mut sink, 2).unwrap()
+        };
+        assert_eq!(report.succeeded.len(), 2, "{report:?}");
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Reviewing));
+    }
+
+    /// cancel 后执行的迟到结果不得改变状态（栅栏兜底）。
+    #[test]
+    fn cancelled_task_late_result_is_discarded() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine
+            .set_task_state_stub(task, TaskState::Running)
+            .unwrap();
+        let exec = engine.store_mut().begin_execution(run, task).unwrap();
+
+        // 取消整个 Run（控制面，不经过 engine）
+        crate::control::cancel(engine.store_mut(), run, "test").unwrap();
+
+        // 迟到的成功提交必须被拒
+        let mut report = engine.empty_report();
+        let accepted = engine
+            .commit_task(&exec, TaskState::Succeeded, "迟到", &mut report)
+            .unwrap();
+        assert!(!accepted);
+        assert_eq!(
+            engine.store_mut().task_state(run, task).unwrap(),
+            Some(TaskState::Cancelled)
+        );
+    }
+
+    /// `reject_to` 必须是祖先（M6 的前置校验，已在 plan 里实现）。
+    #[test]
+    fn reject_to_must_be_ancestor() {
+        let a = TaskSpec::new("a", "dev", Access::Read);
+        let b = TaskSpec::new("b", "dev", Access::Read);
+        // b 与 a 无依赖关系，b.reject_to = a 不是祖先
+        let b = TaskSpec {
+            reject_to: Some(a.id),
+            ..b
+        };
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![a, b],
+            max_parallel: 1,
+        };
+        let err = plan.validate().unwrap_err().to_string();
+        assert!(err.contains("祖先"), "{err}");
+    }
+
+    /// 合法的祖先返工被接受。
+    #[test]
+    fn reject_to_ancestor_is_accepted() {
+        let a = TaskSpec::new("a", "dev", Access::Read);
+        let a_id = a.id;
+        let b = TaskSpec::new("b", "dev", Access::Read).depends_on(a_id);
+        let b = TaskSpec {
+            reject_to: Some(a_id),
+            ..b
+        };
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![a, b],
+            max_parallel: 1,
+        };
+        plan.validate().unwrap();
     }
 }

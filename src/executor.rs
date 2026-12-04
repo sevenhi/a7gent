@@ -95,6 +95,29 @@ pub fn render_upstream(upstream: &[UpstreamInput], budget: ContextBudget) -> (St
     (out, truncated)
 }
 
+/// 取消信号：引擎在 rework 时通知仍在跑的任务。
+///
+/// 执行器在安全点检查它；不支持取消的执行器可以忽略，
+/// 其结果会被 M1 的栅栏丢弃（代际不匹配）。
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    inner: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.inner.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// 并行执行需要的工厂：每个任务一个独立执行器（`&mut` 不能跨线程共享）。
 pub trait ExecutorFactory {
     fn create(&self) -> Box<dyn Executor + Send>;
@@ -170,7 +193,21 @@ pub trait Executor {
         &mut self,
         task: &TaskSpec,
         upstream: &[UpstreamInput],
+        sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
+        self.execute_with_cancel(task, upstream, sink, &CancelToken::new())
+    }
+
+    /// 可取消的执行。默认实现忽略取消信号，退化为 [`Self::execute_task`]。
+    ///
+    /// 支持取消的执行器应在安全点检查 `cancel.is_cancelled()`，
+    /// 并在被要求停止时尽快返回。
+    fn execute_with_cancel(
+        &mut self,
+        task: &TaskSpec,
+        upstream: &[UpstreamInput],
         _sink: &mut dyn crate::runtime::ProcessSink,
+        _cancel: &CancelToken,
     ) -> Result<TaskOutcome, ExecError> {
         self.execute_with_context(task, upstream)
     }
