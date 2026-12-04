@@ -440,6 +440,88 @@ impl Store {
         Ok(event)
     }
 
+    /// 读取租约（`None` 表示无人持有）。
+    pub fn lease(&self, run_id: RunId) -> StoreResult<Option<crate::lease::Lease>> {
+        let row: Option<(Option<String>, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT lease_owner, lease_expires_at, generation FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            None => None,
+            Some((None, _, _)) => None,
+            Some((Some(owner), expires, generation)) => Some(crate::lease::Lease {
+                owner,
+                generation: generation as u64,
+                expires_at_millis: expires,
+            }),
+        })
+    }
+
+    /// 租约 CAS 抢占：一条 UPDATE 完成"检查 + 抢占 + 代际递增"。
+    ///
+    /// 返回 `Some(new_generation)` 表示抢到；`None` 表示被他人持有且未过期
+    /// （或 Run 不存在）。
+    pub fn acquire_lease_cas(
+        &mut self,
+        run_id: RunId,
+        owner: &str,
+        now: i64,
+        expires: i64,
+    ) -> StoreResult<Option<u64>> {
+        let changed = self.conn.execute(
+            "UPDATE runs
+                SET lease_owner = ?1,
+                    lease_expires_at = ?2,
+                    generation = generation + 1
+              WHERE id = ?3
+                AND (lease_owner IS NULL OR lease_expires_at = 0 OR lease_expires_at <= ?4)",
+            params![owner, expires, run_id.to_string(), now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let g: i64 = self.conn.query_row(
+            "SELECT generation FROM runs WHERE id = ?1",
+            params![run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(Some(g as u64))
+    }
+
+    /// 续租：仅持有者可续。
+    pub fn renew_lease(&mut self, run_id: RunId, owner: &str, expires: i64) -> StoreResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE runs SET lease_expires_at = ?1
+              WHERE id = ?2 AND lease_owner = ?3",
+            params![expires, run_id.to_string(), owner],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// 释放：仅持有者可释放。
+    pub fn release_lease(&mut self, run_id: RunId, owner: &str) -> StoreResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE runs SET lease_owner = NULL, lease_expires_at = 0
+              WHERE id = ?1 AND lease_owner = ?2",
+            params![run_id.to_string(), owner],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Run 当前的代际。
+    pub fn generation(&self, run_id: RunId) -> StoreResult<u64> {
+        let g: i64 = self.conn.query_row(
+            "SELECT generation FROM runs WHERE id = ?1",
+            params![run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(g as u64)
+    }
+
     /// 任务当前的执行代与状态（栅栏读取用）。
     pub fn task_runtime(&self, run_id: RunId, task_id: TaskId) -> StoreResult<Option<TaskRuntime>> {
         let row: Option<(String, i64, i64)> = self

@@ -8,6 +8,7 @@ pub mod domain;
 pub mod engine;
 pub mod executor;
 pub mod gate;
+pub mod lease;
 pub mod migrations;
 pub mod plan;
 pub mod runner;

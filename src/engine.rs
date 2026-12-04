@@ -55,6 +55,8 @@ pub struct Engine<'a> {
     run_id: RunId,
     plan: Plan,
     clock: Box<dyn FnMut() -> i64 + 'a>,
+    /// 持有的执行租约（M5）。`None` 表示未启用租约（单实例场景）。
+    lease: Option<crate::lease::Lease>,
     /// 执行检查与脚本的工作目录。
     ///
     /// **必须显式指定**：默认继承进程 cwd 会让 `cargo test` 之类的检查
@@ -153,8 +155,58 @@ impl<'a> Engine<'a> {
             run_id,
             plan,
             clock: Box::new(now_millis),
+            lease: None,
             workspace: None,
         })
+    }
+
+    /// 获取执行租约。之后的 `step*` 会校验租约有效性。
+    pub fn acquire_lease(&mut self, owner: &str, ttl_millis: i64) -> Result<(), EngineError> {
+        let now = (self.clock)();
+        self.acquire_lease_at(owner, now, ttl_millis)
+    }
+
+    /// 同上，显式指定"当前时间"（测试可控 / 时钟单调化）。
+    pub fn acquire_lease_at(
+        &mut self,
+        owner: &str,
+        now: i64,
+        ttl_millis: i64,
+    ) -> Result<(), EngineError> {
+        let lease = crate::lease::acquire(self.store, self.run_id, owner, now, ttl_millis)
+            .map_err(|e| EngineError::Store(e.to_string()))?;
+        // 租约代际决定本次执行属于哪一代：中途被接管时，结果会被栅栏拒绝。
+        self.lease = Some(lease);
+        Ok(())
+    }
+
+    /// 续租（由心跳调用）。
+    pub fn renew_lease(&mut self, ttl_millis: i64) -> Result<bool, EngineError> {
+        let Some(lease) = self.lease.clone() else {
+            return Ok(false);
+        };
+        let now = (self.clock)();
+        match crate::lease::renew(self.store, self.run_id, &lease.owner, now, ttl_millis) {
+            Ok(l) => {
+                self.lease = Some(l);
+                Ok(true)
+            }
+            Err(crate::lease::LeaseError::Held { .. }) => Ok(false),
+            Err(e) => Err(EngineError::Store(e.to_string())),
+        }
+    }
+
+    /// 释放租约。
+    pub fn release_lease(&mut self) -> Result<(), EngineError> {
+        if let Some(lease) = self.lease.take() {
+            crate::lease::release(self.store, self.run_id, &lease.owner)?;
+        }
+        Ok(())
+    }
+
+    /// 当前持有的租约（测试与诊断用）。
+    pub fn lease_info(&self) -> Option<&crate::lease::Lease> {
+        self.lease.as_ref()
     }
 
     /// 指定检查与脚本的工作目录。
@@ -257,8 +309,11 @@ impl<'a> Engine<'a> {
             self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
             self.transition_task(id, TaskState::Running, "派发", &mut report)?;
             report.started.push(id);
-            // 派发时分配执行代（M1）。
-            let exec_id = self.store.begin_execution(self.run_id, id)?;
+            // 派发时分配执行代（M1），并带上当前租约代际（M5）。
+            let mut exec_id = self.store.begin_execution(self.run_id, id)?;
+            if let Some(lease) = &self.lease {
+                exec_id.generation = lease.generation;
+            }
             jobs.push((id, task, upstream, exec_id));
         }
 
@@ -548,7 +603,10 @@ impl<'a> Engine<'a> {
             report.started.push(id);
 
             // 派发时分配执行代（M1）：后续提交必须携带它。
-            let exec_id = self.store.begin_execution(self.run_id, id)?;
+            let mut exec_id = self.store.begin_execution(self.run_id, id)?;
+            if let Some(lease) = &self.lease {
+                exec_id.generation = lease.generation;
+            }
             let upstream = self.upstream_inputs(&task)?;
             let outcome = match exec.execute_task(&task, &upstream, sink) {
                 Ok(o) => o,
@@ -2315,5 +2373,90 @@ mod streaming_tests {
             max_parallel: 1,
         };
         plan.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lease_engine_tests {
+    use super::*;
+    use crate::domain::{Access, RunState, TaskState};
+    use crate::plan::{Plan, TaskSpec};
+    use crate::store::Store;
+
+    fn setup() -> (Store, RunId) {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        (store, run)
+    }
+
+    /// 两个 Engine 抢同一把租约：只有一个能拿到。
+    #[test]
+    fn two_engines_cannot_both_hold_lease() {
+        let (mut store, run) = setup();
+        {
+            let mut a = Engine::new(&mut store, run).unwrap();
+            a.acquire_lease("worker-a", 30_000).unwrap();
+        }
+        // a 仍持有（未释放）
+        let mut b = Engine::new(&mut store, run).unwrap();
+        let err = b.acquire_lease("worker-b", 30_000).unwrap_err();
+        assert!(err.to_string().contains("其他实例持有"), "{err}");
+    }
+
+    /// 释放后另一实例可拿到。
+    #[test]
+    fn released_lease_can_be_acquired() {
+        let (mut store, run) = setup();
+        {
+            let mut a = Engine::new(&mut store, run).unwrap();
+            a.acquire_lease("a", 30_000).unwrap();
+            a.release_lease().unwrap();
+        }
+        let mut b = Engine::new(&mut store, run).unwrap();
+        b.acquire_lease("b", 30_000).unwrap();
+    }
+
+    /// 被接管后，旧租约持有的执行结果被栅栏拒绝。
+    #[test]
+    fn takeover_invalidates_previous_worker_results() {
+        let (mut store, run) = setup();
+        // 必须用 plan 里那个任务的 id，而不是新建一个 TaskSpec。
+        let task = store.load_plan(run).unwrap().unwrap().tasks[0].id;
+
+        // worker A 在 t=1000 拿到短租约（到 2000 过期）并派发任务
+        let (exec_a, gen_a) = {
+            let mut a = Engine::new(&mut store, run).unwrap();
+            a.acquire_lease_at("A", 1_000, 1_000).unwrap();
+            let lease_gen = a.lease_info().unwrap().generation;
+            a.set_task_state_stub(task, TaskState::Running).unwrap();
+            let mut exec = a.store_mut().begin_execution(run, task).unwrap();
+            exec.generation = lease_gen;
+            (exec, lease_gen)
+        };
+
+        // t=5000 时租约已过期，worker B 接管（generation 递增）
+        let gen_b = {
+            let mut b = Engine::new(&mut store, run).unwrap();
+            b.acquire_lease_at("B", 5_000, 30_000).unwrap();
+            b.lease_info().unwrap().generation
+        };
+        assert!(gen_b > gen_a, "接管必须递增代际");
+
+        // A 的迟到提交必须被拒
+        let accepted = {
+            let mut b = Engine::new(&mut store, run).unwrap();
+            let mut report = b.empty_report();
+            b.commit_task(&exec_a, TaskState::Succeeded, "迟到", &mut report)
+                .unwrap()
+        };
+        assert!(!accepted, "被接管后旧 worker 的结果必须被拒绝");
     }
 }

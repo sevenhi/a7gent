@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::store::{StoreError, StoreResult};
 
 /// 当前代码期望的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
     conn.execute_batch(
@@ -59,6 +59,7 @@ fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()>
     match version {
         1 => v1_initial(conn),
         2 => v2_execution_identity(conn),
+        3 => v3_lease(conn),
         other => Err(StoreError::Corrupt {
             field: "schema_meta.version",
             raw: format!("未知的迁移版本 {other}"),
@@ -128,6 +129,29 @@ fn v2_execution_identity(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
             [],
         )
         .map_err(StoreError::Db)?;
+    }
+    Ok(())
+}
+
+/// v3：执行租约（M5）。
+///
+/// 用于多实例互斥：
+/// - `lease_owner`：持有者实例 id；NULL 表示无人持有。
+/// - `lease_expires_at`：租约到期时间（毫秒）。过期的租约可被接管。
+fn v3_lease(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    for (col, ddl) in [
+        (
+            "lease_owner",
+            "ALTER TABLE runs ADD COLUMN lease_owner TEXT",
+        ),
+        (
+            "lease_expires_at",
+            "ALTER TABLE runs ADD COLUMN lease_expires_at INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !column_exists(conn, "runs", col)? {
+            conn.execute(ddl, []).map_err(StoreError::Db)?;
+        }
     }
     Ok(())
 }
