@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::store::{StoreError, StoreResult};
 
 /// 当前代码期望的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
     conn.execute_batch(
@@ -61,6 +61,7 @@ fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()>
         2 => v2_execution_identity(conn),
         3 => v3_lease(conn),
         4 => v4_rework(conn),
+        5 => v5_fleet(conn),
         other => Err(StoreError::Corrupt {
             field: "schema_meta.version",
             raw: format!("未知的迁移版本 {other}"),
@@ -169,6 +170,29 @@ fn v4_rework(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
     Ok(())
 }
 
+/// v5：设备资源与 Run 的唯一设备绑定（M11）。
+fn v5_fleet(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS devices (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            created_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            capabilities_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS device_runs (
+            device_id TEXT NOT NULL,
+            run_id TEXT NOT NULL PRIMARY KEY,
+            FOREIGN KEY (device_id) REFERENCES devices(id),
+            FOREIGN KEY (run_id) REFERENCES runs(id)
+        );
+        "#,
+    )
+    .map_err(StoreError::Db)
+}
+
 fn column_exists(conn: &rusqlite::Transaction<'_>, table: &str, column: &str) -> StoreResult<bool> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -196,7 +220,14 @@ mod tests {
         let mut conn = fresh();
         let v = ensure_schema(&mut conn).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        for t in ["runs", "tasks", "events", "schema_meta"] {
+        for t in [
+            "runs",
+            "tasks",
+            "events",
+            "schema_meta",
+            "devices",
+            "device_runs",
+        ] {
             let n: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",

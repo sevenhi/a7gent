@@ -139,7 +139,12 @@ fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
             include_str!("../web/style.css"),
         ),
         ("GET", "/runs") => list_runs(&mut stream, &ctx.db_path),
+        ("GET", "/devices") => devices(&mut stream, &ctx.db_path),
         ("POST", p) if p.starts_with("/runs/") => write_action(&mut stream, ctx, &request, p),
+        ("GET", p) if p.starts_with("/runs/") && p.ends_with("/device") => {
+            let id = p.trim_start_matches("/runs/").trim_end_matches("/device");
+            run_device(&mut stream, &ctx.db_path, id)
+        }
         ("GET", p) if p.starts_with("/runs/") && p.ends_with("/snapshot") => {
             let id = p.trim_start_matches("/runs/").trim_end_matches("/snapshot");
             snapshot(&mut stream, &ctx.db_path, id)
@@ -361,6 +366,32 @@ fn list_runs(stream: &mut TcpStream, db: &PathBuf) -> std::io::Result<()> {
         })
         .collect();
     respond_json(stream, serde_json::json!({ "runs": items }))
+}
+
+fn devices(stream: &mut TcpStream, db: &PathBuf) -> std::io::Result<()> {
+    let store = match open(db) {
+        Ok(s) => s,
+        Err(e) => return respond(stream, 500, "text/plain", &e.to_string()),
+    };
+    match crate::fleet::list_devices(&store) {
+        Ok(devices) => respond_json(stream, serde_json::json!({ "devices": devices })),
+        Err(e) => respond(stream, 500, "text/plain", &e.to_string()),
+    }
+}
+
+fn run_device(stream: &mut TcpStream, db: &PathBuf, raw_id: &str) -> std::io::Result<()> {
+    let run_id: RunId = match raw_id.parse() {
+        Ok(id) => id,
+        Err(_) => return respond(stream, 400, "text/plain", "invalid run id"),
+    };
+    let store = match open(db) {
+        Ok(s) => s,
+        Err(e) => return respond(stream, 500, "text/plain", &e.to_string()),
+    };
+    match crate::fleet::device_of_run(&store, run_id) {
+        Ok(device) => respond_json(stream, serde_json::json!({ "device": device })),
+        Err(e) => respond(stream, 500, "text/plain", &e.to_string()),
+    }
 }
 
 fn snapshot(stream: &mut TcpStream, db: &PathBuf, raw_id: &str) -> std::io::Result<()> {

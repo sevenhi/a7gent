@@ -5,6 +5,7 @@
 use a7gent::domain::{CheckPhase, RunId, RunState};
 use a7gent::engine::{drive, Engine};
 use a7gent::executor::{outcome, ScriptedExecutor};
+use a7gent::fleet::{self, DeviceCapabilities};
 use a7gent::server::{serve, ServerConfig};
 use a7gent::store::Store;
 use a7gent::workflow;
@@ -630,6 +631,54 @@ fn m3_control_rejects_invalid_state_with_409() {
     let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
     let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
     assert_eq!(v["state"], "accepted");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// M11：设备端点返回完整能力，未绑定与已绑定 Run 均返回明确结构。
+#[test]
+fn m11_device_endpoints_return_devices_and_run_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let run = seed_run(&db);
+    let device = {
+        let mut store = Store::open(&db).unwrap();
+        let device = fleet::register_device(&mut store, "worker-a").unwrap();
+        let capabilities = DeviceCapabilities {
+            can_run_agents: true,
+            max_concurrency: 3,
+            providers: vec!["codex".into()],
+        };
+        store
+            .set_device_capabilities(&device.id, &capabilities)
+            .unwrap();
+        device
+    };
+    let (port, shutdown) = start_server(&db);
+
+    let (code, body) = http_get(port, "/devices");
+    assert_eq!(code, 200, "{body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["devices"][0]["id"], device.id);
+    assert_eq!(response["devices"][0]["name"], "worker-a");
+    assert_eq!(response["devices"][0]["capabilities"]["max_concurrency"], 3);
+    assert_eq!(
+        response["devices"][0]["capabilities"]["providers"][0],
+        "codex"
+    );
+
+    let (code, body) = http_get(port, &format!("/runs/{run}/device"));
+    assert_eq!(code, 200, "{body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(response["device"].is_null());
+
+    let mut store = Store::open(&db).unwrap();
+    fleet::bind_run_to_device(&mut store, run, &device.id).unwrap();
+    let (code, body) = http_get(port, &format!("/runs/{run}/device"));
+    assert_eq!(code, 200, "{body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["device"]["id"], device.id);
+    assert_eq!(response["device"]["capabilities"]["max_concurrency"], 3);
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 }

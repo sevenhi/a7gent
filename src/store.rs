@@ -9,6 +9,7 @@ use crate::domain::{
     Artifact, CheckResult, EventId, Review, RunId, RunState, TaskEvidence, TaskId, TaskRuntime,
     TaskState,
 };
+use crate::fleet::{Device, DeviceCapabilities};
 use crate::plan::{Plan, TaskSpec};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,16 @@ pub enum StoreError {
         to: TaskState,
     },
     RunConflict(RunState),
+    DeviceBindingConflict {
+        run_id: String,
+        bound_device_id: String,
+        requested_device_id: String,
+    },
+    DeviceLeaseConflict {
+        run_id: String,
+        lease_owner: String,
+        requested_device_id: String,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -57,6 +68,22 @@ impl std::fmt::Display for StoreError {
                 write!(f, "非法状态迁移: {from:?} -> {to:?}")
             }
             StoreError::RunConflict(state) => write!(f, "Run 状态已变化（当前 {state:?}）"),
+            StoreError::DeviceBindingConflict {
+                run_id,
+                bound_device_id,
+                requested_device_id,
+            } => write!(
+                f,
+                "Run {run_id} 已绑定设备 {bound_device_id}，不能改绑 {requested_device_id}"
+            ),
+            StoreError::DeviceLeaseConflict {
+                run_id,
+                lease_owner,
+                requested_device_id,
+            } => write!(
+                f,
+                "Run {run_id} 的执行租约属于 {lease_owner}，不能绑定设备 {requested_device_id}"
+            ),
         }
     }
 }
@@ -105,6 +132,166 @@ impl Store {
 
     pub fn open_in_memory() -> StoreResult<Self> {
         Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    pub fn insert_device(&mut self, device: &Device) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO devices (id, name, created_at, last_seen_at, capabilities_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(name) DO NOTHING",
+            params![
+                device.id,
+                device.name,
+                device.created_at,
+                device.last_seen_at,
+                json(&device.capabilities),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn device_by_name(&self, name: &str) -> StoreResult<Option<Device>> {
+        self.conn
+            .query_row(
+                "SELECT id, name, created_at, last_seen_at, capabilities_json
+                 FROM devices WHERE name = ?1",
+                params![name],
+                device_from_row,
+            )
+            .optional()?
+            .map(device_from_parts)
+            .transpose()
+    }
+
+    pub fn device(&self, id: &str) -> StoreResult<Option<Device>> {
+        self.conn
+            .query_row(
+                "SELECT id, name, created_at, last_seen_at, capabilities_json
+                 FROM devices WHERE id = ?1",
+                params![id],
+                device_from_row,
+            )
+            .optional()?
+            .map(device_from_parts)
+            .transpose()
+    }
+
+    pub fn devices(&self) -> StoreResult<Vec<Device>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, created_at, last_seen_at, capabilities_json
+             FROM devices ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map([], device_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(device_from_parts).collect()
+    }
+
+    pub fn touch_device(&self, id: &str, now: i64) -> StoreResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn set_device_capabilities(
+        &self,
+        id: &str,
+        capabilities: &DeviceCapabilities,
+    ) -> StoreResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE devices SET capabilities_json = ?1 WHERE id = ?2",
+            params![json(capabilities), id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// 检查 Run、设备和租约后，在单事务内建立唯一绑定。
+    pub fn bind_device_run(&mut self, run_id: RunId, device_id: &str) -> StoreResult<Device> {
+        let tx = self.conn.transaction()?;
+        let run_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if run_exists.is_none() {
+            return Err(StoreError::NotFound {
+                entity: "run",
+                id: run_id.to_string(),
+            });
+        }
+        let device_row = tx
+            .query_row(
+                "SELECT id, name, created_at, last_seen_at, capabilities_json
+                 FROM devices WHERE id = ?1",
+                params![device_id],
+                device_from_row,
+            )
+            .optional()?;
+        let Some(device_row) = device_row else {
+            return Err(StoreError::NotFound {
+                entity: "device",
+                id: device_id.to_string(),
+            });
+        };
+        let device = device_from_parts(device_row)?;
+        let bound: Option<String> = tx
+            .query_row(
+                "SELECT device_id FROM device_runs WHERE run_id = ?1",
+                params![run_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(bound) = bound {
+            if bound == device_id {
+                return Ok(device);
+            }
+            return Err(StoreError::DeviceBindingConflict {
+                run_id: run_id.to_string(),
+                bound_device_id: bound,
+                requested_device_id: device_id.to_string(),
+            });
+        }
+        let lease_owner: Option<String> = tx
+            .query_row(
+                "SELECT lease_owner FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get::<_, Option<String>>(0),
+            )?
+            .filter(|owner| !owner.is_empty());
+        if let Some(owner) = lease_owner {
+            if owner != device_id && owner != device.name {
+                return Err(StoreError::DeviceLeaseConflict {
+                    run_id: run_id.to_string(),
+                    lease_owner: owner,
+                    requested_device_id: device_id.to_string(),
+                });
+            }
+        }
+        tx.execute(
+            "INSERT INTO device_runs (device_id, run_id) VALUES (?1, ?2)",
+            params![device_id, run_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(device)
+    }
+
+    pub fn device_of_run(&self, run_id: RunId) -> StoreResult<Option<Device>> {
+        self.conn
+            .query_row(
+                "SELECT d.id, d.name, d.created_at, d.last_seen_at, d.capabilities_json
+                 FROM device_runs AS dr
+                 JOIN devices AS d ON d.id = dr.device_id
+                 WHERE dr.run_id = ?1",
+                params![run_id.to_string()],
+                device_from_row,
+            )
+            .optional()?
+            .map(device_from_parts)
+            .transpose()
     }
 
     fn from_connection(mut conn: Connection) -> StoreResult<Self> {
@@ -1259,6 +1446,30 @@ fn append_event(
         ],
     )?;
     Ok(event)
+}
+
+type DeviceRow = (String, String, i64, i64, String);
+
+fn device_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn device_from_parts(
+    (id, name, created_at, last_seen_at, capabilities): DeviceRow,
+) -> StoreResult<Device> {
+    Ok(Device {
+        id,
+        name,
+        created_at,
+        last_seen_at,
+        capabilities: from_json("devices.capabilities_json", &capabilities)?,
+    })
 }
 
 fn json<T: Serialize>(value: &T) -> String {
