@@ -522,6 +522,110 @@ impl Store {
         Ok(g as u64)
     }
 
+    /// 某任务被打回的次数。
+    pub fn rework_count(&self, run_id: RunId, task_id: TaskId) -> StoreResult<u32> {
+        let n: i64 = self.conn.query_row(
+            "SELECT rework_count FROM tasks WHERE run_id = ?1 AND id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(n as u32)
+    }
+
+    /// 递增返工计数。
+    pub fn bump_rework_count(&mut self, run_id: RunId, task_id: TaskId) -> StoreResult<u32> {
+        self.conn.execute(
+            "UPDATE tasks SET rework_count = rework_count + 1 WHERE run_id = ?1 AND id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+        )?;
+        self.rework_count(run_id, task_id)
+    }
+
+    /// 级联重置：把 `upstream` 及其**全部后代**重置为 Pending，单事务。
+    ///
+    /// 为什么是"全部后代"而不只是通往失败点的那条路径：
+    /// 旁支下游可能已经基于旧的上游产物成功，若不重置，它们会保留过期产物
+    /// （PLAN v3 §P1-2）。
+    ///
+    /// 幂等：已经是 Pending 的任务不再写事件；已终态的任务会被重置。
+    /// 返回被重置的任务 id。
+    pub(crate) fn rework_cascade(
+        &mut self,
+        run_id: RunId,
+        upstream: TaskId,
+        all_tasks: &[TaskId],
+        descendants: &[TaskId],
+        reason: &str,
+        ts_millis: i64,
+    ) -> StoreResult<Vec<TaskId>> {
+        let mut targets: Vec<TaskId> = Vec::new();
+        if all_tasks.contains(&upstream) {
+            targets.push(upstream);
+        }
+        for d in descendants {
+            if !targets.contains(d) {
+                targets.push(*d);
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut reset = Vec::new();
+        for id in targets {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM tasks WHERE run_id = ?1 AND id = ?2",
+                    params![run_id.to_string(), id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else { continue };
+            let state: TaskState = from_json("tasks.state", &raw)?;
+            if state == TaskState::Pending {
+                // 幂等：已重置过的不重复记事件
+                continue;
+            }
+
+            // 代际递增：让重置前发出的执行结果被栅栏拒绝。
+            tx.execute(
+                "UPDATE tasks
+                    SET state = ?1, generation = generation + 1, attempts = 0
+                  WHERE run_id = ?2 AND id = ?3",
+                params![
+                    json(&TaskState::Pending),
+                    run_id.to_string(),
+                    id.to_string()
+                ],
+            )?;
+            let next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+                params![run_id.to_string()],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO events
+                    (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'core', 'task.rework_reset', ?6)",
+                params![
+                    run_id.to_string(),
+                    next_seq,
+                    EventId::new().to_string(),
+                    ts_millis,
+                    id.to_string(),
+                    serde_json::json!({
+                        "from": state,
+                        "to": "pending",
+                        "reason": reason,
+                        "upstream": upstream.to_string(),
+                    })
+                    .to_string(),
+                ],
+            )?;
+            reset.push(id);
+        }
+        tx.commit()?;
+        Ok(reset)
+    }
+
     /// 任务当前的执行代与状态（栅栏读取用）。
     pub fn task_runtime(&self, run_id: RunId, task_id: TaskId) -> StoreResult<Option<TaskRuntime>> {
         let row: Option<(String, i64, i64)> = self

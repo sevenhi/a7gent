@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::store::{StoreError, StoreResult};
 
 /// 当前代码期望的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
     conn.execute_batch(
@@ -60,6 +60,7 @@ fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()>
         1 => v1_initial(conn),
         2 => v2_execution_identity(conn),
         3 => v3_lease(conn),
+        4 => v4_rework(conn),
         other => Err(StoreError::Corrupt {
             field: "schema_meta.version",
             raw: format!("未知的迁移版本 {other}"),
@@ -152,6 +153,18 @@ fn v3_lease(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
         if !column_exists(conn, "runs", col)? {
             conn.execute(ddl, []).map_err(StoreError::Db)?;
         }
+    }
+    Ok(())
+}
+
+/// v4：返工计数（M6）。限制同一个上游被打回的次数。
+fn v4_rework(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    if !column_exists(conn, "tasks", "rework_count")? {
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN rework_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(StoreError::Db)?;
     }
     Ok(())
 }

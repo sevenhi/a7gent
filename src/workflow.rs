@@ -59,13 +59,16 @@ pub fn bug_fix(objective: impl Into<String>) -> Plan {
     fix.max_attempts = 2;
     let fix_id = fix.id;
 
-    let verify = TaskSpec::new("同场景复验", "verifier", Access::Read)
+    // 复验失败的正确反应不是"复验任务自己重试"，而是打回修复重做（M6）。
+    let mut verify = TaskSpec::new("同场景复验", "verifier", Access::Read)
         .depends_on(fix_id)
         // 测试由引擎自己跑（EngineOnly），Agent 自报不算（P0-2）。
         .check("tests", "cargo test")
         .gate(Gate::ArtifactRequired {
             kind: "verification".into(),
         });
+    verify.reject_to = Some(fix_id);
+    verify.max_reworks = 2;
     let verify_id = verify.id;
 
     let review = TaskSpec::new("独立审查", "reviewer", Access::Read)

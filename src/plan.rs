@@ -226,6 +226,21 @@ impl Plan {
         Ok(())
     }
 
+    /// 某任务的全部后代（沿 `depends_on` 正向遍历）。
+    pub fn descendants_of(&self, id: TaskId) -> Vec<TaskId> {
+        let mut out = Vec::new();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            for t in &self.tasks {
+                if t.depends_on.contains(&cur) && !out.contains(&t.id) {
+                    out.push(t.id);
+                    stack.push(t.id);
+                }
+            }
+        }
+        out
+    }
+
     /// 某任务的全部祖先（沿 `depends_on` 反向遍历）。
     fn ancestors_of(&self, id: TaskId, by_id: &BTreeMap<TaskId, &TaskSpec>) -> BTreeSet<TaskId> {
         let mut out = BTreeSet::new();
