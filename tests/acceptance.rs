@@ -602,7 +602,7 @@ fn stale_running_is_recovered_as_failed() {
 
     // 重开引擎并显式恢复时，应把它标成失败。
     {
-        let _engine = Engine::recover_stale(&mut store, run).unwrap();
+        let _engine = Engine::recover_stale(&mut store, run, None).unwrap();
     }
     assert_eq!(
         store.task_state(run, task_id).unwrap(),
@@ -1082,7 +1082,7 @@ fn recovery_also_settles_run_state() {
     }
     // 模拟重启：显式请求恢复
     {
-        let _engine = Engine::recover_stale(&mut store, run).unwrap();
+        let _engine = Engine::recover_stale(&mut store, run, None).unwrap();
     }
     assert_eq!(
         store.task_state(run, task).unwrap(),

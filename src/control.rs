@@ -10,7 +10,7 @@
 //! - 标记为手动放行的记录仍写 `HumanApproval`；
 //! - 所有动作写事件，可审计。
 
-use crate::domain::{HumanApproval, RunId, RunState, TaskId, TaskState};
+use crate::domain::{RunId, RunState, TaskId, TaskState};
 use crate::store::{Store, StoreError};
 
 #[derive(Debug)]
@@ -33,7 +33,18 @@ impl std::fmt::Display for ControlError {
 
 impl From<StoreError> for ControlError {
     fn from(e: StoreError) -> Self {
-        ControlError::Store(e)
+        match e {
+            StoreError::NotFound { entity, id } => {
+                ControlError::NotFound(format!("{entity} {id} 不存在"))
+            }
+            StoreError::InvalidTransition { from, to } => {
+                ControlError::NotAllowed(format!("非法状态迁移: {from:?} -> {to:?}"))
+            }
+            StoreError::RunConflict(state) => {
+                ControlError::NotAllowed(format!("Run 状态不允许该操作（当前 {state:?}）"))
+            }
+            other => ControlError::Store(other),
+        }
     }
 }
 
@@ -50,47 +61,7 @@ fn now() -> i64 {
 ///
 /// 幂等：已 Cancelled 再调用直接返回 Ok。
 pub fn cancel(store: &mut Store, run_id: RunId, reason: &str) -> ControlResult<()> {
-    let current = store
-        .run_state(run_id)?
-        .ok_or_else(|| ControlError::NotFound(format!("run {run_id} 不存在")))?;
-    if current == RunState::Cancelled {
-        return Ok(());
-    }
-    if current.is_terminal() {
-        return Err(ControlError::NotAllowed(format!(
-            "Run 已结束（{current:?}），无法取消"
-        )));
-    }
-
-    let states = store.task_states(run_id)?;
-    for (id, state) in states {
-        if state.is_terminal() {
-            continue;
-        }
-        if !state.can_transition_to(TaskState::Cancelled) {
-            return Err(ControlError::NotAllowed(format!(
-                "任务 {id} 处于 {state:?}，缺少到 Cancelled 的迁移"
-            )));
-        }
-        store.reset_task_atomic(
-            run_id,
-            id,
-            TaskState::Cancelled,
-            "user",
-            "task.state_changed",
-            serde_json::json!({ "from": state, "to": "cancelled", "reason": reason }),
-            now(),
-        )?;
-    }
-
-    store.transition_run_atomic(
-        run_id,
-        RunState::Cancelled,
-        "user",
-        "run.cancelled",
-        serde_json::json!({ "reason": reason }),
-        now(),
-    )?;
+    store.cancel_run_atomic(run_id, reason, now())?;
     Ok(())
 }
 
@@ -173,37 +144,7 @@ pub fn approve(
     approved_by: &str,
     reason: Option<&str>,
 ) -> ControlResult<()> {
-    let state = store
-        .task_state(run_id, task_id)?
-        .ok_or_else(|| ControlError::NotFound(format!("任务 {task_id} 不存在")))?;
-    if state != TaskState::AwaitingInput {
-        return Err(ControlError::NotAllowed(format!(
-            "任务 {task_id} 不在等待确认状态（当前 {state:?}）"
-        )));
-    }
-    let runtime = store
-        .task_runtime(run_id, task_id)?
-        .ok_or_else(|| ControlError::NotFound(format!("任务 {task_id} 不存在")))?;
-
-    store.approve_human(
-        run_id,
-        task_id,
-        HumanApproval {
-            attempt: runtime.attempt,
-            approved_at_millis: now(),
-            approved_by: approved_by.to_string(),
-            reason: reason.map(|s| s.to_string()),
-        },
-    )?;
-    store.reset_task_atomic(
-        run_id,
-        task_id,
-        TaskState::Succeeded,
-        "user",
-        "task.approved",
-        serde_json::json!({ "by": approved_by, "attempt": runtime.attempt }),
-        now(),
-    )?;
+    store.approve_task_atomic(run_id, task_id, approved_by, reason, now())?;
 
     // 放行后收敛 Run 状态：
     //   - 还有未完成任务 → Blocked 回到 Running，等执行者继续；
@@ -435,6 +376,56 @@ mod tests {
         let approval = ev.human_approved.expect("应有放行记录");
         assert_eq!(approval.attempt, exec.attempt);
         assert_eq!(approval.approved_by, "ui");
+    }
+
+    #[test]
+    fn approve_rejects_non_awaiting_state_without_writing_approval() {
+        let (mut store, run, task) = setup();
+
+        let err = approve(&mut store, run, task, "ui", None).unwrap_err();
+
+        assert!(matches!(err, ControlError::NotAllowed(_)), "{err}");
+        assert_eq!(
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Pending)
+        );
+        assert_eq!(store.evidence(run, task).unwrap().human_approved, None);
+        assert!(store
+            .events(run)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "task.approved"));
+    }
+
+    #[test]
+    fn cancel_writes_task_and_run_changes_in_one_transaction() {
+        let (mut store, run, task) = setup();
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Running,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+
+        store.cancel_run_atomic(run, "用户中止", 1).unwrap();
+
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Cancelled));
+        assert_eq!(
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Cancelled)
+        );
+        let events = store.events(run).unwrap();
+        assert!(events.iter().any(|event| event.kind == "run.cancelled"));
+        assert!(events
+            .iter()
+            .any(|event| { event.task_id == Some(task) && event.kind == "task.state_changed" }));
     }
 
     /// 验收要求状态为 Reviewing，且没有失败/未完成任务。

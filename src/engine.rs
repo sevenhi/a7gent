@@ -90,7 +90,19 @@ impl<'a> Engine<'a> {
     ///
     /// 只应由"接管执行"的路径调用（CLI 的 run、拿到执行权的 worker）。
     /// 状态与事件在同一事务内写入。
-    pub fn recover_stale(store: &'a mut Store, run_id: RunId) -> Result<Self, EngineError> {
+    pub fn recover_stale(
+        store: &'a mut Store,
+        run_id: RunId,
+        owner: Option<&str>,
+    ) -> Result<Self, EngineError> {
+        if let Some(lease) = store.lease(run_id)? {
+            if lease.expires_at_millis > now_millis() && owner != Some(lease.owner.as_str()) {
+                return Err(EngineError::Store(format!(
+                    "Run 租约由 {} 持有且未过期（到 {}），拒绝恢复",
+                    lease.owner, lease.expires_at_millis
+                )));
+            }
+        }
         Self::build(store, run_id, true)
     }
 
@@ -273,6 +285,17 @@ impl<'a> Engine<'a> {
         sink: &mut dyn crate::runtime::ProcessSink,
         max_threads: usize,
     ) -> Result<StepReport, EngineError> {
+        let deadline = (self.clock)().saturating_add(600_000);
+        self.step_parallel_until(factory, sink, max_threads, deadline)
+    }
+
+    fn step_parallel_until(
+        &mut self,
+        factory: &(dyn crate::executor::ExecutorFactory + Sync),
+        sink: &mut dyn crate::runtime::ProcessSink,
+        max_threads: usize,
+        deadline: i64,
+    ) -> Result<StepReport, EngineError> {
         use std::sync::mpsc;
 
         let mut report = self.empty_report();
@@ -309,11 +332,8 @@ impl<'a> Engine<'a> {
             self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
             self.transition_task(id, TaskState::Running, "派发", &mut report)?;
             report.started.push(id);
-            // 派发时分配执行代（M1），并带上当前租约代际（M5）。
-            let mut exec_id = self.store.begin_execution(self.run_id, id)?;
-            if let Some(lease) = &self.lease {
-                exec_id.generation = lease.generation;
-            }
+            // 派发时分配执行代（M1）；代际在提交时与 Run 的当前代比较。
+            let exec_id = self.store.begin_execution(self.run_id, id)?;
             self.freeze_review_subject(&task)?;
             jobs.push((id, task, upstream, exec_id));
         }
@@ -388,25 +408,22 @@ impl<'a> Engine<'a> {
         // `for` 会在所有发送端 drop 前一直等，而慢任务持有着 tx，
         // 于是"取消后立即返回"仍然要等慢任务结束。
         // 轮询允许我们在决定返工、发出取消后**立刻退出**。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         'stream: loop {
             let next = match rx.recv_timeout(std::time::Duration::from_millis(20)) {
-                Ok(v) => Some(v),
+                Ok(v) => v,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if std::time::Instant::now() > deadline {
-                        break 'stream;
-                    }
                     // 已经决定返工：不必等剩余任务。
                     if rework_upstream.is_some() {
+                        break 'stream;
+                    }
+                    if pending.is_empty() {
                         break 'stream;
                     }
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'stream,
             };
-            let Some((id, exec_id, payload)) = next else {
-                break 'stream;
-            };
+            let (id, exec_id, payload) = next;
             // 若已经决定返工，剩余结果一律丢弃（由栅栏兜底），
             // 且不再等待剩余任务——否则又退化成"等全部跑完"。
             if rework_upstream.is_some() {
@@ -414,6 +431,9 @@ impl<'a> Engine<'a> {
                 break 'stream;
             }
             results.insert(id, (exec_id, payload));
+            if (self.clock)() > deadline {
+                break 'stream;
+            }
 
             // 按**计划顺序**处理已到齐的任务。
             //
@@ -462,7 +482,7 @@ impl<'a> Engine<'a> {
                             engine_evidence.checks.push(run.result);
                         }
                         merged.merge_agent_at(&engine_evidence, exec_id);
-                        self.store.save_evidence(self.run_id, task.id, &merged)?;
+                        let evidence = merged.agent_view();
 
                         for (_tid, ev) in &events {
                             sink.on_event(task.id, ev);
@@ -494,6 +514,7 @@ impl<'a> Engine<'a> {
                                 if self.commit_task(
                                     &exec_id,
                                     TaskState::Succeeded,
+                                    &evidence,
                                     "门禁通过",
                                     &mut report,
                                 )? {
@@ -503,9 +524,10 @@ impl<'a> Engine<'a> {
                             Err(failures) => {
                                 let only_human = failures.len() == 1 && failures[0].gate == "human";
                                 if only_human {
-                                    self.transition_task(
-                                        task.id,
+                                    self.commit_task(
+                                        &exec_id,
                                         TaskState::AwaitingInput,
+                                        &evidence,
                                         "等待用户确认",
                                         &mut report,
                                     )?;
@@ -521,6 +543,13 @@ impl<'a> Engine<'a> {
                                     // 有 reject_to：打回上游（M6）。
                                     if let Some(upstream) = task.reject_to {
                                         rework_upstream = Some(upstream);
+                                        self.commit_task(
+                                            &exec_id,
+                                            TaskState::Failed,
+                                            &evidence,
+                                            &reason,
+                                            &mut report,
+                                        )?;
                                         // 先取消仍在跑的兄弟任务，再级联重置。
                                         for (other, token) in &cancels {
                                             if pending.contains(other) {
@@ -553,18 +582,56 @@ impl<'a> Engine<'a> {
                                         continue;
                                     }
 
-                                    self.attempt_or_fail(task.id, &mut report)?;
+                                    self.commit_task(
+                                        &exec_id,
+                                        TaskState::Failed,
+                                        &evidence,
+                                        &reason,
+                                        &mut report,
+                                    )?;
+                                    self.attempt_or_fail(&exec_id, &mut report)?;
                                     report.failed.push((task.id, reason));
                                 }
                             }
                         }
                     }
                     Err(e) => {
-                        self.attempt_or_fail(task.id, &mut report)?;
+                        if !self.commit_task(
+                            &exec_id,
+                            TaskState::Failed,
+                            &crate::domain::AgentEvidence::default(),
+                            &e,
+                            &mut report,
+                        )? {
+                            continue;
+                        }
+                        self.attempt_or_fail(&exec_id, &mut report)?;
                         report.failed.push((task.id, e));
                     }
                 }
             }
+        }
+
+        let unfinished: Vec<(TaskId, crate::domain::ExecutionId)> = results
+            .into_iter()
+            .filter(|(id, _)| pending.contains(id))
+            .map(|(id, (exec_id, _))| (id, exec_id))
+            .collect();
+        for (id, exec_id) in unfinished {
+            if !pending.contains(&id) {
+                continue;
+            }
+            let reason = "并行执行超过 600 秒，未返回结果".to_string();
+            if self.commit_task(
+                &exec_id,
+                TaskState::Failed,
+                &crate::domain::AgentEvidence::default(),
+                &reason,
+                &mut report,
+            )? {
+                report.failed.push((id, reason));
+            }
+            pending.remove(&id);
         }
 
         // 返工：把上游重置（真正的级联在 M6 实现，这里先记录意图）。
@@ -640,10 +707,7 @@ impl<'a> Engine<'a> {
             report.started.push(id);
 
             // 派发时分配执行代（M1）：后续提交必须携带它。
-            let mut exec_id = self.store.begin_execution(self.run_id, id)?;
-            if let Some(lease) = &self.lease {
-                exec_id.generation = lease.generation;
-            }
+            let exec_id = self.store.begin_execution(self.run_id, id)?;
             self.freeze_review_subject(&task)?;
             let upstream = self.upstream_inputs(&task)?;
 
@@ -707,7 +771,16 @@ impl<'a> Engine<'a> {
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
-                    self.attempt_or_fail(id, &mut report)?;
+                    if !self.commit_task(
+                        &exec_id,
+                        TaskState::Failed,
+                        &crate::domain::AgentEvidence::default(),
+                        &e.to_string(),
+                        &mut report,
+                    )? {
+                        continue;
+                    }
+                    self.attempt_or_fail(&exec_id, &mut report)?;
                     report.failed.push((id, e.to_string()));
                     continue;
                 }
@@ -742,7 +815,7 @@ impl<'a> Engine<'a> {
             let mut merged = self.store.evidence(self.run_id, id)?;
             merged.merge_agent_at(&outcome.evidence, exec_id);
             merged.merge_agent_at(&engine_evidence, exec_id);
-            self.store.save_evidence(self.run_id, id, &merged)?;
+            let evidence = merged.agent_view();
 
             for ev in &outcome.process_events {
                 self.store.append_event(
@@ -770,8 +843,13 @@ impl<'a> Engine<'a> {
 
             match gate::evaluate(&task.gates, &merged, exec_id) {
                 Ok(()) => {
-                    if self.commit_task(&exec_id, TaskState::Succeeded, "门禁通过", &mut report)?
-                    {
+                    if self.commit_task(
+                        &exec_id,
+                        TaskState::Succeeded,
+                        &evidence,
+                        "门禁通过",
+                        &mut report,
+                    )? {
                         report.succeeded.push(id);
                     }
                 }
@@ -781,9 +859,10 @@ impl<'a> Engine<'a> {
 
                     if only_human {
                         // 人工门禁不是失败：任务停在等待，由 `approve` 放行。
-                        self.transition_task(
-                            id,
+                        self.commit_task(
+                            &exec_id,
                             TaskState::AwaitingInput,
+                            &evidence,
                             "等待用户确认",
                             &mut report,
                         )?;
@@ -798,6 +877,13 @@ impl<'a> Engine<'a> {
 
                         // 有 reject_to：打回上游（M6）。
                         if let Some(up) = task.reject_to {
+                            self.commit_task(
+                                &exec_id,
+                                TaskState::Failed,
+                                &evidence,
+                                &reason,
+                                &mut report,
+                            )?;
                             let applied = self.rework_from(id, up, &reason, &mut report)?;
                             self.store.append_event(
                                 self.run_id,
@@ -819,7 +905,14 @@ impl<'a> Engine<'a> {
                             continue;
                         }
 
-                        self.attempt_or_fail(id, &mut report)?;
+                        self.commit_task(
+                            &exec_id,
+                            TaskState::Failed,
+                            &evidence,
+                            &reason,
+                            &mut report,
+                        )?;
+                        self.attempt_or_fail(&exec_id, &mut report)?;
                         report.failed.push((id, reason));
                     }
                 }
@@ -1170,7 +1263,19 @@ impl<'a> Engine<'a> {
             run_state: RunState::Running,
             events: vec![],
         };
-        self.transition_task(task_id, TaskState::Succeeded, "用户确认", &mut report)?;
+        let exec = crate::domain::ExecutionId {
+            run_id: self.run_id,
+            task_id,
+            generation: runtime.generation,
+            attempt: runtime.attempt,
+        };
+        self.commit_task(
+            &exec,
+            TaskState::Succeeded,
+            &crate::domain::AgentEvidence::default(),
+            "用户确认",
+            &mut report,
+        )?;
         self.set_run_state(RunState::Running, &mut report)?;
         self.update_run_state(&mut report)?;
         self.store.append_event(
@@ -1327,6 +1432,7 @@ impl<'a> Engine<'a> {
         &mut self,
         exec: &crate::domain::ExecutionId,
         next: TaskState,
+        evidence: &crate::domain::AgentEvidence,
         reason: &str,
         _report: &mut StepReport,
     ) -> Result<bool, EngineError> {
@@ -1355,7 +1461,7 @@ impl<'a> Engine<'a> {
         let outcome = self.store.commit_execution(
             exec,
             next,
-            &crate::domain::AgentEvidence::default(),
+            evidence,
             "core",
             "task.state_changed",
             serde_json::json!({
@@ -1429,10 +1535,14 @@ impl<'a> Engine<'a> {
 
     fn attempt_or_fail(
         &mut self,
-        task_id: TaskId,
+        exec: &crate::domain::ExecutionId,
         report: &mut StepReport,
     ) -> Result<(), EngineError> {
+        let task_id = exec.task_id;
         let task = self.plan.task(task_id).expect("task exists").clone();
+        if self.store.task_state(self.run_id, task_id)? != Some(TaskState::Failed) {
+            return Ok(());
+        }
         // attempt 在**派发时**已由 `begin_execution` 递增（M1），
         // 这里不能再加一次，否则会双重计数。
         let attempts = self
@@ -1442,40 +1552,29 @@ impl<'a> Engine<'a> {
             .unwrap_or(0);
 
         if attempts >= task.max_attempts {
-            self.transition_task(
-                task_id,
-                TaskState::Failed,
-                &format!("失败 {attempts} 次，达到上限"),
-                report,
-            )?;
+            for (id, state) in self.store.task_states(self.run_id)? {
+                if state == TaskState::Pending
+                    && self
+                        .plan
+                        .task(id)
+                        .is_some_and(|task| task.depends_on.contains(&task_id))
+                {
+                    self.transition_task(id, TaskState::Skipped, "上游重试耗尽", report)?;
+                    report.skipped.push(id);
+                }
+            }
             return Ok(());
         }
 
-        // 重试走白名单里的两条迁移：Running -> Failed -> Ready。
-        // 不直接写库，也不把任务退回 Pending（那会绕过状态机）。
-        self.transition_task(
-            task_id,
-            TaskState::Failed,
-            &format!("第 {attempts} 次失败，准备重试"),
-            report,
-        )?;
-        // 回退到 Pending 也要写事件，否则时间线里会凭空出现 Ready（G8）。
-        self.store.reset_task_atomic(
-            self.run_id,
-            task_id,
-            TaskState::Pending,
-            "core",
-            "task.retry_reset",
-            serde_json::json!({ "attempts": attempts, "from": "failed" }),
-            (self.clock)(),
-        )?;
+        // 重试复位沿用原执行令牌，接管后的旧 worker 无权重置新代状态。
+        self.store.reset_execution_for_retry(exec, (self.clock)())?;
         self.transition_task(task_id, TaskState::Ready, "重试就绪", report)?;
         self.store.append_event(
             self.run_id,
             Some(task_id),
             "core",
             "task.retry_scheduled",
-            serde_json::json!({ "attempts": attempts }),
+            serde_json::json!({ "attempts": attempts, "from": "failed", "to": "ready" }),
             (self.clock)(),
         )?;
         Ok(())
@@ -1995,7 +2094,7 @@ mod recovery_safety_probe {
             .unwrap();
 
         {
-            let _engine = Engine::recover_stale(&mut store, run).unwrap();
+            let _engine = Engine::recover_stale(&mut store, run, None).unwrap();
         }
 
         assert_eq!(
@@ -2009,6 +2108,70 @@ mod recovery_safety_probe {
             .iter()
             .any(|e| e.kind == "task.recovered_as_failed");
         assert!(has_event, "恢复动作必须留下事件");
+    }
+
+    #[test]
+    fn recover_rejects_another_owner_unexpired_lease() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = crate::workflow::investigation("x");
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+        crate::lease::acquire(&mut store, run, "worker-a", now_millis(), 30_000).unwrap();
+
+        let err = match Engine::recover_stale(&mut store, run, Some("worker-b")) {
+            Ok(_) => panic!("不应恢复他人持有租约的 Run"),
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("worker-a"), "{err}");
+        assert_eq!(
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Running)
+        );
+    }
+
+    #[test]
+    fn recover_allows_current_owner_unexpired_lease() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = crate::workflow::investigation("x");
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+        crate::lease::acquire(&mut store, run, "worker-a", now_millis(), 30_000).unwrap();
+
+        Engine::recover_stale(&mut store, run, Some("worker-a")).unwrap();
+
+        assert_eq!(
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Failed)
+        );
+    }
+
+    #[test]
+    fn recover_allows_another_owner_after_lease_expires() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = crate::workflow::investigation("x");
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+        crate::lease::acquire(&mut store, run, "worker-a", 1_000, 1_000).unwrap();
+
+        Engine::recover_stale(&mut store, run, Some("worker-b")).unwrap();
+
+        assert_eq!(
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Failed)
+        );
     }
 }
 
@@ -2205,7 +2368,13 @@ mod fence_through_engine {
         // exec1 已过期：提交必须被拒
         let mut report = engine.empty_report();
         let accepted = engine
-            .commit_task(&exec1, TaskState::Succeeded, "迟到的成功", &mut report)
+            .commit_task(
+                &exec1,
+                TaskState::Succeeded,
+                &crate::domain::AgentEvidence::default(),
+                "迟到的成功",
+                &mut report,
+            )
             .unwrap();
         assert!(!accepted, "过期执行代的提交必须被引擎拒绝");
         assert_ne!(
@@ -2237,7 +2406,13 @@ mod fence_through_engine {
 
         let mut report = engine.empty_report();
         let ok = engine
-            .commit_task(&exec, TaskState::Succeeded, "门禁通过", &mut report)
+            .commit_task(
+                &exec,
+                TaskState::Succeeded,
+                &crate::domain::AgentEvidence::default(),
+                "门禁通过",
+                &mut report,
+            )
             .unwrap();
         assert!(ok);
         assert_eq!(
@@ -2525,6 +2700,80 @@ mod streaming_tests {
         assert!(cancelled.load(Ordering::SeqCst), "慢任务应观察到取消信号");
     }
 
+    #[test]
+    fn parallel_deadline_fails_unfinished_tasks() {
+        struct BlockingFactory {
+            release: Arc<AtomicBool>,
+        }
+        struct BlockingExecutor {
+            release: Arc<AtomicBool>,
+        }
+        impl Executor for BlockingExecutor {
+            fn execute(&mut self, _task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+                while !self.release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(TaskOutcome::default())
+            }
+        }
+        impl ExecutorFactory for BlockingFactory {
+            fn create(&self) -> Box<dyn Executor + Send> {
+                Box::new(BlockingExecutor {
+                    release: self.release.clone(),
+                })
+            }
+        }
+
+        let task = TaskSpec::new("slow", "dev", Access::Read);
+        let task_id = task.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut now = 0;
+        let release = Arc::new(AtomicBool::new(false));
+        let release_later = release.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            release_later.store(true, Ordering::SeqCst);
+        });
+        let report = {
+            let mut engine = Engine::new(&mut store, run).unwrap();
+            engine.clock = Box::new(move || {
+                now += 600_001;
+                now
+            });
+            engine.approve_plan().unwrap();
+            engine
+                .step_parallel_until(
+                    &BlockingFactory { release },
+                    &mut crate::runtime::NoopSink,
+                    1,
+                    600_000,
+                )
+                .unwrap()
+        };
+        releaser.join().unwrap();
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(
+            store.task_state(run, task_id).unwrap(),
+            Some(TaskState::Failed)
+        );
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Failed));
+        assert!(store
+            .events(run)
+            .unwrap()
+            .into_iter()
+            .any(|event| event.kind == "task.state_changed"
+                && event.payload["reason"] == "并行执行超过 600 秒，未返回结果"));
+    }
+
     /// 流式回收不破坏正常并行路径。
     #[test]
     fn streaming_keeps_normal_completion() {
@@ -2602,13 +2851,62 @@ mod streaming_tests {
         // 迟到的成功提交必须被拒
         let mut report = engine.empty_report();
         let accepted = engine
-            .commit_task(&exec, TaskState::Succeeded, "迟到", &mut report)
+            .commit_task(
+                &exec,
+                TaskState::Succeeded,
+                &crate::domain::AgentEvidence::default(),
+                "迟到",
+                &mut report,
+            )
             .unwrap();
         assert!(!accepted);
         assert_eq!(
             engine.store_mut().task_state(run, task).unwrap(),
             Some(TaskState::Cancelled)
         );
+    }
+
+    #[test]
+    fn rejected_commit_does_not_persist_evidence() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+        let mut exec = store.begin_execution(run, task).unwrap();
+        let mut evidence = crate::domain::AgentEvidence::default();
+        evidence.artifacts.push(
+            crate::executor::outcome()
+                .artifact("stale")
+                .evidence
+                .artifacts
+                .remove(0),
+        );
+        exec.generation += 1;
+
+        let result = store.commit_execution(
+            &exec,
+            TaskState::Succeeded,
+            &evidence,
+            "core",
+            "task.state_changed",
+            serde_json::json!({}),
+            0,
+        );
+        assert!(matches!(
+            result,
+            Ok(crate::domain::CommitOutcome::Rejected { .. })
+        ));
+        assert!(store.evidence(run, task).unwrap().artifacts.is_empty());
     }
 
     /// `reject_to` 必须是祖先（M6 的前置校验，已在 plan 里实现）。
@@ -2731,10 +3029,42 @@ mod lease_engine_tests {
         let accepted = {
             let mut b = Engine::new(&mut store, run).unwrap();
             let mut report = b.empty_report();
-            b.commit_task(&exec_a, TaskState::Succeeded, "迟到", &mut report)
-                .unwrap()
+            b.commit_task(
+                &exec_a,
+                TaskState::Succeeded,
+                &crate::domain::AgentEvidence::default(),
+                "迟到",
+                &mut report,
+            )
+            .unwrap()
         };
         assert!(!accepted, "被接管后旧 worker 的结果必须被拒绝");
+    }
+
+    #[test]
+    fn leased_execution_can_commit() {
+        let (mut store, run) = setup();
+        let task = store.load_plan(run).unwrap().unwrap().tasks[0].id;
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.acquire_lease("worker", 30_000).unwrap();
+        let generation = engine.lease_info().unwrap().generation;
+        engine
+            .set_task_state_stub(task, TaskState::Running)
+            .unwrap();
+        let mut exec = engine.store_mut().begin_execution(run, task).unwrap();
+        exec.generation = generation;
+
+        let mut report = engine.empty_report();
+        let committed = engine
+            .commit_task(
+                &exec,
+                TaskState::Succeeded,
+                &crate::domain::AgentEvidence::default(),
+                "门禁通过",
+                &mut report,
+            )
+            .unwrap();
+        assert!(committed, "持有租约的正常提交必须成功: {report:?}");
     }
 }
 
@@ -2860,6 +3190,38 @@ mod rework_tests {
             .filter(|e| e.kind == "task.rework_reset")
             .count();
         assert_eq!(n1, n2, "已重置的任务不应重复记事件");
+    }
+
+    #[test]
+    fn rework_does_not_reuse_attempt() {
+        let root = TaskSpec::new("root", "dev", Access::Read);
+        let root_id = root.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![root],
+            max_parallel: 1,
+        };
+        let (mut store, run) = setup(plan);
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine
+            .set_task_state_stub(root_id, TaskState::Running)
+            .unwrap();
+        let before = engine.store_mut().begin_execution(run, root_id).unwrap();
+
+        let mut report = engine.empty_report();
+        engine.rework(root_id, "重新执行", &mut report).unwrap();
+        engine
+            .set_task_state_stub(root_id, TaskState::Running)
+            .unwrap();
+        let after = engine.store_mut().begin_execution(run, root_id).unwrap();
+
+        assert!(
+            after.attempt > before.attempt,
+            "返工后的执行不得复用旧 attempt: before={before:?}, after={after:?}"
+        );
     }
 
     /// 端到端：失败任务有 reject_to 时，走上游返工而不是自身重试。

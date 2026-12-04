@@ -252,7 +252,8 @@ fn main() -> ExitCode {
     let final_state = {
         // CLI 是接管执行的路径：恢复上一个进程遗留的 Running 任务。
         let workspace = cwd.clone().unwrap_or_else(|| ".".to_string());
-        let engine = match Engine::recover_stale(&mut store, run) {
+        let owner = format!("cli-{}", std::process::id());
+        let engine = match Engine::recover_stale(&mut store, run, Some(&owner)) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("初始化引擎失败: {e}");

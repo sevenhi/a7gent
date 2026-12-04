@@ -82,30 +82,32 @@ pub fn evaluate(
                 }
             }
             Gate::ReproductionChanged { check_id } => {
-                // 同样取最新一条，避免历史记录掩盖本次结果。
-                // Before 允许来自**当前或更早**的执行代：
-                //   - 同代：本任务内先证失败、再证通过（现有模板的用法）
-                //   - 跨代：复现任务在前、复验任务在后
-                // After 必须是**当前代**，否则等于拿旧结果冒充本次验证。
-                // 更严格的跨代归属由 M2 的 `ReproductionLink` 承担。
-                let before = evidence.checks.iter().rev().find(|c| {
-                    &c.check_id == check_id
-                        && c.phase == CheckPhase::Before
-                        && c.attempt <= current_attempt
-                });
-                let after = evidence.checks.iter().rev().find(|c| {
+                let after_index = evidence.checks.iter().rposition(|c| {
                     &c.check_id == check_id
                         && c.phase == CheckPhase::After
                         && c.attempt == current_attempt
                 });
+                let after = after_index.map(|index| &evidence.checks[index]);
+                let before = after_index.and_then(|index| {
+                    evidence.checks[..index]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| {
+                            &c.check_id == check_id
+                                && c.phase == CheckPhase::Before
+                                && c.attempt <= current_attempt
+                        })
+                        .max_by_key(|(index, c)| (c.attempt, *index))
+                        .map(|(_, c)| c)
+                });
                 match (before, after) {
                     (None, _) => Err(GateFailure::new(
                         format!("reproduction:{check_id}"),
-                        "缺少修复前的复现记录",
+                        format!("需要 check_id={check_id}、attempt 不晚于 {current_attempt} 且位于当前 After 之前的 Before 失败记录"),
                     )),
                     (_, None) => Err(GateFailure::new(
                         format!("reproduction:{check_id}"),
-                        "缺少修复后的复验记录",
+                        format!("需要 check_id={check_id}、attempt={current_attempt} 的 After 复验记录"),
                     )),
                     (Some(b), Some(_a)) if b.passed => Err(GateFailure::new(
                         format!("reproduction:{check_id}"),
@@ -289,6 +291,56 @@ mod tests {
         e.checks
             .push(check_at("scroll", CheckPhase::After, true, 2));
         assert!(evaluate(&gates, &e, execution(2)).is_ok());
+    }
+
+    #[test]
+    fn reproduction_ignores_unrelated_check_before() {
+        let gates = vec![Gate::ReproductionChanged {
+            check_id: "scroll".into(),
+        }];
+        let mut e = TaskEvidence::default();
+        e.checks
+            .push(check_at("other", CheckPhase::Before, false, 1));
+        e.checks
+            .push(check_at("scroll", CheckPhase::After, true, 2));
+
+        let err = evaluate(&gates, &e, execution(2)).unwrap_err();
+
+        assert!(err[0].reason.contains("Before"), "{err:?}");
+    }
+
+    #[test]
+    fn reproduction_pairs_with_closest_before_preceding_after() {
+        let gates = vec![Gate::ReproductionChanged {
+            check_id: "scroll".into(),
+        }];
+        let mut e = TaskEvidence::default();
+        e.checks
+            .push(check_at("scroll", CheckPhase::Before, false, 1));
+        e.checks
+            .push(check_at("scroll", CheckPhase::Before, true, 2));
+        e.checks
+            .push(check_at("scroll", CheckPhase::After, true, 2));
+
+        let err = evaluate(&gates, &e, execution(2)).unwrap_err();
+
+        assert!(err[0].reason.contains("没有可复现的缺陷"), "{err:?}");
+    }
+
+    #[test]
+    fn reproduction_rejects_before_recorded_after_current_after() {
+        let gates = vec![Gate::ReproductionChanged {
+            check_id: "scroll".into(),
+        }];
+        let mut e = TaskEvidence::default();
+        e.checks
+            .push(check_at("scroll", CheckPhase::After, true, 2));
+        e.checks
+            .push(check_at("scroll", CheckPhase::Before, false, 2));
+
+        let err = evaluate(&gates, &e, execution(2)).unwrap_err();
+
+        assert!(err[0].reason.contains("位于当前 After 之前"), "{err:?}");
     }
 
     /// 证据必须按代隔离：旧代的产物不能顶替当前代。

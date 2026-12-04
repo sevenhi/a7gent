@@ -20,9 +20,24 @@ pub enum StoreError {
     /// 数据库操作失败（锁、约束、IO）。
     Db(rusqlite::Error),
     /// 存储内容损坏：哪个字段、原始值片段。
-    Corrupt { field: &'static str, raw: String },
+    Corrupt {
+        field: &'static str,
+        raw: String,
+    },
     /// schema 版本高于本程序支持。
-    SchemaTooNew { found: i64, supported: i64 },
+    SchemaTooNew {
+        found: i64,
+        supported: i64,
+    },
+    NotFound {
+        entity: &'static str,
+        id: String,
+    },
+    InvalidTransition {
+        from: TaskState,
+        to: TaskState,
+    },
+    RunConflict(RunState),
 }
 
 impl std::fmt::Display for StoreError {
@@ -37,6 +52,11 @@ impl std::fmt::Display for StoreError {
                 f,
                 "数据库 schema 版本 {found} 高于本程序支持的 {supported}，请升级 a7gent"
             ),
+            StoreError::NotFound { entity, id } => write!(f, "{entity} {id} 不存在"),
+            StoreError::InvalidTransition { from, to } => {
+                write!(f, "非法状态迁移: {from:?} -> {to:?}")
+            }
+            StoreError::RunConflict(state) => write!(f, "Run 状态已变化（当前 {state:?}）"),
         }
     }
 }
@@ -339,6 +359,176 @@ impl Store {
         self.save_evidence(run_id, task_id, &evidence)
     }
 
+    pub(crate) fn approve_task_atomic(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        approved_by: &str,
+        reason: Option<&str>,
+        ts_millis: i64,
+    ) -> StoreResult<()> {
+        let tx = self.conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT state, attempts, evidence FROM tasks WHERE run_id = ?1 AND id = ?2",
+                params![run_id.to_string(), task_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "任务",
+                id: task_id.to_string(),
+            })?;
+        let state: TaskState = from_json("tasks.state", &row.0)?;
+        if state != TaskState::AwaitingInput {
+            return Err(StoreError::InvalidTransition {
+                from: state,
+                to: TaskState::Succeeded,
+            });
+        }
+        let attempt = row.1 as u32;
+        let mut evidence: TaskEvidence = from_json("tasks.evidence", &row.2)?;
+        evidence.human_approved = Some(crate::domain::HumanApproval {
+            attempt,
+            approved_at_millis: ts_millis,
+            approved_by: approved_by.to_string(),
+            reason: reason.map(str::to_string),
+        });
+        let changed = tx.execute(
+            "UPDATE tasks SET state = ?1, evidence = ?2
+             WHERE run_id = ?3 AND id = ?4 AND state = ?5",
+            params![
+                json(&TaskState::Succeeded),
+                json(&evidence),
+                run_id.to_string(),
+                task_id.to_string(),
+                json(&TaskState::AwaitingInput),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::InvalidTransition {
+                from: TaskState::AwaitingInput,
+                to: TaskState::Succeeded,
+            });
+        }
+        append_event(
+            &tx,
+            run_id,
+            Some(task_id),
+            "user",
+            "task.approved",
+            serde_json::json!({ "by": approved_by, "attempt": attempt }),
+            ts_millis,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn cancel_run_atomic(
+        &mut self,
+        run_id: RunId,
+        reason: &str,
+        ts_millis: i64,
+    ) -> StoreResult<bool> {
+        let tx = self.conn.transaction()?;
+        let raw_state = tx
+            .query_row(
+                "SELECT state FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "run",
+                id: run_id.to_string(),
+            })?;
+        let run_state: RunState = from_json("runs.state", &raw_state)?;
+        if run_state == RunState::Cancelled {
+            return Ok(false);
+        }
+        if !run_state.can_transition_to(RunState::Cancelled) {
+            return Err(StoreError::RunConflict(run_state));
+        }
+
+        let mut stmt =
+            tx.prepare("SELECT id, state FROM tasks WHERE run_id = ?1 ORDER BY rowid")?;
+        let rows = stmt
+            .query_map(params![run_id.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let mut states = Vec::with_capacity(rows.len());
+        for (raw_id, raw_state) in rows {
+            states.push((
+                parse_id::<TaskId>("tasks.id", &raw_id)?,
+                from_json::<TaskState>("tasks.state", &raw_state)?,
+            ));
+        }
+        for (_, state) in &states {
+            if !state.is_terminal() && !state.can_transition_to(TaskState::Cancelled) {
+                return Err(StoreError::InvalidTransition {
+                    from: *state,
+                    to: TaskState::Cancelled,
+                });
+            }
+        }
+
+        for (task_id, state) in states {
+            if state.is_terminal() {
+                continue;
+            }
+            let changed = tx.execute(
+                "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3 AND state = ?4",
+                params![
+                    json(&TaskState::Cancelled),
+                    run_id.to_string(),
+                    task_id.to_string(),
+                    json(&state),
+                ],
+            )?;
+            if changed != 1 {
+                return Err(StoreError::InvalidTransition {
+                    from: state,
+                    to: TaskState::Cancelled,
+                });
+            }
+            append_event(
+                &tx,
+                run_id,
+                Some(task_id),
+                "user",
+                "task.state_changed",
+                serde_json::json!({ "from": state, "to": "cancelled", "reason": reason }),
+                ts_millis,
+            )?;
+        }
+        let changed = tx.execute(
+            "UPDATE runs SET state = ?1 WHERE id = ?2 AND state = ?3",
+            params![json(&RunState::Cancelled), run_id.to_string(), raw_state],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::RunConflict(run_state));
+        }
+        append_event(
+            &tx,
+            run_id,
+            None,
+            "user",
+            "run.cancelled",
+            serde_json::json!({ "reason": reason }),
+            ts_millis,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// 状态迁移与对应事件在同一事务内写入。
     ///
     /// 崩溃恢复看到的状态一定伴随事件；不会出现"状态变了但时间线里没有"。
@@ -588,7 +778,7 @@ impl Store {
             // 代际递增：让重置前发出的执行结果被栅栏拒绝。
             tx.execute(
                 "UPDATE tasks
-                    SET state = ?1, generation = generation + 1, attempts = 0
+                    SET state = ?1, generation = generation + 1
                   WHERE run_id = ?2 AND id = ?3",
                 params![
                     json(&TaskState::Pending),
@@ -622,6 +812,12 @@ impl Store {
             )?;
             reset.push(id);
         }
+        if !reset.is_empty() {
+            tx.execute(
+                "UPDATE runs SET generation = generation + 1 WHERE id = ?1",
+                params![run_id.to_string()],
+            )?;
+        }
         tx.commit()?;
         Ok(reset)
     }
@@ -631,7 +827,9 @@ impl Store {
         let row: Option<(String, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT state, attempts, generation FROM tasks WHERE run_id = ?1 AND id = ?2",
+                "SELECT tasks.state, tasks.attempts, runs.generation
+                   FROM tasks JOIN runs ON runs.id = tasks.run_id
+                  WHERE tasks.run_id = ?1 AND tasks.id = ?2",
                 params![run_id.to_string(), task_id.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -660,7 +858,9 @@ impl Store {
             params![run_id.to_string(), task_id.to_string()],
         )?;
         let (attempt, generation): (i64, i64) = tx.query_row(
-            "SELECT attempts, generation FROM tasks WHERE run_id = ?1 AND id = ?2",
+            "SELECT tasks.attempts, runs.generation
+               FROM tasks JOIN runs ON runs.id = tasks.run_id
+              WHERE tasks.run_id = ?1 AND tasks.id = ?2",
             params![run_id.to_string(), task_id.to_string()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -671,6 +871,76 @@ impl Store {
             generation: generation as u64,
             attempt: attempt as u32,
         })
+    }
+
+    pub(crate) fn reset_execution_for_retry(
+        &mut self,
+        exec: &crate::domain::ExecutionId,
+        ts_millis: i64,
+    ) -> StoreResult<crate::domain::CommitOutcome> {
+        let tx = self.conn.transaction()?;
+        let current: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT state, attempts FROM tasks WHERE run_id = ?1 AND id = ?2",
+                params![exec.run_id.to_string(), exec.task_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((state_raw, attempts)) = current else {
+            return Ok(crate::domain::CommitOutcome::Rejected {
+                reason: "task not found".into(),
+            });
+        };
+        let generation: i64 = tx.query_row(
+            "SELECT generation FROM runs WHERE id = ?1",
+            params![exec.run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        let state: TaskState = from_json("tasks.state", &state_raw)?;
+        if state != TaskState::Failed
+            || generation as u64 != exec.generation
+            || attempts as u32 != exec.attempt
+        {
+            return Ok(crate::domain::CommitOutcome::Rejected {
+                reason: format!(
+                    "重试栅栏不匹配：state={state:?}, generation={generation}, attempt={attempts}"
+                ),
+            });
+        }
+        tx.execute(
+            "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3",
+            params![
+                json(&TaskState::Pending),
+                exec.run_id.to_string(),
+                exec.task_id.to_string()
+            ],
+        )?;
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+            params![exec.run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO events
+                (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'core', 'task.retry_reset', ?6)",
+            params![
+                exec.run_id.to_string(),
+                next_seq,
+                EventId::new().to_string(),
+                ts_millis,
+                exec.task_id.to_string(),
+                serde_json::json!({
+                    "from": state,
+                    "to": TaskState::Pending,
+                    "generation": exec.generation,
+                    "attempt": exec.attempt,
+                })
+                .to_string(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(crate::domain::CommitOutcome::Committed)
     }
 
     /// 提交一次执行的结果：**校验栅栏 → 写证据 → 写状态 → 写事件**，单事务。
@@ -691,18 +961,23 @@ impl Store {
         let tx = self.conn.transaction()?;
 
         // 1. 栅栏校验
-        let row: Option<(String, i64, i64)> = tx
+        let row: Option<(String, i64)> = tx
             .query_row(
-                "SELECT state, attempts, generation FROM tasks WHERE run_id = ?1 AND id = ?2",
+                "SELECT state, attempts FROM tasks WHERE run_id = ?1 AND id = ?2",
                 params![exec.run_id.to_string(), exec.task_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((state_raw, attempts, generation)) = row else {
+        let Some((state_raw, attempts)) = row else {
             return Ok(crate::domain::CommitOutcome::Rejected {
                 reason: "task not found".into(),
             });
         };
+        let generation: i64 = tx.query_row(
+            "SELECT generation FROM runs WHERE id = ?1",
+            params![exec.run_id.to_string()],
+            |r| r.get(0),
+        )?;
         let state: TaskState = from_json("tasks.state", &state_raw)?;
         let reject = if generation as u64 != exec.generation {
             Some(format!(
@@ -944,6 +1219,48 @@ impl Store {
 
 /// 序列化本程序自己定义的类型。失败说明代码有 bug，用 `Display` 后的空串兜底
 /// 会让坏数据更难查，因此这里显式返回错误由调用方处理。
+fn append_event(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: RunId,
+    task_id: Option<TaskId>,
+    actor: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    ts_millis: i64,
+) -> StoreResult<EventEnvelope> {
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+        params![run_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let event = EventEnvelope {
+        event_id: EventId::new(),
+        sequence: next_seq as u64,
+        ts_millis,
+        run_id,
+        task_id,
+        actor: actor.to_string(),
+        kind: kind.to_string(),
+        payload,
+    };
+    tx.execute(
+        "INSERT INTO events
+            (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run_id.to_string(),
+            next_seq,
+            event.event_id.to_string(),
+            ts_millis,
+            task_id.map(|id| id.to_string()),
+            actor,
+            kind,
+            event.payload.to_string(),
+        ],
+    )?;
+    Ok(event)
+}
+
 fn json<T: Serialize>(value: &T) -> String {
     // 领域类型都是可序列化的普通结构；真失败时记录为可辨识的标记，
     // 读取时会得到 `Corrupt` 而不是 panic。
