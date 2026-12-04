@@ -337,12 +337,26 @@ impl TaskEvidence {
     /// 合并一次执行结果，**保留**已有人工放行状态。
     pub fn merge_agent(&mut self, agent: &AgentEvidence) {
         self.artifacts.extend(agent.artifacts.iter().cloned());
-        self.checks.extend(agent.checks.iter().cloned());
+        self.checks
+            .extend(agent.checks.iter().cloned().map(|mut check| {
+                check.source = CheckSource::Agent;
+                check
+            }));
         self.reviews.extend(agent.reviews.iter().cloned());
     }
 
     /// 按执行代合并 Agent 证据：所有条目打上本次 attempt。
     pub fn merge_agent_at(&mut self, agent: &AgentEvidence, execution: ExecutionId) {
+        self.merge_agent_at_with_source(agent, execution, CheckSource::Agent);
+    }
+
+    /// 按指定来源合并（引擎自己跑的证据用 `Engine`）。
+    pub fn merge_agent_at_with_source(
+        &mut self,
+        agent: &AgentEvidence,
+        execution: ExecutionId,
+        source: CheckSource,
+    ) {
         for a in &agent.artifacts {
             let mut a = a.clone();
             a.attempt = execution.attempt;
@@ -351,6 +365,14 @@ impl TaskEvidence {
         for c in &agent.checks {
             let mut c = c.clone();
             c.attempt = execution.attempt;
+            // 安全规则：`Engine` 来源**只能由引擎自己声明**。
+            // - 若调用方声明本次是 Engine（source=Engine），保留证据里的 Engine，其余降级为 Agent
+            // - 若调用方声明本次是 Agent，一律强制为 Agent（防止 Agent 伪造 Engine 来源）
+            c.source = if source == CheckSource::Engine && c.source == CheckSource::Engine {
+                CheckSource::Engine
+            } else {
+                CheckSource::Agent
+            };
             self.checks.push(c);
         }
         for r in &agent.reviews {
@@ -360,6 +382,11 @@ impl TaskEvidence {
             r.execution = Some(execution);
             self.reviews.push(r);
         }
+    }
+
+    /// 引擎执行结果保留 `Engine` 来源；只有外部 Agent 输入需要强制降级。
+    pub(crate) fn merge_engine_at(&mut self, engine: &AgentEvidence, execution: ExecutionId) {
+        self.merge_agent_at_with_source(engine, execution, CheckSource::Engine);
     }
 
     pub fn agent_view(&self) -> AgentEvidence {
@@ -440,6 +467,39 @@ mod tests {
             actual,
         );
         assert_eq!(evidence.reviews[0].execution, Some(actual));
+    }
+
+    #[test]
+    fn agent_check_cannot_forge_engine_source() {
+        let execution = ExecutionId {
+            run_id: RunId::new(),
+            task_id: TaskId::new(),
+            generation: 0,
+            attempt: 1,
+        };
+        let mut evidence = TaskEvidence::default();
+        evidence.merge_agent_at(
+            &AgentEvidence {
+                checks: vec![CheckResult {
+                    check_id: "script".into(),
+                    phase: CheckPhase::After,
+                    passed: true,
+                    exit_code: Some(0),
+                    output_ref: None,
+                    attempt: 0,
+                    source: CheckSource::Engine,
+                }],
+                ..Default::default()
+            },
+            execution,
+        );
+
+        assert_eq!(evidence.checks[0].source, CheckSource::Agent);
+        let gate = crate::plan::Gate::CommandCheck {
+            check_id: "script".into(),
+            trust: crate::plan::CheckTrust::EngineOnly,
+        };
+        assert!(crate::gate::evaluate(&[gate], &evidence, execution).is_err());
     }
 
     #[test]
