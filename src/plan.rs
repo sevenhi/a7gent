@@ -23,7 +23,7 @@ pub enum Gate {
     },
     /// 同一 check_id 必须"修复前失败、修复后通过"。
     ReproductionChanged { check_id: String },
-    /// 必须有一份指定角色给出 Pass 的评审。
+    /// 必须有一份指定角色给出 Pass 的评审，且来自不同于当前执行的执行身份。
     AgentReview { reviewer_role: String },
     /// 必须由人确认。永远不能自动通过。
     HumanApproval,
@@ -59,6 +59,32 @@ fn default_check_timeout() -> u64 {
     600
 }
 
+/// 任务的执行方式。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum TaskKind {
+    /// 交给 Agent 执行（默认）。
+    #[default]
+    Agent,
+    /// 引擎直接执行 shell 脚本，不调用模型。
+    ///
+    /// **不是安全沙箱**：只在 workspace 内以当前用户身份执行。
+    /// 不要把不可信输入交给 Script 节点。
+    Script {
+        body: String,
+        /// 超时秒数。
+        #[serde(default = "default_script_timeout")]
+        timeout_secs: u64,
+        /// 脚本必须产出的产物路径（相对 workspace）。
+        #[serde(default)]
+        outputs: Vec<String>,
+    },
+}
+
+fn default_script_timeout() -> u64 {
+    600
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TaskSpec {
     pub id: TaskId,
@@ -74,9 +100,15 @@ pub struct TaskSpec {
     /// 失败时打回哪个上游任务（必须是祖先）。`None` 表示只重试自身。
     #[serde(default)]
     pub reject_to: Option<TaskId>,
+    /// 评审针对的上游任务（必须是祖先），用于校验评审执行与被审执行不同。
+    #[serde(default)]
+    pub review_of: Option<TaskId>,
     /// 上游最多被打回几次。超出后转人工决策，而不是直接失败。
     #[serde(default = "default_max_reworks")]
     pub max_reworks: u32,
+    /// 执行方式：Agent 或 Script。
+    #[serde(default)]
+    pub kind: TaskKind,
 }
 
 fn default_max_reworks() -> u32 {
@@ -95,7 +127,9 @@ impl TaskSpec {
             max_attempts: 1,
             checks: Vec::new(),
             reject_to: None,
+            review_of: None,
             max_reworks: default_max_reworks(),
+            kind: TaskKind::Agent,
         }
     }
 
@@ -109,9 +143,39 @@ impl TaskSpec {
         self
     }
 
+    /// 把本任务改成引擎直接执行的 shell 脚本。
+    ///
+    /// 确定性步骤（build / test / lint）不该走 Agent：
+    /// 受其权限模式干扰、消耗模型额度、结论还需二次解释。
+    pub fn script(mut self, body: &str, outputs: &[&str]) -> Self {
+        self.kind = TaskKind::Script {
+            body: body.to_string(),
+            timeout_secs: default_script_timeout(),
+            outputs: outputs.iter().map(|s| s.to_string()).collect(),
+        };
+        // 脚本必须成功才算通过——没有门禁的检查等于没检查。
+        // 引擎把脚本结果写成 `check_id = "script"` 的 Engine 证据。
+        if !self
+            .gates
+            .iter()
+            .any(|g| matches!(g, Gate::CommandCheck { check_id, .. } if check_id == "script"))
+        {
+            self.gates.push(Gate::CommandCheck {
+                check_id: "script".into(),
+                trust: CheckTrust::EngineOnly,
+            });
+        }
+        self
+    }
+
     /// 声明"失败时打回这个上游任务"。
     pub fn reject_to(mut self, upstream: TaskId) -> Self {
         self.reject_to = Some(upstream);
+        self
+    }
+
+    pub fn review_of(mut self, subject: TaskId) -> Self {
+        self.review_of = Some(subject);
         self
     }
 
@@ -167,6 +231,11 @@ impl Plan {
             if task.role.trim().is_empty() {
                 return Err(PlanError(format!("任务 {} 缺少角色", task.title)));
             }
+            if let TaskKind::Script { body, .. } = &task.kind {
+                if body.trim().is_empty() {
+                    return Err(PlanError(format!("脚本任务 {} 的脚本为空", task.title)));
+                }
+            }
             if task.max_attempts == 0 {
                 return Err(PlanError(format!(
                     "任务 {} 的 max_attempts 必须大于 0",
@@ -212,6 +281,19 @@ impl Plan {
                 if !ancestors.contains(&target) {
                     return Err(PlanError(format!(
                         "任务 {} 的打回目标必须是它的祖先",
+                        task.title
+                    )));
+                }
+            }
+        }
+
+        for task in &self.tasks {
+            if let Some(target) = task.review_of {
+                if !by_id.contains_key(&target)
+                    || !self.ancestors_of(task.id, &by_id).contains(&target)
+                {
+                    return Err(PlanError(format!(
+                        "任务 {} 的评审对象必须是它的祖先",
                         task.title
                     )));
                 }
@@ -370,6 +452,20 @@ mod tests {
             .depends_on(b_id)
             .depends_on(c_id);
         assert!(plan(vec![a, b, c, d]).validate().is_ok());
+    }
+
+    #[test]
+    fn review_of_must_be_an_ancestor() {
+        let subject = TaskSpec::new("subject", "dev", Access::Read);
+        let reviewer = TaskSpec::new("reviewer", "reviewer", Access::Read).review_of(subject.id);
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![subject, reviewer],
+            max_parallel: 1,
+        };
+        assert!(plan.validate().unwrap_err().to_string().contains("祖先"));
     }
 
     #[test]

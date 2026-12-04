@@ -50,7 +50,23 @@ impl ClaudeExecExecutor {
             p.push_str(
                 "你在一支多 Agent 团队里，下面是上游同事已完成的产出，必须基于它继续工作：\n",
             );
-            let (rendered, truncated) = crate::executor::render_upstream(upstream, self.budget);
+            let required_kinds = task
+                .gates
+                .iter()
+                .filter_map(|gate| match gate {
+                    crate::plan::Gate::ArtifactRequired { kind } => Some(kind.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let (required, dependencies) =
+                crate::executor::select_required_artifacts(upstream, &required_kinds);
+            let (rendered, truncated) = crate::executor::render_prioritized_upstream(
+                "",
+                &task.title,
+                &required,
+                &dependencies,
+                self.budget,
+            );
             p.push_str(&rendered);
             if truncated {
                 p.push_str("\n（注：上游内容已部分截断，需要细节时请自行读取文件。）\n");

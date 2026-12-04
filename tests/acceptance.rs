@@ -815,9 +815,9 @@ fn b1_cancel_leaves_no_running_task() {
     );
 }
 
-/// B4-2：任务正在执行时 pause 必须失败，且不改变状态。
+/// B4-2：任务正在执行时 pause 进入 Pausing，结束后才收敛。
 #[test]
-fn b2_pause_rejected_while_task_running() {
+fn b2_pause_waits_for_running_task() {
     let plan = workflow::investigation("x");
     let mut store = Store::open_in_memory().unwrap();
     let run = new_run(&mut store, &plan);
@@ -831,13 +831,8 @@ fn b2_pause_rejected_while_task_running() {
         .unwrap();
     engine.set_run_state_stub(RunState::Running).unwrap();
 
-    let err = engine.pause().expect_err("有任务在跑时不能暂停");
-    assert!(err.to_string().contains("仍在执行"), "{err}");
-    assert_eq!(
-        engine.run_state().unwrap(),
-        Some(RunState::Running),
-        "失败的 pause 不得改变状态"
-    );
+    engine.pause().unwrap();
+    assert_eq!(engine.run_state().unwrap(), Some(RunState::Pausing));
 }
 
 /// B4-3：空闲时 pause → resume 能继续完成。
@@ -853,6 +848,8 @@ fn b3_pause_then_resume_completes() {
         engine.approve_plan().unwrap();
         engine.step(&mut exec).unwrap();
         engine.pause().unwrap();
+        assert_eq!(engine.run_state().unwrap(), Some(RunState::Pausing));
+        engine.step(&mut exec).unwrap();
         assert_eq!(engine.run_state().unwrap(), Some(RunState::Paused));
         engine.resume().unwrap();
         assert_eq!(engine.run_state().unwrap(), Some(RunState::Running));

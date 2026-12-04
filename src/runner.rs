@@ -138,6 +138,45 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}\n…[输出已截断，原文 {} 字节]", &s[..cut], s.len())
 }
 
+/// Script 节点的执行结果。
+#[derive(Debug, Clone)]
+pub struct ScriptRun {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    /// 缺失的产出路径（脚本没生成它们）。
+    pub missing_outputs: Vec<String>,
+}
+
+/// 执行一个 Script 节点：在 workspace 内跑 shell，检查声明的产出是否存在。
+///
+/// **不是安全沙箱**：以当前用户身份执行。调用方必须保证脚本内容可信。
+pub fn run_script(body: &str, timeout_secs: u64, outputs: &[String], cwd: &Path) -> ScriptRun {
+    let spec = CheckSpec {
+        check_id: "script".into(),
+        command: body.to_string(),
+        timeout_secs,
+    };
+    let run = run_check(&spec, cwd, 0);
+    let mut missing = Vec::new();
+    for o in outputs {
+        let p = if Path::new(o).is_absolute() {
+            PathBuf::from(o)
+        } else {
+            cwd.join(o)
+        };
+        if !p.exists() {
+            missing.push(o.clone());
+        }
+    }
+    ScriptRun {
+        passed: run.result.passed && missing.is_empty(),
+        exit_code: run.result.exit_code,
+        output: run.output,
+        missing_outputs: missing,
+    }
+}
+
 /// 找出工作目录：优先 run 的 workspace，否则当前目录。
 pub fn resolve_cwd(candidate: Option<PathBuf>) -> PathBuf {
     match candidate {

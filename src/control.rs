@@ -94,16 +94,13 @@ pub fn cancel(store: &mut Store, run_id: RunId, reason: &str) -> ControlResult<(
     Ok(())
 }
 
-/// 暂停：Running → Paused。
-///
-/// 不再因为"有任务在跑"而拒绝——`Pausing` 语义由引擎在下一轮 `step` 消费
-/// （M6 落地）。当前最小实现直接转 Paused，正在跑的任务结果会被栅栏处理。
+/// 暂停：Running → Pausing。在跑的任务结束后由引擎收敛到 Paused。
 pub fn pause(store: &mut Store, run_id: RunId) -> ControlResult<()> {
     let current = store
         .run_state(run_id)?
         .ok_or_else(|| ControlError::NotFound(format!("run {run_id} 不存在")))?;
     match current {
-        RunState::Paused => return Ok(()),
+        RunState::Pausing | RunState::Paused => return Ok(()),
         RunState::Running | RunState::Ready | RunState::Blocked => {}
         other => {
             return Err(ControlError::NotAllowed(format!(
@@ -113,7 +110,7 @@ pub fn pause(store: &mut Store, run_id: RunId) -> ControlResult<()> {
     }
     store.transition_run_atomic(
         run_id,
-        RunState::Paused,
+        RunState::Pausing,
         "user",
         "run.paused",
         serde_json::json!({}),
@@ -122,14 +119,14 @@ pub fn pause(store: &mut Store, run_id: RunId) -> ControlResult<()> {
     Ok(())
 }
 
-/// 继续：Paused → Running。
+/// 继续：Paused/Pausing → Running。
 pub fn resume(store: &mut Store, run_id: RunId) -> ControlResult<()> {
     let current = store
         .run_state(run_id)?
         .ok_or_else(|| ControlError::NotFound(format!("run {run_id} 不存在")))?;
-    if current != RunState::Paused {
+    if !matches!(current, RunState::Paused | RunState::Pausing) {
         return Err(ControlError::NotAllowed(format!(
-            "只有 Paused 能继续（当前 {current:?}）"
+            "只有 Paused/Pausing 能继续（当前 {current:?}）"
         )));
     }
     store.transition_run_atomic(
@@ -141,6 +138,29 @@ pub fn resume(store: &mut Store, run_id: RunId) -> ControlResult<()> {
         now(),
     )?;
     Ok(())
+}
+
+/// 在跑任务全部结束后，把 Pausing 收敛为 Paused。
+pub fn settle_pausing(store: &mut Store, run_id: RunId) -> ControlResult<bool> {
+    if store.run_state(run_id)? != Some(RunState::Pausing) {
+        return Ok(false);
+    }
+    if store
+        .task_states(run_id)?
+        .iter()
+        .any(|(_, state)| *state == TaskState::Running)
+    {
+        return Ok(false);
+    }
+    store.transition_run_atomic(
+        run_id,
+        RunState::Paused,
+        "core",
+        "run.paused",
+        serde_json::json!({}),
+        now(),
+    )?;
+    Ok(true)
 }
 
 /// 放行一个人工门禁：写入绑定当前 attempt 的 `HumanApproval`。
@@ -344,8 +364,33 @@ mod tests {
             .unwrap();
 
         pause(&mut store, run).unwrap();
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Pausing));
+
+        assert!(!settle_pausing(&mut store, run).unwrap());
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Succeeded)
+            .unwrap();
+        assert!(settle_pausing(&mut store, run).unwrap());
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Paused));
 
+        resume(&mut store, run).unwrap();
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Running));
+    }
+
+    #[test]
+    fn resume_cancels_pausing() {
+        let (mut store, run, _task) = setup();
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Running,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        pause(&mut store, run).unwrap();
         resume(&mut store, run).unwrap();
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Running));
     }

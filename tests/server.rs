@@ -611,7 +611,7 @@ fn m3_pause_succeeds_while_task_is_running() {
 
     let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
     let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
-    assert_eq!(v["state"], "paused");
+    assert_eq!(v["state"], "pausing");
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 }

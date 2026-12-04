@@ -314,6 +314,7 @@ impl<'a> Engine<'a> {
             if let Some(lease) = &self.lease {
                 exec_id.generation = lease.generation;
             }
+            self.freeze_review_subject(&task)?;
             jobs.push((id, task, upstream, exec_id));
         }
 
@@ -438,7 +439,7 @@ impl<'a> Engine<'a> {
                 match payload {
                     Ok((outcome, events)) => {
                         let mut merged = self.store.evidence(self.run_id, task.id)?;
-                        merged.merge_agent_at(&outcome.evidence, exec_id.attempt);
+                        merged.merge_agent_at(&outcome.evidence, exec_id);
                         // 引擎自己跑声明过的检查（M2）。
                         let mut engine_evidence = crate::domain::AgentEvidence::default();
                         for run in self.run_task_checks(&task, &exec_id)? {
@@ -460,7 +461,7 @@ impl<'a> Engine<'a> {
                             );
                             engine_evidence.checks.push(run.result);
                         }
-                        merged.merge_agent_at(&engine_evidence, exec_id.attempt);
+                        merged.merge_agent_at(&engine_evidence, exec_id);
                         self.store.save_evidence(self.run_id, task.id, &merged)?;
 
                         for (_tid, ev) in &events {
@@ -488,7 +489,7 @@ impl<'a> Engine<'a> {
                             (self.clock)(),
                         )?;
 
-                        match gate::evaluate(&task.gates, &merged, exec_id.attempt) {
+                        match gate::evaluate(&task.gates, &merged, exec_id) {
                             Ok(()) => {
                                 if self.commit_task(
                                     &exec_id,
@@ -599,6 +600,18 @@ impl<'a> Engine<'a> {
         };
 
         self.ensure_running(&mut report)?;
+        let current = self
+            .store
+            .run_state(self.run_id)?
+            .unwrap_or(RunState::Draft);
+        if current == RunState::Pausing {
+            self.update_run_state(&mut report)?;
+            return Ok(report);
+        }
+        if current.is_terminal() {
+            report.run_state = current;
+            return Ok(report);
+        }
 
         // 1. 依赖失败的下游直接跳过，避免无限等待。
         let states = self.store.task_states(self.run_id)?;
@@ -631,8 +644,67 @@ impl<'a> Engine<'a> {
             if let Some(lease) = &self.lease {
                 exec_id.generation = lease.generation;
             }
+            self.freeze_review_subject(&task)?;
             let upstream = self.upstream_inputs(&task)?;
-            let outcome = match exec.execute_task(&task, &upstream, sink) {
+
+            // Script 节点：引擎直接执行，**不经过 Executor**（M7）。
+            let outcome = if let crate::plan::TaskKind::Script {
+                body,
+                timeout_secs,
+                outputs,
+            } = &task.kind
+            {
+                let Some(ws) = &self.workspace else {
+                    return Err(EngineError::Store(format!(
+                        "任务「{}」是脚本节点，但未指定 workspace；\
+                         用 Engine::with_workspace() 明确脚本在哪执行",
+                        task.title
+                    )));
+                };
+                let run = crate::runner::run_script(body, *timeout_secs, outputs, ws);
+                sink.on_event(
+                    id,
+                    &crate::runtime::ProcessEvent::new(
+                        0,
+                        crate::runtime::Activity::RunningCommand,
+                        format!(
+                            "脚本: {} · {}",
+                            task.title,
+                            if run.passed { "通过" } else { "失败" }
+                        ),
+                    ),
+                );
+                let mut o = crate::executor::TaskOutcome {
+                    self_report: format!(
+                        "脚本执行完成（exit={:?}，缺失产出 {} 项）",
+                        run.exit_code,
+                        run.missing_outputs.len()
+                    ),
+                    ..Default::default()
+                };
+                for path in outputs {
+                    o.evidence.artifacts.push(crate::domain::Artifact {
+                        id: crate::domain::ArtifactId::new(),
+                        task_id: id,
+                        kind: "script_output".into(),
+                        reference: path.clone(),
+                        attempt: 0,
+                    });
+                }
+                o.evidence.checks.push(crate::domain::CheckResult {
+                    check_id: "script".into(),
+                    phase: crate::domain::CheckPhase::After,
+                    passed: run.passed,
+                    exit_code: run.exit_code,
+                    output_ref: Some(run.output.clone()),
+                    attempt: 0,
+                    source: crate::domain::CheckSource::Engine,
+                });
+                Ok(o)
+            } else {
+                exec.execute_task(&task, &upstream, sink)
+            };
+            let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
                     self.attempt_or_fail(id, &mut report)?;
@@ -668,8 +740,8 @@ impl<'a> Engine<'a> {
             // 证据先落盘（按代归属），再求值门禁：崩溃后不会出现"成功但无证据"。
             // 只合并 Agent 证据；`human_approved` 只由 Core 的 approve() 写入。
             let mut merged = self.store.evidence(self.run_id, id)?;
-            merged.merge_agent_at(&outcome.evidence, exec_id.attempt);
-            merged.merge_agent_at(&engine_evidence, exec_id.attempt);
+            merged.merge_agent_at(&outcome.evidence, exec_id);
+            merged.merge_agent_at(&engine_evidence, exec_id);
             self.store.save_evidence(self.run_id, id, &merged)?;
 
             for ev in &outcome.process_events {
@@ -696,7 +768,7 @@ impl<'a> Engine<'a> {
                 (self.clock)(),
             )?;
 
-            match gate::evaluate(&task.gates, &merged, exec_id.attempt) {
+            match gate::evaluate(&task.gates, &merged, exec_id) {
                 Ok(()) => {
                     if self.commit_task(&exec_id, TaskState::Succeeded, "门禁通过", &mut report)?
                     {
@@ -862,19 +934,7 @@ impl<'a> Engine<'a> {
                 "只有 Running 才能暂停（当前 {current:?}）"
             )));
         }
-        // 不允许"暂停了但任务还在跑"。
-        if let Some((id, _)) = self
-            .store
-            .task_states(self.run_id)?
-            .into_iter()
-            .find(|(_, s)| *s == TaskState::Running)
-        {
-            return Err(EngineError::Store(format!(
-                "任务 {id} 仍在执行，不能暂停；请等待本轮结束"
-            )));
-        }
-
-        self.set_run_state(RunState::Paused, &mut report)?;
+        self.set_run_state(RunState::Pausing, &mut report)?;
         self.store.append_event(
             self.run_id,
             None,
@@ -893,9 +953,9 @@ impl<'a> Engine<'a> {
             .store
             .run_state(self.run_id)?
             .unwrap_or(RunState::Draft);
-        if current != RunState::Paused {
+        if !matches!(current, RunState::Paused | RunState::Pausing) {
             return Err(EngineError::Store(format!(
-                "只有 Paused 才能继续（当前 {current:?}）"
+                "只有 Paused/Pausing 才能继续（当前 {current:?}）"
             )));
         }
         self.set_run_state(RunState::Running, &mut report)?;
@@ -1089,8 +1149,17 @@ impl<'a> Engine<'a> {
 
         let evidence = self.store.evidence(self.run_id, task_id)?;
         let task = self.plan.task(task_id).expect("task exists").clone();
-        gate::evaluate(&task.gates, &evidence, runtime.attempt)
-            .map_err(|f| EngineError::Store(format!("确认后门禁仍未通过: {f:?}")))?;
+        gate::evaluate(
+            &task.gates,
+            &evidence,
+            crate::domain::ExecutionId {
+                run_id: self.run_id,
+                task_id,
+                generation: runtime.generation,
+                attempt: runtime.attempt,
+            },
+        )
+        .map_err(|f| EngineError::Store(format!("确认后门禁仍未通过: {f:?}")))?;
 
         let mut report = StepReport {
             started: vec![],
@@ -1200,7 +1269,7 @@ impl<'a> Engine<'a> {
             RunState::Blocked | RunState::Paused => {
                 self.set_run_state(RunState::Running, report)?
             }
-            RunState::Running | RunState::Reviewing => {}
+            RunState::Running | RunState::Pausing | RunState::Reviewing => {}
             s if s.is_terminal() => report.run_state = s,
             other => {
                 // Draft / Planning / AwaitingApproval 必须先经过显式 `approve_plan()`。
@@ -1212,6 +1281,12 @@ impl<'a> Engine<'a> {
     }
 
     fn update_run_state(&mut self, report: &mut StepReport) -> Result<(), EngineError> {
+        if crate::control::settle_pausing(self.store, self.run_id)
+            .map_err(|error| EngineError::Store(error.to_string()))?
+        {
+            report.run_state = RunState::Paused;
+            return Ok(());
+        }
         let states = self.store.task_states(self.run_id)?;
         let any_failed = states.iter().any(|(_, s)| s.is_failure());
         let any_open = states.iter().any(|(_, s)| !s.is_terminal());
@@ -1232,6 +1307,10 @@ impl<'a> Engine<'a> {
             .store
             .run_state(self.run_id)?
             .unwrap_or(RunState::Running);
+        if current == RunState::Pausing {
+            report.run_state = current;
+            return Ok(());
+        }
         if current != next {
             self.set_run_state(next, report)?;
         } else {
@@ -1295,6 +1374,25 @@ impl<'a> Engine<'a> {
                 Ok(false)
             }
         }
+    }
+
+    fn freeze_review_subject(&mut self, task: &crate::plan::TaskSpec) -> Result<(), EngineError> {
+        let Some(subject) = task.review_of else {
+            return Ok(());
+        };
+        let runtime = self
+            .store
+            .task_runtime(self.run_id, subject)?
+            .ok_or_else(|| EngineError::Store(format!("评审对象 {subject} 不存在")))?;
+        let mut evidence = self.store.evidence(self.run_id, task.id)?;
+        evidence.review_subject_execution = Some(crate::domain::ExecutionId {
+            run_id: self.run_id,
+            task_id: subject,
+            generation: runtime.generation,
+            attempt: runtime.attempt,
+        });
+        self.store.save_evidence(self.run_id, task.id, &evidence)?;
+        Ok(())
     }
 
     fn transition_task(
@@ -1463,6 +1561,42 @@ mod tests {
     }
 
     #[test]
+    fn pausing_waits_for_running_task_without_dispatching_downstream() {
+        let a = TaskSpec::new("a", "dev", Access::Read);
+        let b = TaskSpec::new("b", "dev", Access::Read).depends_on(a.id);
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![a, b],
+            max_parallel: 1,
+        };
+        let (mut store, run) = store_with(&plan);
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine
+            .set_task_state_stub(plan.tasks[0].id, TaskState::Running)
+            .unwrap();
+        engine.set_run_state_stub(RunState::Running).unwrap();
+        engine.pause().unwrap();
+        let mut exec = ScriptedExecutor::new();
+
+        let report = engine.step(&mut exec).unwrap();
+        assert!(report.started.is_empty());
+        assert_eq!(report.run_state, RunState::Pausing);
+
+        engine
+            .set_task_state_stub(plan.tasks[0].id, TaskState::Succeeded)
+            .unwrap();
+        let report = engine.step(&mut exec).unwrap();
+        assert!(report.started.is_empty());
+        assert_eq!(report.run_state, RunState::Paused);
+
+        engine.resume().unwrap();
+        assert_eq!(engine.run_state().unwrap(), Some(RunState::Running));
+    }
+
+    #[test]
     fn self_report_without_evidence_does_not_succeed() {
         let plan = Plan {
             objective: "o".into(),
@@ -1599,12 +1733,6 @@ mod tests {
                 outcome()
                     .artifact("diff")
                     .check("repro", CheckPhase::After, true),
-            )
-            .with(
-                "同场景复验",
-                outcome()
-                    .artifact("verification")
-                    .check("tests", CheckPhase::After, true),
             )
             .with("独立审查", outcome().review("reviewer", Verdict::Pass));
 
@@ -2262,7 +2390,16 @@ mod check_source_tests {
         store.save_evidence(run, task, &ev).unwrap();
 
         // 当前是第 2 代：旧证据不算
-        let verdict = crate::gate::evaluate(&plan.tasks[0].gates, &ev, 2);
+        let verdict = crate::gate::evaluate(
+            &plan.tasks[0].gates,
+            &ev,
+            crate::domain::ExecutionId {
+                run_id: run,
+                task_id: task,
+                generation: 0,
+                attempt: 2,
+            },
+        );
         assert!(verdict.is_err(), "上一代的检查不能顶替当前代");
     }
 }
@@ -2767,5 +2904,190 @@ mod rework_tests {
             engine.store_mut().task_state(run, root_id).unwrap(),
             Some(TaskState::Pending)
         );
+    }
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::*;
+    use crate::domain::{Access, RunState, TaskState};
+    use crate::executor::{ExecError, Executor, TaskOutcome};
+    use crate::plan::{Gate, Plan, TaskSpec};
+    use crate::store::Store;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// 记录被调用次数的执行器：用来证明 Script 节点**没有**走 Agent。
+    struct CountingExec {
+        calls: Arc<AtomicUsize>,
+    }
+    impl Executor for CountingExec {
+        fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TaskOutcome::default())
+        }
+    }
+
+    fn workspace() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("out")).unwrap();
+        d
+    }
+
+    /// M7 核心：Script 节点由引擎执行，**不调用 Agent**。
+    #[test]
+    fn script_node_does_not_invoke_agent() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut exec = CountingExec {
+            calls: calls.clone(),
+        };
+
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("build", "dev", Access::Write)
+                .script("echo built > out/r.txt", &["out/r.txt"])],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+
+        let ws = workspace();
+        let report = {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            engine.step(&mut exec).unwrap()
+        };
+
+        assert_eq!(report.succeeded.len(), 1, "{report:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Script 节点必须不调用 Agent"
+        );
+        assert_eq!(engine_run_state(&mut store, run), Some(RunState::Reviewing));
+    }
+
+    fn engine_run_state(store: &mut Store, run: RunId) -> Option<RunState> {
+        store.run_state(run).unwrap()
+    }
+
+    /// 脚本非零退出 -> 任务失败。
+    #[test]
+    fn failing_script_fails_the_task() {
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read).script("exit 3", &[])],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+        let ws = workspace();
+
+        let report = {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            let mut exec = CountingExec {
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
+            engine.step(&mut exec).unwrap()
+        };
+        assert!(report.succeeded.is_empty());
+        assert_eq!(
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Failed)
+        );
+    }
+
+    /// 声明的产出缺失 -> 任务失败（即使命令成功）。
+    #[test]
+    fn missing_declared_output_fails_the_task() {
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![
+                TaskSpec::new("t", "dev", Access::Read).script("exit 0", &["out/never.txt"])
+            ],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let ws = workspace();
+
+        let report = {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            let mut exec = CountingExec {
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
+            engine.step(&mut exec).unwrap()
+        };
+        assert!(
+            report.succeeded.is_empty(),
+            "缺失声明产出不应算成功: {report:?}"
+        );
+    }
+
+    /// 脚本节点也要走门禁：可以要求额外产物。
+    #[test]
+    fn script_node_still_honours_gates() {
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)
+                .script("exit 0", &[])
+                .gate(Gate::ArtifactRequired {
+                    kind: "report".into(),
+                })],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let ws = workspace();
+
+        let report = {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            let mut exec = CountingExec {
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
+            engine.step(&mut exec).unwrap()
+        };
+        assert!(
+            report.succeeded.is_empty(),
+            "缺少 report 产物时不应成功: {report:?}"
+        );
+    }
+
+    /// 空脚本被计划校验拒绝。
+    #[test]
+    fn empty_script_is_rejected() {
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read).script("   ", &[])],
+            max_parallel: 1,
+        };
+        let err = plan.validate().unwrap_err().to_string();
+        assert!(err.contains("脚本为空"), "{err}");
     }
 }

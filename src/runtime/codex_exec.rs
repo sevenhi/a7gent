@@ -107,7 +107,23 @@ impl CodexExecExecutor {
             p.push_str(
                 "你在一支多 Agent 团队里，下面是上游同事已完成的产出，必须基于它继续工作：\n",
             );
-            let (rendered, truncated) = crate::executor::render_upstream(upstream, self.budget);
+            let required_kinds = task
+                .gates
+                .iter()
+                .filter_map(|gate| match gate {
+                    crate::plan::Gate::ArtifactRequired { kind } => Some(kind.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let (required, dependencies) =
+                crate::executor::select_required_artifacts(upstream, &required_kinds);
+            let (rendered, truncated) = crate::executor::render_prioritized_upstream(
+                "",
+                &task.title,
+                &required,
+                &dependencies,
+                self.budget,
+            );
             p.push_str(&rendered);
             if truncated {
                 p.push_str(
@@ -407,6 +423,29 @@ mod tests {
         assert!(prompt.contains("复现问题"));
         assert!(prompt.contains("只读"), "{prompt}");
         assert!(prompt.contains("repro"), "{prompt}");
+    }
+
+    #[test]
+    fn required_upstream_artifact_is_not_displaced() {
+        let mut exec = CodexExecExecutor::new(".");
+        exec.budget = crate::executor::ContextBudget {
+            total_chars: 1,
+            per_artifact_chars: 10,
+        };
+        let task = TaskSpec::new("汇总", "writer", Access::Read).gate(
+            crate::plan::Gate::ArtifactRequired {
+                kind: "report".into(),
+            },
+        );
+        let upstream = vec![crate::executor::UpstreamInput {
+            task_title: "调查".into(),
+            role: "investigator".into(),
+            artifacts: vec![("report".into(), "必须完整保留的结论".into())],
+        }];
+        let prompt = exec.prompt(&task, &upstream);
+        assert!(prompt.contains("必须完整保留的结论"));
+        assert!(prompt.contains("必需产物（完整）"));
+        assert!(!prompt.contains("\n### report\n必须完整保留的结论\n\n### report"));
     }
 
     #[test]

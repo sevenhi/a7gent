@@ -123,6 +123,7 @@ pub enum RunState {
     AwaitingApproval,
     Ready,
     Running,
+    Pausing,
     Paused,
     Blocked,
     Reviewing,
@@ -158,11 +159,15 @@ impl RunState {
                 | (Ready, Running)
                 | (Ready, Cancelled)
                 | (Ready, Failed)
-                | (Running, Paused)
+                | (Running, Pausing)
                 | (Running, Blocked)
                 | (Running, Reviewing)
                 | (Running, Failed)
                 | (Running, Cancelled)
+                | (Pausing, Paused)
+                | (Pausing, Running)
+                | (Pausing, Cancelled)
+                | (Pausing, Failed)
                 | (Paused, Running)
                 | (Paused, Cancelled)
                 | (Paused, Failed)
@@ -228,6 +233,11 @@ pub struct Review {
     /// 归属：哪一次执行产出的评审。
     #[serde(default)]
     pub attempt: u32,
+    /// 产出评审的执行身份，由 Core 在合并证据时覆盖。
+    ///
+    /// 老数据缺失此字段时为 `None`；无法证明评审独立，门禁保守拒绝。
+    #[serde(default)]
+    pub execution: Option<ExecutionId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -256,7 +266,7 @@ pub struct AgentEvidence {
 ///
 /// 栅栏比对 `(run_id, task_id, generation, attempt)` 全匹配才允许提交；
 /// 成功与失败一视同仁，没有豁免（PLAN v3 §P0-1）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionId {
     pub run_id: RunId,
     pub task_id: TaskId,
@@ -294,6 +304,9 @@ pub struct TaskEvidence {
     pub artifacts: Vec<Artifact>,
     pub checks: Vec<CheckResult>,
     pub reviews: Vec<Review>,
+    /// 被审任务的执行身份，由 Core 在派发审查任务时冻结。
+    /// 缺失时无法证明独立，评审门禁保守拒绝。
+    pub review_subject_execution: Option<ExecutionId>,
     /// 人工放行记录。`None` 表示尚未放行。
     /// 带 attempt 使其只对"被批准的那次执行"有效——返工后自动失效。
     #[serde(default)]
@@ -329,20 +342,22 @@ impl TaskEvidence {
     }
 
     /// 按执行代合并 Agent 证据：所有条目打上本次 attempt。
-    pub fn merge_agent_at(&mut self, agent: &AgentEvidence, attempt: u32) {
+    pub fn merge_agent_at(&mut self, agent: &AgentEvidence, execution: ExecutionId) {
         for a in &agent.artifacts {
             let mut a = a.clone();
-            a.attempt = attempt;
+            a.attempt = execution.attempt;
             self.artifacts.push(a);
         }
         for c in &agent.checks {
             let mut c = c.clone();
-            c.attempt = attempt;
+            c.attempt = execution.attempt;
             self.checks.push(c);
         }
         for r in &agent.reviews {
             let mut r = r.clone();
-            r.attempt = attempt;
+            r.attempt = execution.attempt;
+            // 身份只能来自 Core 的执行上下文，不能信 Agent 自填。
+            r.execution = Some(execution);
             self.reviews.push(r);
         }
     }
@@ -396,5 +411,42 @@ mod tests {
     #[test]
     fn run_cannot_skip_approval() {
         assert!(!RunState::Planning.can_transition_to(RunState::Running));
+    }
+
+    #[test]
+    fn core_overwrites_agent_supplied_review_execution() {
+        let actual = ExecutionId {
+            run_id: RunId::new(),
+            task_id: TaskId::new(),
+            generation: 0,
+            attempt: 1,
+        };
+        let forged = ExecutionId {
+            task_id: TaskId::new(),
+            ..actual
+        };
+        let mut evidence = TaskEvidence::default();
+        evidence.merge_agent_at(
+            &AgentEvidence {
+                reviews: vec![Review {
+                    reviewer_role: "reviewer".into(),
+                    verdict: Verdict::Pass,
+                    summary: "ok".into(),
+                    attempt: 0,
+                    execution: Some(forged),
+                }],
+                ..Default::default()
+            },
+            actual,
+        );
+        assert_eq!(evidence.reviews[0].execution, Some(actual));
+    }
+
+    #[test]
+    fn pausing_can_settle_or_be_cancelled_by_resume() {
+        assert!(RunState::Running.can_transition_to(RunState::Pausing));
+        assert!(RunState::Pausing.can_transition_to(RunState::Paused));
+        assert!(RunState::Pausing.can_transition_to(RunState::Running));
+        assert!(!RunState::Running.can_transition_to(RunState::Paused));
     }
 }

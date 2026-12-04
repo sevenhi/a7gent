@@ -758,7 +758,7 @@ impl Store {
             )?;
             from_json("tasks.evidence", &raw)?
         };
-        merged.merge_agent_at(evidence, exec.attempt);
+        merged.merge_agent_at(evidence, *exec);
         tx.execute(
             "UPDATE tasks SET evidence = ?1, state = ?2 WHERE run_id = ?3 AND id = ?4",
             params![

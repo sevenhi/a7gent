@@ -1,6 +1,6 @@
 //! 门禁求值：把"Agent 说完成了"和"有证据证明完成了"分开。
 
-use crate::domain::{CheckPhase, TaskEvidence, Verdict};
+use crate::domain::{CheckPhase, ExecutionId, TaskEvidence, Verdict};
 use crate::plan::Gate;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,15 +27,16 @@ impl std::fmt::Display for GateFailure {
 /// 只有全部门禁通过才返回 Ok。
 /// 求值门禁。
 ///
-/// `current_attempt` 是**本次执行**的代次：证据只在这一代内有效。
+/// `current_execution` 标识本次执行：证据只在这一代内有效。
 /// 返工/重试后 attempt 变化，旧代的产物、检查、评审、人工放行全部失效
 /// （PLAN v3 §P0-1「证据按代隔离」）。
 pub fn evaluate(
     gates: &[Gate],
     evidence: &TaskEvidence,
-    current_attempt: u32,
+    current_execution: ExecutionId,
 ) -> Result<(), Vec<GateFailure>> {
     let mut failures = Vec::new();
+    let current_attempt = current_execution.attempt;
 
     for gate in gates {
         let result = match gate {
@@ -117,15 +118,28 @@ pub fn evaluate(
                     )),
                 }
             }
-            Gate::AgentReview { reviewer_role } => evidence
-                .reviews
-                .iter()
-                .filter(|r| r.attempt == current_attempt)
-                .find(|r| &r.reviewer_role == reviewer_role && r.verdict == Verdict::Pass)
-                .map(|_| ())
-                .ok_or_else(|| {
-                    GateFailure::new(format!("review:{reviewer_role}"), "没有该角色的通过评审")
-                }),
+            Gate::AgentReview { reviewer_role } => match evidence.review_subject_execution {
+                None => Err(GateFailure::new(
+                    format!("review:{reviewer_role}"),
+                    "缺少 review_of 或被审执行身份，无法证明评审独立",
+                )),
+                Some(subject) => evidence
+                    .reviews
+                    .iter()
+                    .filter(|r| r.attempt == current_attempt)
+                    .find(|r| {
+                        &r.reviewer_role == reviewer_role
+                            && r.verdict == Verdict::Pass
+                            && r.execution.is_some_and(|execution| execution != subject)
+                    })
+                    .map(|_| ())
+                    .ok_or_else(|| {
+                        GateFailure::new(
+                            format!("review:{reviewer_role}"),
+                            "没有该角色的独立通过评审",
+                        )
+                    }),
+            },
             Gate::HumanApproval => {
                 // 只认"当前这一次执行"的放行：返工后旧批准自动失效。
                 if evidence.approved_for(current_attempt) {
@@ -156,7 +170,31 @@ pub fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Artifact, ArtifactId, CheckResult, HumanApproval, Review, TaskId};
+    use crate::domain::{Artifact, ArtifactId, CheckResult, HumanApproval, Review, RunId, TaskId};
+
+    fn execution(attempt: u32) -> ExecutionId {
+        ExecutionId {
+            run_id: RunId::new(),
+            task_id: TaskId::new(),
+            generation: 0,
+            attempt,
+        }
+    }
+
+    fn review_evidence(reviewer: ExecutionId) -> TaskEvidence {
+        let mut evidence = TaskEvidence {
+            review_subject_execution: Some(execution(0)),
+            ..Default::default()
+        };
+        evidence.reviews.push(Review {
+            reviewer_role: "reviewer".into(),
+            verdict: Verdict::Pass,
+            summary: "ok".into(),
+            attempt: 0,
+            execution: Some(reviewer),
+        });
+        evidence
+    }
 
     fn artifact(kind: &str) -> Artifact {
         Artifact {
@@ -187,7 +225,7 @@ mod tests {
 
     #[test]
     fn no_gates_always_passes() {
-        assert!(evaluate(&[], &TaskEvidence::default(), 0).is_ok());
+        assert!(evaluate(&[], &TaskEvidence::default(), execution(0)).is_ok());
     }
 
     #[test]
@@ -195,7 +233,7 @@ mod tests {
         let gates = vec![Gate::ArtifactRequired {
             kind: "diff".into(),
         }];
-        let err = evaluate(&gates, &TaskEvidence::default(), 0).unwrap_err();
+        let err = evaluate(&gates, &TaskEvidence::default(), execution(0)).unwrap_err();
         assert_eq!(err[0].gate, "artifact:diff");
     }
 
@@ -204,9 +242,12 @@ mod tests {
         let gates = vec![Gate::ArtifactRequired {
             kind: "diff".into(),
         }];
-        let mut e = TaskEvidence::default();
+        let mut e = TaskEvidence {
+            review_subject_execution: Some(execution(0)),
+            ..Default::default()
+        };
         e.artifacts.push(artifact("diff"));
-        assert!(evaluate(&gates, &e, 0).is_ok());
+        assert!(evaluate(&gates, &e, execution(0)).is_ok());
     }
 
     #[test]
@@ -217,7 +258,7 @@ mod tests {
         }];
         let mut e = TaskEvidence::default();
         e.checks.push(check("test", CheckPhase::After, false));
-        assert!(evaluate(&gates, &e, 0).is_err());
+        assert!(evaluate(&gates, &e, execution(0)).is_err());
     }
 
     #[test]
@@ -232,7 +273,7 @@ mod tests {
             .push(check_at("scroll", CheckPhase::Before, true, 1));
         e.checks
             .push(check_at("scroll", CheckPhase::After, true, 2));
-        let err = evaluate(&gates, &e, 2).unwrap_err();
+        let err = evaluate(&gates, &e, execution(2)).unwrap_err();
         assert!(err[0].reason.contains("没有可复现的缺陷"), "{:?}", err);
     }
 
@@ -247,7 +288,7 @@ mod tests {
             .push(check_at("scroll", CheckPhase::Before, false, 1));
         e.checks
             .push(check_at("scroll", CheckPhase::After, true, 2));
-        assert!(evaluate(&gates, &e, 2).is_ok());
+        assert!(evaluate(&gates, &e, execution(2)).is_ok());
     }
 
     /// 证据必须按代隔离：旧代的产物不能顶替当前代。
@@ -261,9 +302,9 @@ mod tests {
         old.attempt = 1;
         e.artifacts.push(old);
         // 当前是第 2 代：旧代产物不算
-        assert!(evaluate(&gates, &e, 2).is_err());
+        assert!(evaluate(&gates, &e, execution(2)).is_err());
         // 第 1 代时它算
-        assert!(evaluate(&gates, &e, 1).is_ok());
+        assert!(evaluate(&gates, &e, execution(1)).is_ok());
     }
 
     #[test]
@@ -271,28 +312,80 @@ mod tests {
         let gates = vec![Gate::AgentReview {
             reviewer_role: "reviewer".into(),
         }];
-        let mut e = TaskEvidence::default();
+        let mut e = review_evidence(execution(0));
+        e.reviews.clear();
         e.reviews.push(Review {
             reviewer_role: "someone-else".into(),
             verdict: Verdict::Pass,
             summary: "ok".into(),
             attempt: 0,
+            execution: Some(execution(1)),
         });
-        assert!(evaluate(&gates, &e, 0).is_err());
+        assert!(evaluate(&gates, &e, execution(0)).is_err());
 
         e.reviews.push(Review {
             reviewer_role: "reviewer".into(),
             verdict: Verdict::Pass,
             summary: "ok".into(),
             attempt: 0,
+            execution: Some(execution(1)),
         });
-        assert!(evaluate(&gates, &e, 0).is_ok());
+        assert!(evaluate(&gates, &e, execution(0)).is_ok());
+    }
+
+    #[test]
+    fn review_from_same_execution_is_rejected() {
+        let gates = vec![Gate::AgentReview {
+            reviewer_role: "reviewer".into(),
+        }];
+        let subject = execution(0);
+        let e = review_evidence(subject);
+        let err = evaluate(&gates, &e, execution(1)).unwrap_err();
+        assert_eq!(err[0].gate, "review:reviewer");
+    }
+
+    #[test]
+    fn review_from_different_execution_passes() {
+        let gates = vec![Gate::AgentReview {
+            reviewer_role: "reviewer".into(),
+        }];
+        let e = review_evidence(execution(1));
+        assert!(evaluate(&gates, &e, execution(0)).is_ok());
+    }
+
+    #[test]
+    fn review_without_subject_execution_is_rejected() {
+        let gates = vec![Gate::AgentReview {
+            reviewer_role: "reviewer".into(),
+        }];
+        let mut e = review_evidence(execution(1));
+        e.review_subject_execution = None;
+        let err = evaluate(&gates, &e, execution(0)).unwrap_err();
+        assert!(err[0].reason.contains("review_of"), "{err:?}");
+    }
+
+    #[test]
+    fn legacy_review_without_execution_is_rejected() {
+        let review: Review = serde_json::from_str(
+            r#"{"reviewer_role":"reviewer","verdict":"pass","summary":"legacy","attempt":0}"#,
+        )
+        .unwrap();
+        assert_eq!(review.execution, None);
+        let gates = vec![Gate::AgentReview {
+            reviewer_role: "reviewer".into(),
+        }];
+        let mut e = TaskEvidence {
+            review_subject_execution: Some(execution(0)),
+            ..Default::default()
+        };
+        e.reviews.push(review);
+        assert!(evaluate(&gates, &e, execution(0)).is_err());
     }
 
     #[test]
     fn human_approval_is_never_implicit() {
         let gates = vec![Gate::HumanApproval];
-        assert!(evaluate(&gates, &TaskEvidence::default(), 0).is_err());
+        assert!(evaluate(&gates, &TaskEvidence::default(), execution(0)).is_err());
         let e = TaskEvidence {
             human_approved: Some(HumanApproval {
                 attempt: 0,
@@ -302,7 +395,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(evaluate(&gates, &e, 0).is_ok());
+        assert!(evaluate(&gates, &e, execution(0)).is_ok());
     }
 
     #[test]
@@ -316,7 +409,7 @@ mod tests {
                 trust: crate::plan::CheckTrust::EngineOnly,
             },
         ];
-        let err = evaluate(&gates, &TaskEvidence::default(), 0).unwrap_err();
+        let err = evaluate(&gates, &TaskEvidence::default(), execution(0)).unwrap_err();
         assert_eq!(err.len(), 2);
     }
 }

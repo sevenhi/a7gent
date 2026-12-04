@@ -60,19 +60,17 @@ pub fn bug_fix(objective: impl Into<String>) -> Plan {
     let fix_id = fix.id;
 
     // 复验失败的正确反应不是"复验任务自己重试"，而是打回修复重做（M6）。
+    // 复验是确定性步骤：引擎直接跑，不经过 Agent（M7）。
     let mut verify = TaskSpec::new("同场景复验", "verifier", Access::Read)
         .depends_on(fix_id)
-        // 测试由引擎自己跑（EngineOnly），Agent 自报不算（P0-2）。
-        .check("tests", "cargo test")
-        .gate(Gate::ArtifactRequired {
-            kind: "verification".into(),
-        });
+        .script("cargo test --quiet", &[]);
     verify.reject_to = Some(fix_id);
     verify.max_reworks = 2;
     let verify_id = verify.id;
 
     let review = TaskSpec::new("独立审查", "reviewer", Access::Read)
         .depends_on(verify_id)
+        .review_of(fix_id)
         .gate(Gate::AgentReview {
             reviewer_role: "reviewer".into(),
         });
@@ -117,13 +115,12 @@ pub fn feature(objective: impl Into<String>) -> Plan {
 
     let verify = TaskSpec::new("验证", "verifier", Access::Read)
         .depends_on(implement_id)
-        .gate(Gate::ArtifactRequired {
-            kind: "verification".into(),
-        });
+        .script("cargo test --quiet", &[]);
     let verify_id = verify.id;
 
     let review = TaskSpec::new("审查", "reviewer", Access::Read)
         .depends_on(verify_id)
+        .review_of(implement_id)
         .gate(Gate::AgentReview {
             reviewer_role: "reviewer".into(),
         });
