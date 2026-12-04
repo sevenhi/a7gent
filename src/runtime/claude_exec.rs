@@ -61,7 +61,7 @@ impl ClaudeExecExecutor {
             let (required, dependencies) =
                 crate::executor::select_required_artifacts(upstream, &required_kinds);
             let (rendered, truncated) = crate::executor::render_prioritized_upstream(
-                "",
+                &task.objective,
                 &task.title,
                 &required,
                 &dependencies,
@@ -135,10 +135,6 @@ impl ClaudeExecExecutor {
 }
 
 impl Executor for ClaudeExecExecutor {
-    fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
-        self.execute_task(task, &[], &mut super::NoopSink)
-    }
-
     fn execute_task(
         &mut self,
         task: &TaskSpec,

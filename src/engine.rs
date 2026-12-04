@@ -114,9 +114,16 @@ impl<'a> Engine<'a> {
     }
 
     fn build(store: &'a mut Store, run_id: RunId, recover: bool) -> Result<Self, EngineError> {
-        let plan = store
+        let mut plan = store
             .load_plan(run_id)?
             .ok_or_else(|| EngineError::Store("run 不存在".into()))?;
+        // 把用户目标注入每个任务：Agent 需要它来判断"这个子任务服务于什么"。
+        let objective = plan.objective.clone();
+        for t in &mut plan.tasks {
+            if t.objective.is_empty() {
+                t.objective = objective.clone();
+            }
+        }
         plan.validate()
             .map_err(|e| EngineError::InvalidPlan(e.to_string()))?;
 
@@ -510,7 +517,7 @@ impl<'a> Engine<'a> {
                     let mut buf = crate::runtime::CollectingSink::default();
                     let cancel_inner = cancel.clone();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        exec.execute_with_mailbox(
+                        exec.execute_full(
                             &task,
                             &upstream,
                             &mut buf,
@@ -923,13 +930,7 @@ impl<'a> Engine<'a> {
                 let mailbox_session =
                     self.mailbox
                         .register(self.run_id, id, exec.supports_mailbox());
-                exec.execute_with_mailbox(
-                    &task,
-                    &upstream,
-                    sink,
-                    &cancel,
-                    mailbox_session.receiver(),
-                )
+                exec.execute_full(&task, &upstream, sink, &cancel, mailbox_session.receiver())
             };
             self.record_prefix_delivery(id, &mailbox)?;
             let outcome = match outcome {
@@ -1895,14 +1896,11 @@ mod mailbox_tests {
     }
 
     impl Executor for CaptureExecutor {
-        fn execute(&mut self, _task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
-            unreachable!()
-        }
-
-        fn execute_with_context(
+        fn execute_task(
             &mut self,
             _task: &TaskSpec,
             upstream: &[UpstreamInput],
+            _sink: &mut dyn crate::runtime::ProcessSink,
         ) -> Result<TaskOutcome, ExecError> {
             self.captured.send(upstream.to_vec()).unwrap();
             Ok(self.outcome.clone())
@@ -1953,7 +1951,12 @@ mod mailbox_tests {
     }
 
     impl Executor for LiveMailboxExecutor {
-        fn execute(&mut self, _task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+        fn execute_task(
+            &mut self,
+            _task: &TaskSpec,
+            _upstream: &[UpstreamInput],
+            _sink: &mut dyn crate::runtime::ProcessSink,
+        ) -> Result<TaskOutcome, ExecError> {
             unreachable!()
         }
 
@@ -1966,7 +1969,7 @@ mod mailbox_tests {
             Ok(())
         }
 
-        fn execute_with_mailbox(
+        fn execute_full(
             &mut self,
             _task: &TaskSpec,
             _upstream: &[UpstreamInput],
@@ -3040,15 +3043,21 @@ mod streaming_tests {
     }
 
     impl Executor for SlowCancelable {
-        fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+        fn execute_task(
+            &mut self,
+            _t: &TaskSpec,
+            _upstream: &[UpstreamInput],
+            _sink: &mut dyn crate::runtime::ProcessSink,
+        ) -> Result<TaskOutcome, ExecError> {
             Ok(TaskOutcome::default())
         }
-        fn execute_with_cancel(
+        fn execute_full(
             &mut self,
             t: &TaskSpec,
             _u: &[UpstreamInput],
             _s: &mut dyn crate::runtime::ProcessSink,
             cancel: &CancelToken,
+            _m: &crate::executor::MailboxReceiver,
         ) -> Result<TaskOutcome, ExecError> {
             // 非 "slow" 任务立即返回。
             if t.title != "slow" {
@@ -3150,7 +3159,12 @@ mod streaming_tests {
             release: Arc<AtomicBool>,
         }
         impl Executor for BlockingExecutor {
-            fn execute(&mut self, _task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
                 while !self.release.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -3236,7 +3250,12 @@ mod streaming_tests {
         struct OkF;
         struct OkE;
         impl Executor for OkE {
-            fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+            fn execute_task(
+                &mut self,
+                _t: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
                 let mut o = TaskOutcome::default();
                 o.evidence.artifacts.push(crate::domain::Artifact {
                     id: crate::domain::ArtifactId::new(),
@@ -3725,7 +3744,12 @@ mod script_tests {
         calls: Arc<AtomicUsize>,
     }
     impl Executor for CountingExec {
-        fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+        fn execute_task(
+            &mut self,
+            _t: &TaskSpec,
+            _upstream: &[UpstreamInput],
+            _sink: &mut dyn crate::runtime::ProcessSink,
+        ) -> Result<TaskOutcome, ExecError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(TaskOutcome::default())
         }
@@ -3964,7 +3988,12 @@ mod parallel_fix_tests {
         calls: Arc<AtomicUsize>,
     }
     impl Executor for CountingExec {
-        fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+        fn execute_task(
+            &mut self,
+            _t: &TaskSpec,
+            _upstream: &[UpstreamInput],
+            _sink: &mut dyn crate::runtime::ProcessSink,
+        ) -> Result<TaskOutcome, ExecError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(TaskOutcome::default())
         }

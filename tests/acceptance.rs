@@ -583,9 +583,11 @@ fn stale_running_is_recovered_as_failed() {
     // 模拟崩溃：执行器 panic 中断，此时状态已经写成 Running 但没有结果。
     struct Crashing;
     impl Executor for Crashing {
-        fn execute(
+        fn execute_task(
             &mut self,
             _t: &TaskSpec,
+            _upstream: &[a7gent::executor::UpstreamInput],
+            _sink: &mut dyn a7gent::runtime::ProcessSink,
         ) -> Result<a7gent::executor::TaskOutcome, a7gent::executor::ExecError> {
             panic!("simulated crash");
         }
@@ -721,14 +723,11 @@ fn downstream_receives_upstream_artifacts() {
     }
 
     impl Executor for Recording {
-        fn execute(&mut self, _t: &TaskSpec) -> Result<TaskOutcome, ExecError> {
-            Ok(TaskOutcome::default())
-        }
-
-        fn execute_with_context(
+        fn execute_task(
             &mut self,
             task: &TaskSpec,
-            upstream: &[UpstreamInput],
+            upstream: &[a7gent::executor::UpstreamInput],
+            _sink: &mut dyn a7gent::runtime::ProcessSink,
         ) -> Result<TaskOutcome, ExecError> {
             self.seen
                 .borrow_mut()
@@ -1010,7 +1009,12 @@ fn c4_panicking_task_does_not_kill_others() {
 
     struct Panicky;
     impl Executor for Panicky {
-        fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+        fn execute_task(
+            &mut self,
+            task: &TaskSpec,
+            _upstream: &[a7gent::executor::UpstreamInput],
+            _sink: &mut dyn a7gent::runtime::ProcessSink,
+        ) -> Result<TaskOutcome, ExecError> {
             if task.title == "boom" {
                 panic!("模拟执行器崩溃");
             }

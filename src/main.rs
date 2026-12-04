@@ -60,8 +60,13 @@ fn demo_outcome(task: &TaskSpec) -> TaskOutcome {
 }
 
 impl Executor for DemoExecutor {
-    fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, a7gent::executor::ExecError> {
-        self.inner.execute(task)
+    fn execute_task(
+        &mut self,
+        task: &TaskSpec,
+        _upstream: &[a7gent::executor::UpstreamInput],
+        _sink: &mut dyn a7gent::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, a7gent::executor::ExecError> {
+        self.inner.execute_task(task, _upstream, _sink)
     }
 }
 

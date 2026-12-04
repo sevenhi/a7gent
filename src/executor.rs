@@ -572,7 +572,12 @@ struct DelayedExecutor {
 }
 
 impl Executor for DelayedExecutor {
-    fn execute(&mut self, _task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+    fn execute_task(
+        &mut self,
+        _task: &TaskSpec,
+        _upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
         if !self.delay.is_zero() {
             std::thread::sleep(self.delay);
         }
@@ -590,68 +595,47 @@ impl ExecutorFactory for ScriptedFactory {
 }
 
 pub trait Executor {
-    fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError>;
-
-    fn supports_mailbox(&self) -> bool {
-        false
-    }
-
-    fn deliver_mailbox(&mut self, _msg: &str) -> Result<(), ExecError> {
-        Err(ExecError("执行器不支持信箱".into()))
-    }
-
-    /// 带上游上下文的执行。默认丢弃上下文，退化为 `execute`。
-    fn execute_with_context(
-        &mut self,
-        task: &TaskSpec,
-        _upstream: &[UpstreamInput],
-    ) -> Result<TaskOutcome, ExecError> {
-        self.execute(task)
-    }
-
-    /// 带过程事件上报的执行。默认实现退化为 `execute`，不产生事件。
-    fn execute_with_sink(
-        &mut self,
-        task: &TaskSpec,
-        _sink: &mut dyn crate::runtime::ProcessSink,
-    ) -> Result<TaskOutcome, ExecError> {
-        self.execute(task)
-    }
-
-    /// 同时带上游上下文和过程事件；这是引擎实际调用的入口。
+    /// **唯一必须实现的方法**：顶层执行入口。
+    ///
+    /// 引擎只调用这一个方法（通过 `execute_full`），因此实现者不可能"实现了别的方法
+    /// 但引擎调不到"。其余方法是**可选能力的收窄覆盖**，默认都转发到它。
+    ///
+    /// 早期版本有 5 个互相嵌套的默认方法，导致真实执行器实现 `execute_task`
+    /// 却被默认链跳过、上游与事件全部丢失（详见 docs/REVIEW-2026-12-04）。
     fn execute_task(
         &mut self,
         task: &TaskSpec,
         upstream: &[UpstreamInput],
         sink: &mut dyn crate::runtime::ProcessSink,
-    ) -> Result<TaskOutcome, ExecError> {
-        self.execute_with_cancel(task, upstream, sink, &CancelToken::new())
+    ) -> Result<TaskOutcome, ExecError>;
+
+    /// 是否需要信箱能力（运行中追加指令）。
+    fn supports_mailbox(&self) -> bool {
+        false
     }
 
-    /// 可取消的执行。默认实现忽略取消信号，退化为 [`Self::execute_task`]。
+    /// 是否能在执行中途响应取消信号。
+    fn supports_cancel(&self) -> bool {
+        false
+    }
+
+    /// 引擎的统一调用入口：把邮箱与取消令牌一并递交给实现者。
     ///
-    /// 支持取消的执行器应在安全点检查 `cancel.is_cancelled()`，
-    /// 并在被要求停止时尽快返回。
-    fn execute_with_cancel(
-        &mut self,
-        task: &TaskSpec,
-        upstream: &[UpstreamInput],
-        _sink: &mut dyn crate::runtime::ProcessSink,
-        _cancel: &CancelToken,
-    ) -> Result<TaskOutcome, ExecError> {
-        self.execute_with_context(task, upstream)
-    }
-
-    /// 带运行中信箱的执行。支持信箱的执行器在安全点接收并处理消息。
-    fn execute_with_mailbox(
+    /// 默认实现忽略邮箱，直接走 `execute_task`。
+    fn execute_full(
         &mut self,
         task: &TaskSpec,
         upstream: &[UpstreamInput],
         sink: &mut dyn crate::runtime::ProcessSink,
-        cancel: &CancelToken,
+        _cancel: &CancelToken,
         _mailbox: &MailboxReceiver,
     ) -> Result<TaskOutcome, ExecError> {
-        self.execute_with_cancel(task, upstream, sink, cancel)
+        self.execute_task(task, upstream, sink)
+    }
+
+    /// 运行中接收一条信箱消息。仅当 `supports_mailbox()` 为真时由引擎调用。
+    fn deliver_mailbox(&mut self, _msg: &str) -> Result<(), ExecError> {
+        Err(ExecError("执行器不支持信箱".into()))
     }
 }
 
@@ -680,7 +664,12 @@ impl ScriptedExecutor {
 }
 
 impl Executor for ScriptedExecutor {
-    fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+    fn execute_task(
+        &mut self,
+        task: &TaskSpec,
+        _upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
         Ok(self.script.get(&task.title).cloned().unwrap_or_default())
     }
 }
@@ -758,7 +747,9 @@ mod tests {
     fn scripted_executor_returns_configured_outcome() {
         let task = TaskSpec::new("a", "dev", Access::Read);
         let mut exec = ScriptedExecutor::new().with("a", outcome().artifact("report"));
-        let out = exec.execute(&task).unwrap();
+        let out = exec
+            .execute_task(&task, &[], &mut crate::runtime::NoopSink)
+            .unwrap();
         assert_eq!(out.evidence.artifacts.len(), 1);
     }
 
@@ -766,7 +757,11 @@ mod tests {
     fn unknown_task_yields_empty_evidence() {
         let task = TaskSpec::new("mystery", "dev", Access::Read);
         let mut exec = ScriptedExecutor::new();
-        assert_eq!(exec.execute(&task).unwrap(), TaskOutcome::default());
+        assert_eq!(
+            exec.execute_task(&task, &[], &mut crate::runtime::NoopSink)
+                .unwrap(),
+            TaskOutcome::default()
+        );
     }
 }
 

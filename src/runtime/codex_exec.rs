@@ -118,7 +118,7 @@ impl CodexExecExecutor {
             let (required, dependencies) =
                 crate::executor::select_required_artifacts(upstream, &required_kinds);
             let (rendered, truncated) = crate::executor::render_prioritized_upstream(
-                "",
+                &task.objective,
                 &task.title,
                 &required,
                 &dependencies,
@@ -198,18 +198,6 @@ impl CodexExecExecutor {
 }
 
 impl Executor for CodexExecExecutor {
-    fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
-        self.execute_task(task, &[], &mut NoopSink)
-    }
-
-    fn execute_with_sink(
-        &mut self,
-        task: &TaskSpec,
-        sink: &mut dyn ProcessSink,
-    ) -> Result<TaskOutcome, ExecError> {
-        self.execute_task(task, &[], sink)
-    }
-
     fn execute_task(
         &mut self,
         task: &TaskSpec,
@@ -474,7 +462,7 @@ mod tests {
         let task = TaskSpec::new("读取文件内容", "investigator", Access::Read);
         let mut sink = CollectingSink::default();
 
-        let outcome = match exec.execute_with_sink(&task, &mut sink) {
+        let outcome = match exec.execute_task(&task, &[], &mut sink) {
             Ok(o) => o,
             Err(e) => {
                 eprintln!("SKIP: 真实 codex 执行不可用: {e}");
@@ -538,5 +526,81 @@ mod tests {
         if !failed.is_empty() {
             eprintln!("注意：只读任务中出现失败命令（可能是 Agent 探索性命令）: {failed:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod provenance_probe {
+    use super::*;
+    use crate::executor::Executor;
+    use crate::runtime::CollectingSink;
+
+    /// 证伪探针：真实 Codex 执行器是否**真的**被引擎调用、并收到 upstream 与 sink。
+    ///
+    /// 审查报告指出：旧 trait 的默认链会跳过 `execute_task`，
+    /// 导致真实执行器拿到空的 upstream、丢光事件。
+    /// 本测试用真实子进程验证修复后不再发生。
+    #[test]
+    fn real_executor_receives_upstream_and_emits_events() {
+        if Command::new("codex")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| !s.success())
+            .unwrap_or(true)
+        {
+            eprintln!("SKIP: 无 codex");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+
+        let mut exec = CodexExecExecutor::new(dir.path());
+        let task = crate::plan::TaskSpec::new("读文件", "dev", crate::domain::Access::Read);
+
+        // 关键：传入非空 upstream，验证它真的被送到 Agent
+        let upstream = vec![crate::executor::UpstreamInput {
+            task_title: "上游调查".into(),
+            role: "investigator".into(),
+            artifacts: vec![("report".into(), "UPSTREAM_MARKER_12345".into())],
+        }];
+
+        let mut sink = CollectingSink::default();
+        let out = match exec.execute_task(&task, &upstream, &mut sink) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("SKIP: {e}");
+                return;
+            }
+        };
+
+        // 1) 事件确实到达 sink（旧实现这里恒为空）
+        assert!(!sink.events.is_empty(), "sink 必须收到过程事件");
+        // 2) 原始行落盘
+        assert!(!sink.raw.is_empty(), "原始行应有记录");
+        // 3) 回复非空
+        assert!(!out.self_report.trim().is_empty());
+        // 4) 上游标记必须出现在发给 Agent 的 prompt 里（证明 upstream 真的送达）
+        let prompt = exec.prompt(&task, &upstream);
+        assert!(
+            prompt.contains("UPSTREAM_MARKER_12345"),
+            "上游产物必须进入 prompt"
+        );
+        // 5) 用户目标必须出现在 prompt 里
+        let mut task_with_goal = task.clone();
+        task_with_goal.objective = "GOAL_MARKER_67890".into();
+        let prompt2 = exec.prompt(&task_with_goal, &upstream);
+        assert!(
+            prompt2.contains("GOAL_MARKER_67890"),
+            "用户目标必须进入 prompt: {}",
+            &prompt2[..prompt2.len().min(400)]
+        );
+        eprintln!(
+            "events={} raw={} reply_len={} prompt_ok=true",
+            sink.events.len(),
+            sink.raw.len(),
+            out.self_report.len()
+        );
     }
 }

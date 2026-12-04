@@ -109,6 +109,11 @@ pub struct TaskSpec {
     /// 执行方式：Agent 或 Script。
     #[serde(default)]
     pub kind: TaskKind,
+    /// 本次 Run 的用户目标。由引擎在派发前注入，让 Agent 知道"用户到底要什么"。
+    ///
+    /// 模板不需要填；`Plan::validate` 也不校验它。
+    #[serde(default)]
+    pub objective: String,
 }
 
 fn default_max_reworks() -> u32 {
@@ -130,6 +135,7 @@ impl TaskSpec {
             review_of: None,
             max_reworks: default_max_reworks(),
             kind: TaskKind::Agent,
+            objective: String::new(),
         }
     }
 

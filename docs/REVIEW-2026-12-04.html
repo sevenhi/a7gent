@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>a7gent 代码与整体方案审阅 · 2026-12-04</title>
+<style>
+body{font:16px/1.8 system-ui,sans-serif;color:#243247;background:#f3f6fa;margin:0}main{max-width:1100px;margin:32px auto;padding:36px;background:white;border-radius:12px}h1,h2,h3{line-height:1.4;color:#14263d}h2{margin-top:38px;border-bottom:2px solid #e1e8f0;padding-bottom:8px}code,pre{font-family:ui-monospace,monospace;background:#edf2f7}code{padding:2px 5px;border-radius:4px}pre{padding:16px;overflow:auto;white-space:pre-wrap}table{border-collapse:collapse;width:100%;font-size:14px}th,td{border:1px solid #dbe2eb;padding:10px;vertical-align:top;text-align:left}th{background:#edf2f7}.lead{border-left:5px solid #d97706;background:#fff7e8;padding:16px}.meta{color:#607086}.p1{color:#b42318}.p2{color:#9a6700}a{color:#175fc1}li{margin:5px 0}@media(max-width:700px){main{margin:0;padding:18px}table{display:block;overflow:auto}}
+</style>
+</head>
+<body><main>
+<h1>a7gent 代码与整体方案审阅</h1>
+<p class="meta">日期：2026-12-04 · 基线：<code>9ed37d175c11d5a61e56f08bca5ef0935da3afc0</code> · 开始审阅时工作树干净</p>
+<div class="lead"><strong>结论：方向值得继续，不建议推倒重写；但当前还不能按“可靠、可恢复、可干预的真实多 Agent 工作台”验收。</strong><br>状态机、证据门禁、事务存储的基础良好；主要问题是模块级能力尚未在真实执行链路闭合。应先修执行入口、租约、取消与门禁，再扩大 Fleet / ACP / UI 功能。</div>
+
+<h2>1. 范围与验证</h2>
+<p>审阅了 CLI → Engine → Executor → Codex/Claude adapter → Gate/Store 主链路，以及 Scheduler、Runner、Lease、Control、HTTP/SSE、前端和方案文档。总纲以 <code>docs/PLAN-v1.md</code> 为准，旧 PLAN / ROADMAP 作为背景。CodeGraph 返回索引过期，涉及 engine/domain/store，因此改为直接检查当前源码，没有使用过期索引下结论。</p>
+<ul>
+<li>现有非真实模型测试：<strong>231 通过</strong>（185 单元、30 acceptance、16 server），明确跳过 2 个会调用真实 Codex/Claude 的测试。</li>
+<li>另写 4 个临时探针，全部复现预期缺陷：暂停自动恢复、旧租约持有者继续派发、真实 adapter 丢上下文/事件 sink、大输出命令超时。探针断言的是缺陷现状，不代表功能正确。</li>
+<li>服务测试首次因沙箱禁止监听端口失败，经授权在沙箱外重跑通过；未将环境限制记为产品缺陷。</li>
+<li>未调用真实模型、未执行远程设备任务、未进行浏览器跨站攻击实测；相应结论标为源码链路确认。没有修改生产代码，临时探针已删除。</li>
+</ul>
+<pre>PATH=/home/zhanbin/.cargo/bin:$PATH cargo test --offline --all-targets -- \
+  --skip e2e_runs_real_codex_and_reports_process_events \
+  --skip e2e_runs_real_claude</pre>
+<p>测试运行日志：<code>/tmp/a7gent-review-tests.log</code>（包含临时探针额外 4 条）。</p>
+
+<h2>2. 优先修复项</h2>
+<p>P1：阻断核心正确性/控制承诺，建议下一轮先修。P2：有明确影响，但可以在 P1 后处理。以下均给出触发条件，而不是仅按注释推测。</p>
+<table>
+<thead><tr><th>编号</th><th>优先级</th><th>问题</th><th>核实方式</th></tr></thead>
+<tbody>
+<tr><td>F1</td><td class="p1">P1</td><td>真实执行链路丢失用户目标、上游输入和事件 sink</td><td>假 CLI 进程探针 + 调用链</td></tr>
+<tr><td>F2</td><td class="p1">P1</td><td>bug-fix 复现门禁位置错误，真实 adapter 不产出评审证据</td><td>模板、门禁、adapter 源码对照</td></tr>
+<tr><td>F3</td><td class="p1">P1</td><td>租约未约束派发，旧 owner 可使用新 owner 的 generation</td><td>接管后旧 Engine 继续执行探针</td></tr>
+<tr><td>F4</td><td class="p1">P1</td><td>Paused 下一次 step 自动恢复运行</td><td>两次 step 探针</td></tr>
+<tr><td>F5</td><td class="p1">P1</td><td>取消状态不等于停止真实子进程，返工可能与旧进程同时写目录</td><td>控制面到进程生命周期调用链</td></tr>
+<tr><td>F6</td><td class="p1">P1</td><td>命令输出管道未及时排空，正常命令会卡住</td><td>1 MiB stdout 探针 + stderr 路径检查</td></tr>
+<tr><td>F7</td><td class="p1">P1</td><td>并行 deadline 在无返回结果时不生效</td><td>超时分支及现有测试检查</td></tr>
+<tr><td>F8</td><td class="p1">P1</td><td>回环监听结合通配 CORS，不能构成本地控制接口授权</td><td>HTTP 解析/响应/写保护源码检查</td></tr>
+<tr><td>F9</td><td class="p2">P2</td><td>CLI --parallel 被读取但没有接入并行执行</td><td>CLI 唯一驱动入口检查</td></tr>
+<tr><td>F10</td><td class="p2">P2</td><td>证据快照被当作增量重复合并，旧证据重新打当前 attempt</td><td>Engine → Store → domain 合并链路</td></tr>
+</tbody></table>
+
+<h3>F1 · 先修真正的 Executor 入口，不只是 prompt helper</h3>
+<p><strong>位置：</strong><code>src/executor.rs:635</code>、<code>src/executor.rs:646</code>、<code>src/runtime/codex_exec.rs:201</code>、<code>src/runtime/claude_exec.rs:138</code>、<code>src/runtime/codex_exec.rs:120</code>。</p>
+<p>Engine 调用 <code>execute_with_mailbox</code>，默认实现进入 <code>execute_with_cancel → execute_with_context → execute</code>。两个真实 adapter 主要覆盖的是 <code>execute_task</code>，而它们的 <code>execute</code> 又以空 upstream 和 NoopSink 调用该方法。因此 Engine 已经组好的上游产物、mailbox 前缀与 sink 被丢掉。另一个独立问题是 prompt 渲染给 objective 传空字符串；TaskSpec 只有“调查现状”这类通用标题，原始用户目标没有进入运行请求。</p>
+<p><strong>复现：</strong>用假 codex 可执行文件记录 stdin，第一次返回 UPSTREAM_SENTINEL，运行 investigation 的第二个任务。实际 prompt 同时不含 OBJECTIVE_SENTINEL 和 UPSTREAM_SENTINEL，外部 CollectingSink 也没有事件。</p>
+<p><strong>建议：</strong>收敛成一个必实现入口 <code>execute(ExecutionRequest, EventSink, ControlHandle)</code>；请求显式携带 objective、task、execution_id、workspace、upstream。用“Engine + 真 adapter + 假子进程”验收，而不是单测私有 prompt 方法。不要只覆盖 mailbox 方法后遗漏 objective。</p>
+
+<h3>F2 · 工作流的证据依赖尚未闭合</h3>
+<p><strong>位置：</strong><code>src/workflow.rs:35</code>、<code>src/workflow.rs:75</code>、<code>src/gate.rs:85</code>、<code>src/runtime/codex_exec.rs:283</code>、<code>src/runtime/claude_exec.rs:200</code>。</p>
+<p>“复现问题”节点是只读且位于修复之前，却已经要求 ReproductionChanged：修复前失败、修复后通过。没有造假或越权修复时，这个根节点不应满足门禁，后续修复因此无法开始。原始方案描述的是复现阶段先收失败证据，最终复验再对比，当前模板与之不符。</p>
+<p>此外，两个真实 adapter 将最终文本包装成 artifact，并没有生成 <code>Review</code>；内置 bug-fix/feature 却依赖 AgentReview。默认也不产生名为 repro 的 Before/After 检查，所以模拟执行器能走通，并不说明真实工作流能走通。</p>
+<p><strong>建议：</strong>分离 BaselineFailed 与 RegressionPassed；在 Core 保存基线执行、命令、输入与代码版本引用，验证节点关联同一基线。为审查定义可校验的结构化 verdict 协议，缺失时失败关闭；不可简单将任意自然语言回复包装成 Pass。验证命令从项目配置/计划中明确取得，不要把 cargo test 固化成通用工作流的假设。</p>
+
+<h3>F3 · 租约应在派发事务内验证，而不是只提供 acquire API</h3>
+<p><strong>位置：</strong><code>src/engine.rs:184</code>、<code>src/engine.rs:1542</code>、<code>src/store.rs:1128</code>、<code>src/main.rs:256</code>。</p>
+<p>step 没有检查 Engine 保存的租约是否仍有效；begin_execution 从 runs 表直接读取当前 generation，而不是绑定调用者已持有的租约。旧 owner 失去租约后仍可派发，并取得新 owner 的 generation，使提交栅栏无法区分这次越权执行。CLI 生产路径也没有 acquire/续租调用。</p>
+<p><strong>复现：</strong>旧 Engine acquire(owner=old, now=1000, ttl=1000)，随后 new 在 now=5000 接管，再让旧 Engine step；任务仍成功提交。</p>
+<p><strong>建议：</strong>以持有者令牌执行原子 claim：核验 run 状态、owner、generation、租约截止时间与任务期望状态，再分配 attempt。令牌不可在旧 worker 内通过查询当前 generation 自动“升级”。独立心跳续租；失租立即停止派发并取消已有进程。恢复必须在取得所有权之后进行。</p>
+
+<h3>F4 · 暂停仅能维持一个 step</h3>
+<p><strong>位置：</strong><code>src/engine.rs:1549</code>、<code>src/engine.rs:1853</code>。</p>
+<p>ensure_running 将 Paused 与 Blocked 一起转换回 Running。drive 的退出条件只有终态或本轮 awaiting_human，不含 Paused。因此 Pausing 收敛后，下一轮就会自动恢复，用户不点 resume 也继续派发。</p>
+<p><strong>复现：</strong>一个尚未启动任务的 Running Run → pause → step 得到 Paused → 再 step，started.len()=1。</p>
+<p><strong>建议：</strong>Paused 下推进必须只读返回；唯一恢复入口是显式 resume。驱动器应等待控制通知或返回宿主，增加“连续多轮推进仍暂停”的回归测试，而不是只检查第一轮 Pausing。</p>
+
+<h3>F5 · 栅栏只能保护数据库，不能撤销文件副作用</h3>
+<p><strong>位置：</strong><code>src/control.rs:93</code>、<code>src/executor.rs:635</code>、<code>src/engine.rs:705</code>、<code>src/runtime/codex_exec.rs:247</code>、<code>src/runtime/claude_exec.rs:162</code>。</p>
+<p>控制面的 cancel 仅修改数据库；真实 adapter 不覆盖可取消入口，也不检查 CancelToken。并行返工虽然给 token 发取消，默认实现仍忽略它，且引擎可不等线程退出就返回。旧 Agent 仍可能修改共享工作区，即使其最终结果被栅栏拒绝；新一代修复启动后，可能与旧写进程重叠。</p>
+<p><strong>建议：</strong>建立真实进程 handle/进程组生命周期管理：取消通知、TERM、宽限期、KILL、wait/reap。跨进程控制通过持久化命令或 IPC 到达执行 owner，不能依赖每个进程自己的内存 registry。写锁必须持有到旧进程确认退出；长期可用每 Run 独立 worktree。验收应检查“取消后副作用停止”，不只检查任务状态。</p>
+
+<h3>F6 · Runner 与 CLI adapter 都存在管道阻塞</h3>
+<p><strong>位置：</strong><code>src/runner.rs:35</code>、<code>src/runner.rs:63</code>、<code>src/runner.rs:87</code>、<code>src/runtime/codex_exec.rs:245</code>、<code>src/runtime/claude_exec.rs:160</code>。</p>
+<p>Runner 在子进程退出前只 try_wait、不读取 stdout/stderr。输出超过内核管道容量时，子进程阻塞写入，正常命令最终被误判超时。输出截断在 wait_with_output 之后，对这个问题无效。两个真实 adapter 虽读 stdout，却把 stderr 设成 piped 后从不排空；stderr 较多时同样可能卡死。</p>
+<p><strong>复现：</strong><code>head -c 1048576 /dev/zero</code> 设置 1 秒超时，本应立即成功，实际 run_check 返回失败。</p>
+<p><strong>建议：</strong>独立持续排空两个输出流，采用有界缓冲/滚动日志；“不再保留输出”不能等于“不再读管道”。超时使用单调时钟并管理整个进程组。补充 stdout、stderr 各大于管道容量、静默长任务和子进程持有管道的测试。</p>
+
+<h3>F7 · 并行超时恰好漏掉最需要超时的任务</h3>
+<p><strong>位置：</strong><code>src/engine.rs:554</code>、<code>src/engine.rs:576</code>、<code>src/engine.rs:767</code>。</p>
+<p>deadline 仅在收到结果后检查；recv_timeout 的 Timeout 分支直接 continue。一个永不返回的执行器会使循环一直等待。退出后的 unfinished 又从 results 中筛选，只包含已回传但尚未提交的任务，真正没回来的 pending 不在清理范围。现有测试先释放阻塞执行器，结果返回后才触发 deadline，未覆盖“永远不返回”。</p>
+<p><strong>建议：</strong>每次轮询都检查单调 deadline；派发时保存所有 pending execution_id。超时针对全部 pending 取消、回收和收敛状态，而非只处理 results。用虚拟时间/可控 tick 测试无结果场景，无需真实等待 600 秒。</p>
+
+<h3>F8 · localhost 不代表调用者可信</h3>
+<p><strong>位置：</strong><code>src/server.rs:110</code>、<code>src/server.rs:178</code>、<code>src/server.rs:226</code>、<code>src/server.rs:660</code>。</p>
+<p>writes_allowed 只检查监听地址是否回环；响应允许任意 Origin，预检允许 POST 和 Content-Type，解析器不校验 Origin/Host，也无 token。浏览器在允许访问本地服务的环境中，外部页面可读取 runs 后调用 approve/cancel/mailbox；回环源站不是身份认证。部分浏览器额外的本地网络访问限制可能降低可利用性，但不应被当作服务端保障。本项未进行真实浏览器攻击验证。</p>
+<p><strong>建议：</strong>默认同源、不返回通配 CORS；校验 Origin/Host，并使用本地随机 session token / CSRF 防护。允许远程写必须另配认证，不能只有一个布尔开关。补恶意 Origin、错误 token 和异常 Host 的拒绝测试。HTTP body 上限、读取超时和连接数限制也应补上。</p>
+
+<h3>F9 · --parallel 当前是无效开关</h3>
+<p><strong>位置：</strong><code>src/main.rs:218</code>、<code>src/main.rs:272</code>。</p>
+<p>parallel 只参与提示打印，之后无论是否真实模式都调用串行 drive_with_sink，没有创建 ExecutorFactory 或调用 step_parallel。用户按 README 使用 --parallel 4 也不会获得并行执行。</p>
+<p><strong>建议：</strong>真正接线并统一 plan.max_parallel 与 worker 数限制；否则先拒绝未支持参数并更正文档。验收用至少两个独立就绪节点检查时间区间重叠，不能用本来就是链式依赖的模板证明并行。</p>
+
+<h3>F10 · 证据应按增量提交，历史不能重新盖章</h3>
+<p><strong>位置：</strong><code>src/engine.rs:981</code>、<code>src/engine.rs:988</code>、<code>src/store.rs:1346</code>、<code>src/domain.rs:360</code>。</p>
+<p>Engine 先读取全部历史证据，合并本轮证据，再将 merged.agent_view 作为提交输入；Store 又读取历史并 extend，domain 对每条传入记录重写 attempt/评审 execution。于是重试/返工后的旧证据被重复存储，并出现标记为当前执行的副本，破坏审计归属，反复执行时还放大存储与上下文。当前门禁求值发生在这次重新盖章之前，因此不能据此直接声称每个旧证据都能绕过当前门禁，但持久化历史已不再真实。</p>
+<p><strong>建议：</strong>区分 EvidenceDelta 与 EvidenceSnapshot；只提交本轮 delta，在事务内合并一次。证据身份字段由 Core 初次记录后不可修改；上游上下文只选择被依赖执行的有效产物。回归验证失败→重试后，旧记录的 attempt、execution 与数量保持不变。</p>
+
+<h2>3. 整体方案：保留什么，调整什么</h2>
+<h3>值得保留</h3>
+<ul>
+<li><strong>Workflow / Task DAG / Runtime 分层：</strong>产品差异化在交付流程与验收，不在不断增加 CLI 方言。</li>
+<li><strong>Core 决定成功：</strong>人工审批与 AgentEvidence 类型隔离、执行栅栏、状态事件事务化，方向正确。</li>
+<li><strong>SQLite + 简单 UI：</strong>对当前单机、小规模产品足够，不需要立即引入分布式数据库或前端框架。</li>
+<li><strong>真实协议 fixture：</strong>解析器测试从真实事件录制出发是好的基础，但不能替代完整编排入口测试。</li>
+</ul>
+<h3>应优先调整的架构决策</h3>
+<ol>
+<li><strong>一个执行入口、一个状态应用路径。</strong>串行和并行 Engine 目前大量复制逻辑，最近的 Script/Pausing 修补也反映出两条路径容易漂移。收敛为 claim → execute → collect → evaluate → commit；串并行只改变 worker 数，不复制门禁、重试、人工处理和证据逻辑。</li>
+<li><strong>持续运行的 owner，而不是“API 改库就等于任务会继续”。</strong>CLI drive 在人工等待时返回并结束进程；serve 只处理控制请求，没有负责恢复派发的 worker。UI 批准后若仍有下游任务，不能假设会有人继续推进。单机版先做常驻 worker/控制队列或明确 resume-run 入口，再谈多机。</li>
+<li><strong>实时事件优先于跨任务的固定计划顺序。</strong>并行路径缓存任务事件，并按计划顺序等待前面的结果，会造成队头阻塞；串行也在 outcome 返回后才将活动落库。应经 channel 将事件流到单 writer，保证 run sequence 单调和单任务事件有序，而不是要求不同并行执行每次产生完全相同的全局顺序。</li>
+<li><strong>状态一致性与副作用隔离分别建模。</strong>generation 防迟到提交，不防旧进程继续写文件；租约、进程回收、workspace 锁/worktree 三者不能互相替代。跨 Run 的同一目录尤其需要资源级保护。</li>
+<li><strong>证据绑定受检版本，而不只是来源 Engine。</strong>Agent 能改被测试的代码/测试，Engine 执行成功只证明命令在某一时刻成功。应记录 base/head commit 或 tree hash、check spec hash、输入与执行身份；重要验证脚本可来自受保护来源，必要时在隔离验证工作区执行。</li>
+<li><strong>产物内容与引用分开。</strong>现在 Artifact.reference 同时承担文本、路径和“check:id/time”形式引用，检查输出也没有完整落为可取回产物。建立最小 artifact store，记录类型、大小、hash、存储位置；独立审查应拿到受检 diff 与验证证据，而不是仅拿到一段自述。</li>
+<li><strong>不要把“零依赖”当设计约束。</strong>当前手写 HTTP/进程管理的正确性成本已高于库依赖成本。稳定闭环后可采用成熟 HTTP 框架；不需要为替换库先大规模重写 domain/store。</li>
+</ol>
+
+<h2>4. 推荐实施顺序与验收</h2>
+<table><thead><tr><th>阶段</th><th>内容</th><th>退出标准</th></tr></thead><tbody>
+<tr><td>A：真实纵向闭环</td><td>统一 ExecutionRequest；修 F1/F2；让 investigation、bug-fix、feature 的证据契约分别闭合</td><td>经 CLI/Engine/真实 adapter 的假进程端到端测试，证明目标、上游、事件、结构化审查和失败拒绝；再手工做小仓库真实模型验收</td></tr>
+<tr><td>B：控制与副作用</td><td>修 F3–F8；原子 claim、心跳、暂停、取消进程组、有界输出和 HTTP 授权</td><td>双 worker 接管不双派；连续暂停不恢复；取消后无新文件副作用；无输出任务也能超时；大 stdout/stderr 不阻塞；异源写被拒绝</td></tr>
+<tr><td>C：统一调度与证据</td><td>串并行共用状态路径；接线 CLI 并行；EvidenceDelta；持久化控制队列和实时事件</td><td>串并行共用行为测试；UI 批准后有 worker 继续；证据历史不改写；运行中能观察到持久化活动而非结束后回放</td></tr>
+<tr><td>D：扩展后端</td><td>Fleet、ACP、Provider 生命周期；明确能力协商</td><td>每种 runtime 的取消、mailbox、只读隔离、恢复能力明确可查询，不支持的能力不得默认为“成功支持”</td></tr>
+</tbody></table>
+<p><strong>测试策略：</strong>保留现有纯函数/状态机测试；新增 adapter contract、完整 CLI/API 生命周期测试、基于故障注入的接管/取消/重试测试。把“有这个方法、数据能写进去”升级为“用户真的能暂停、取消、继续、验收”。真实模型 E2E 应显式 opt-in，不能只因机器安装了 CLI 就在默认 cargo test 中发起模型调用。</p>
+<p><strong>文档收敛：</strong>README 仍指向已被 PLAN-v1 宣告为历史的旧方案，应只保留一个清晰总纲入口，并区分“已有数据结构/API”“已接入生产路径”“已端到端验收”。后续文档按要求用 HTML，不再扩散 Markdown 方案版本。</p>
+<h2>5. 最终判断</h2>
+<p>项目不是缺少更多功能，而是需要把已有能力接成真实、可验证的运行闭环。优先投入执行入口统一、进程监督、原子派发与证据生命周期，比继续增加设备/provider 或重做 UI 更有收益。完成 A–C 后，再将当前“编排内核原型”提升为“可依赖的多 Agent 工作台”更稳妥。</p>
+</main></body></html>
