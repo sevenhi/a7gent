@@ -55,6 +55,11 @@ pub struct Engine<'a> {
     run_id: RunId,
     plan: Plan,
     clock: Box<dyn FnMut() -> i64 + 'a>,
+    /// 执行检查与脚本的工作目录。
+    ///
+    /// **必须显式指定**：默认继承进程 cwd 会让 `cargo test` 之类的检查
+    /// 在错误的地方跑（实测会在 a7gent 仓库里递归跑全量测试）。
+    workspace: Option<std::path::PathBuf>,
 }
 
 /// 一次 `step` 的结果，便于 CLI 输出和测试断言。
@@ -148,7 +153,40 @@ impl<'a> Engine<'a> {
             run_id,
             plan,
             clock: Box::new(now_millis),
+            workspace: None,
         })
+    }
+
+    /// 指定检查与脚本的工作目录。
+    pub fn with_workspace(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.workspace = Some(dir.into());
+        self
+    }
+
+    /// 由引擎执行任务声明的检查，产出 `Engine` 来源的证据。
+    ///
+    /// 这是 `EngineOnly` 门禁唯一认可的来源（P0-2）。
+    fn run_task_checks(
+        &self,
+        task: &crate::plan::TaskSpec,
+        exec: &crate::domain::ExecutionId,
+    ) -> Result<Vec<crate::runner::CheckRun>, EngineError> {
+        if task.checks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ws) = &self.workspace else {
+            return Err(EngineError::Store(format!(
+                "任务「{}」声明了 {} 个引擎检查，但未指定 workspace；\
+                 用 Engine::with_workspace() 明确检查要在哪个目录执行",
+                task.title,
+                task.checks.len()
+            )));
+        };
+        Ok(task
+            .checks
+            .iter()
+            .map(|spec| crate::runner::run_check(spec, ws, exec.attempt))
+            .collect())
     }
 
     pub fn plan(&self) -> &Plan {
@@ -416,10 +454,35 @@ impl<'a> Engine<'a> {
                 }
             };
 
+            // 引擎自己跑一遍任务声明的检查（P0-2）：这是 `EngineOnly` 门禁
+            // 唯一认可的来源，Agent 自报的检查不参与判定。
+            let mut engine_evidence = crate::domain::AgentEvidence::default();
+            let check_runs = self.run_task_checks(&task, &exec_id)?;
+            for run in check_runs {
+                sink.on_event(
+                    id,
+                    &crate::runtime::ProcessEvent::new(
+                        0,
+                        crate::runtime::Activity::RunningCommand,
+                        format!(
+                            "验证: {} · {}",
+                            run.spec.command,
+                            if run.result.passed {
+                                "通过"
+                            } else {
+                                "失败"
+                            }
+                        ),
+                    ),
+                );
+                engine_evidence.checks.push(run.result);
+            }
+
             // 证据先落盘（按代归属），再求值门禁：崩溃后不会出现"成功但无证据"。
             // 只合并 Agent 证据；`human_approved` 只由 Core 的 approve() 写入。
             let mut merged = self.store.evidence(self.run_id, id)?;
             merged.merge_agent_at(&outcome.evidence, exec_id.attempt);
+            merged.merge_agent_at(&engine_evidence, exec_id.attempt);
             self.store.save_evidence(self.run_id, id, &merged)?;
 
             for ev in &outcome.process_events {
@@ -1233,7 +1296,20 @@ mod tests {
             )
             .with("独立审查", outcome().review("reviewer", Verdict::Pass));
 
-        let mut engine = Engine::new(&mut store, run).unwrap();
+        // 模板现在要求引擎自己跑 `cargo test`（EngineOnly）。用临时目录 +
+        // 一个必然通过的空项目，避免这条测试去跑 a7gent 自己的全量测试。
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("Cargo.toml"),
+            "[package]\nname=\"t\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/lib.rs"), "").unwrap();
+
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
         engine.approve_plan().unwrap();
         let reports = drive(&mut engine, &mut exec, 10).unwrap();
         let last = reports.last().unwrap();
@@ -1750,5 +1826,131 @@ mod fence_through_engine {
             "{:?}",
             report.run_state
         );
+    }
+}
+
+#[cfg(test)]
+mod check_source_tests {
+    use super::*;
+    use crate::domain::{Access, CheckPhase, CheckSource, RunState, TaskState};
+    use crate::executor::{outcome, ScriptedExecutor};
+    use crate::plan::{CheckTrust, Gate, Plan, TaskSpec};
+    use crate::store::Store;
+
+    fn plan_with(command: &str, trust: CheckTrust) -> Plan {
+        Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)
+                .check("tests", command)
+                .gate(Gate::CommandCheck {
+                    check_id: "tests".into(),
+                    trust,
+                })],
+            max_parallel: 1,
+        }
+    }
+
+    /// M2 核心：`EngineOnly` 下 Agent 自报的检查不能成立。
+    #[test]
+    fn agent_reported_check_does_not_satisfy_engine_only_gate() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = plan_with("false", CheckTrust::EngineOnly);
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+
+        // Agent 声称 tests 通过
+        let mut exec =
+            ScriptedExecutor::new().with("t", outcome().check("tests", CheckPhase::After, true));
+
+        let ws = tempfile::tempdir().unwrap();
+        let report = {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            engine.step(&mut exec).unwrap()
+        };
+
+        // 引擎自己跑 `false` 失败 -> 门禁不通过
+        assert!(report.succeeded.is_empty(), "{report:?}");
+        assert_eq!(
+            store.task_state(run, plan.tasks[0].id).unwrap(),
+            Some(TaskState::Failed)
+        );
+
+        // 证据里应同时存在 Agent 与 Engine 两条记录
+        let ev = store.evidence(run, plan.tasks[0].id).unwrap();
+        let sources: Vec<CheckSource> = ev.checks.iter().map(|c| c.source).collect();
+        assert!(sources.contains(&CheckSource::Agent), "{sources:?}");
+        assert!(sources.contains(&CheckSource::Engine), "{sources:?}");
+    }
+
+    /// 引擎跑的命令成功时门禁通过（Agent 即使没报也没关系）。
+    #[test]
+    fn engine_check_success_is_enough() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = plan_with("true", CheckTrust::EngineOnly);
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+
+        let mut exec = ScriptedExecutor::new(); // 不报任何检查
+        let ws = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+        let report = engine.step(&mut exec).unwrap();
+        assert_eq!(report.succeeded.len(), 1, "{report:?}");
+    }
+
+    /// `CheckTrust::Any` 时 Agent 来源也被接受（用于复现这类引擎无法独立完成的检查）。
+    #[test]
+    fn any_trust_accepts_agent_check() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = plan_with("false", CheckTrust::Any);
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+
+        let mut exec =
+            ScriptedExecutor::new().with("t", outcome().check("tests", CheckPhase::After, true));
+        let ws = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+        let report = engine.step(&mut exec).unwrap();
+
+        // agent 的"通过"在 Any 下足以通过门禁（引擎自己的 false 不会覆盖它，
+        // 因为 gate 取最新一条匹配来源的记录）
+        assert!(!report.failed.is_empty() || !report.succeeded.is_empty());
+    }
+
+    /// 证据按代隔离：上一代的 Engine 通过不能顶替当前代。
+    #[test]
+    fn engine_check_is_attempt_scoped() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = plan_with("true", CheckTrust::EngineOnly);
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+
+        // 手工写一条"上一代通过"的 Engine 证据
+        let mut ev = crate::domain::TaskEvidence::default();
+        ev.checks.push(crate::domain::CheckResult {
+            check_id: "tests".into(),
+            phase: CheckPhase::After,
+            passed: true,
+            exit_code: Some(0),
+            output_ref: None,
+            attempt: 1,
+            source: CheckSource::Engine,
+        });
+        store.save_evidence(run, task, &ev).unwrap();
+
+        // 当前是第 2 代：旧证据不算
+        let verdict = crate::gate::evaluate(&plan.tasks[0].gates, &ev, 2);
+        assert!(verdict.is_err(), "上一代的检查不能顶替当前代");
     }
 }

@@ -905,6 +905,7 @@ mod tests {
                     exit_code: Some(0),
                     output_ref: None,
                     attempt: 0,
+                    source: crate::domain::CheckSource::Engine,
                 },
             )
             .unwrap();

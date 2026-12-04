@@ -3,7 +3,7 @@
 //! 模板只描述阶段、角色需求与门禁；具体文件路径、验证命令由 Planner 在运行期填充。
 
 use crate::domain::Access;
-use crate::plan::{Gate, Plan, TaskSpec};
+use crate::plan::{CheckTrust, Gate, Plan, TaskSpec};
 
 /// 只读排查：澄清 → 调查 → 汇总。
 pub fn investigation(objective: impl Into<String>) -> Plan {
@@ -51,17 +51,18 @@ pub fn bug_fix(objective: impl Into<String>) -> Plan {
         .gate(Gate::ArtifactRequired {
             kind: "diff".into(),
         })
+        // 复现由 Agent 完成（引擎无法独立复现未知缺陷），因此信任 Agent 来源。
         .gate(Gate::CommandCheck {
             check_id: "repro".into(),
+            trust: CheckTrust::Any,
         });
     fix.max_attempts = 2;
     let fix_id = fix.id;
 
     let verify = TaskSpec::new("同场景复验", "verifier", Access::Read)
         .depends_on(fix_id)
-        .gate(Gate::CommandCheck {
-            check_id: "tests".into(),
-        })
+        // 测试由引擎自己跑（EngineOnly），Agent 自报不算（P0-2）。
+        .check("tests", "cargo test")
         .gate(Gate::ArtifactRequired {
             kind: "verification".into(),
         });
@@ -107,9 +108,7 @@ pub fn feature(objective: impl Into<String>) -> Plan {
         .gate(Gate::ArtifactRequired {
             kind: "diff".into(),
         })
-        .gate(Gate::CommandCheck {
-            check_id: "tests".into(),
-        });
+        .check("tests", "cargo test");
     implement.max_attempts = 2;
     let implement_id = implement.id;
 

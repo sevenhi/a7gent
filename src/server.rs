@@ -265,6 +265,7 @@ fn write_action(
     let mut store = store;
 
     // 引擎只用于操作；不存在则 404。
+    // 写操作（approve/pause/cancel）不触发引擎检查，因此不需要 workspace。
     let engine = match Engine::new(&mut store, run_id) {
         Ok(e) => e,
         Err(e) => {

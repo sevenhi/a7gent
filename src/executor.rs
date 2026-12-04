@@ -233,6 +233,22 @@ impl TaskOutcome {
             exit_code: Some(if passed { 0 } else { 1 }),
             output_ref: Some(format!("ref://check/{check_id}")),
             attempt: 0,
+            // 脚本化执行器模拟的是"Agent 报告"，真实引擎执行请用 `check_by_engine`。
+            source: crate::domain::CheckSource::Agent,
+        });
+        self
+    }
+
+    /// 标记为"引擎自己跑出来的"检查（可信来源）。
+    pub fn check_by_engine(mut self, check_id: &str, passed: bool, exit_code: Option<i32>) -> Self {
+        self.evidence.checks.push(CheckResult {
+            check_id: check_id.to_string(),
+            phase: CheckPhase::After,
+            passed,
+            exit_code,
+            output_ref: None,
+            attempt: 0,
+            source: crate::domain::CheckSource::Engine,
         });
         self
     }

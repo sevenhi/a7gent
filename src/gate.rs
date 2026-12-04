@@ -46,18 +46,29 @@ pub fn evaluate(
                 .find(|a| &a.kind == kind)
                 .map(|_| ())
                 .ok_or_else(|| GateFailure::new(format!("artifact:{kind}"), "缺少必需产物")),
-            Gate::CommandCheck { check_id } => {
+            Gate::CommandCheck { check_id, trust } => {
                 // 取最新一条：重试后旧记录不能掩盖本次失败。
-                match evidence
-                    .checks
-                    .iter()
-                    .rev()
-                    .find(|c| &c.check_id == check_id)
-                {
-                    None => Err(GateFailure::new(
-                        format!("check:{check_id}"),
-                        "没有该检查的记录",
-                    )),
+                // `EngineOnly` 下 Agent 自报的检查不参与判定（P0-2）。
+                match evidence.checks.iter().rev().find(|c| {
+                    &c.check_id == check_id
+                        && c.attempt == current_attempt
+                        && (*trust == crate::plan::CheckTrust::Any
+                            || c.source == crate::domain::CheckSource::Engine)
+                }) {
+                    None => {
+                        let agent_only = evidence.checks.iter().any(|c| {
+                            &c.check_id == check_id
+                                && c.attempt == current_attempt
+                                && c.source == crate::domain::CheckSource::Agent
+                        });
+                        let reason = if agent_only && *trust == crate::plan::CheckTrust::EngineOnly
+                        {
+                            "只有 Agent 报告的检查，需要引擎自己执行"
+                        } else {
+                            "没有该检查的记录"
+                        };
+                        Err(GateFailure::new(format!("check:{check_id}"), reason))
+                    }
                     Some(c) if !c.passed => {
                         Err(GateFailure::new(format!("check:{check_id}"), "检查未通过"))
                     }
@@ -165,6 +176,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 1 }),
             output_ref: None,
             attempt,
+            source: crate::domain::CheckSource::Engine,
         }
     }
 
@@ -201,6 +213,7 @@ mod tests {
     fn failed_command_check_blocks() {
         let gates = vec![Gate::CommandCheck {
             check_id: "test".into(),
+            trust: crate::plan::CheckTrust::EngineOnly,
         }];
         let mut e = TaskEvidence::default();
         e.checks.push(check("test", CheckPhase::After, false));
@@ -300,6 +313,7 @@ mod tests {
             },
             Gate::CommandCheck {
                 check_id: "test".into(),
+                trust: crate::plan::CheckTrust::EngineOnly,
             },
         ];
         let err = evaluate(&gates, &TaskEvidence::default(), 0).unwrap_err();

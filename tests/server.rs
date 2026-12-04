@@ -109,6 +109,19 @@ fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
     (code, String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// 一个必然通过 cargo test 的最小项目（供 EngineOnly 检查使用）。
+fn minimal_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname=\"t\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+    dir
+}
+
 fn seed_run(db: &std::path::Path) -> RunId {
     let plan = workflow::investigation("看现状");
     let mut store = Store::open(db).unwrap();
@@ -257,7 +270,10 @@ fn f5_snapshot_reports_pending_human_gate() {
     let run = RunId::new();
     store.create_run(run, &plan, RunState::Draft).unwrap();
     {
-        let mut engine = Engine::new(&mut store, run).unwrap();
+        let ws = minimal_workspace();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
         engine.approve_plan().unwrap();
         let mut exec = ScriptedExecutor::new()
             .with(
@@ -393,7 +409,10 @@ fn u3_approve_advances_state() {
     let run = RunId::new();
     store.create_run(run, &plan, RunState::Draft).unwrap();
     let awaiting = {
-        let mut engine = Engine::new(&mut store, run).unwrap();
+        let ws = minimal_workspace();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
         engine.approve_plan().unwrap();
         let mut exec = ScriptedExecutor::new()
             .with(

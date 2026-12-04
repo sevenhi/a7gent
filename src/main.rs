@@ -40,7 +40,7 @@ fn demo_outcome(task: &TaskSpec) -> TaskOutcome {
     for gate in &task.gates {
         match gate {
             a7gent::plan::Gate::ArtifactRequired { kind } => out = out.artifact(kind),
-            a7gent::plan::Gate::CommandCheck { check_id } => {
+            a7gent::plan::Gate::CommandCheck { check_id, .. } => {
                 out = out.check(check_id, CheckPhase::After, true)
             }
             a7gent::plan::Gate::ReproductionChanged { check_id } => {
@@ -251,7 +251,8 @@ fn main() -> ExitCode {
     let mut awaiting: Vec<TaskId> = Vec::new();
     let final_state = {
         // CLI 是接管执行的路径：恢复上一个进程遗留的 Running 任务。
-        let mut engine = match Engine::recover_stale(&mut store, run) {
+        let workspace = cwd.clone().unwrap_or_else(|| ".".to_string());
+        let engine = match Engine::recover_stale(&mut store, run) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("初始化引擎失败: {e}");
@@ -259,6 +260,7 @@ fn main() -> ExitCode {
             }
         };
 
+        let mut engine = engine.with_workspace(&workspace);
         if let Err(e) = engine.approve_plan() {
             eprintln!("批准计划失败: {e}");
             return ExitCode::FAILURE;

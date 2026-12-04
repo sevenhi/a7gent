@@ -69,7 +69,7 @@ impl ClaudeExecExecutor {
                     crate::plan::Gate::ArtifactRequired { kind } => {
                         p.push_str(&format!("- 产出 {kind}\n"))
                     }
-                    crate::plan::Gate::CommandCheck { check_id } => {
+                    crate::plan::Gate::CommandCheck { check_id, .. } => {
                         p.push_str(&format!("- 确保检查 {check_id} 通过\n"))
                     }
                     crate::plan::Gate::ReproductionChanged { check_id } => {
@@ -102,6 +102,7 @@ impl ClaudeExecExecutor {
                     exit_code: code,
                     output_ref: Some(String::from_utf8_lossy(&out.stdout).into_owned()),
                     attempt: 0,
+                    source: crate::domain::CheckSource::Engine,
                 }
             }
             Err(e) => CheckResult {
@@ -111,6 +112,7 @@ impl ClaudeExecExecutor {
                 exit_code: None,
                 output_ref: Some(e.to_string()),
                 attempt: 0,
+                source: crate::domain::CheckSource::Engine,
             },
         }
     }
@@ -213,6 +215,7 @@ impl Executor for ClaudeExecExecutor {
                 exit_code: failed[0].exit_code,
                 output_ref: Some(failed[0].command.clone()),
                 attempt: 0,
+                source: crate::domain::CheckSource::Agent,
             });
         }
 

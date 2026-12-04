@@ -9,6 +9,7 @@ pub mod executor;
 pub mod gate;
 pub mod migrations;
 pub mod plan;
+pub mod runner;
 pub mod runtime;
 pub mod scheduler;
 pub mod server;

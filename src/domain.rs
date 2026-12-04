@@ -195,6 +195,22 @@ pub struct CheckResult {
     /// 归属：哪一次执行产生的。
     #[serde(default)]
     pub attempt: u32,
+    /// 来源：Agent 报告的还是引擎自己跑的。
+    ///
+    /// `EngineOnly` 门禁只认 `Engine`。这是"Agent 自报不算证据"的结构化保证。
+    #[serde(default)]
+    pub source: CheckSource,
+}
+
+/// 检查的来源。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckSource {
+    /// Agent 在它的会话里报告的（不可信，仅作参考）。
+    #[default]
+    Agent,
+    /// 引擎在宿主上直接执行的（可信）。
+    Engine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

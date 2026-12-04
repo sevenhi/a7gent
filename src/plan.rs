@@ -12,14 +12,51 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub enum Gate {
     /// 必须提交指定种类的产物。
     ArtifactRequired { kind: String },
-    /// 指定的检查必须通过（`passed == true`）。
-    CommandCheck { check_id: String },
+    /// 指定的检查必须通过。
+    ///
+    /// 默认要求 **Engine 来源**：Agent 自报的检查不能单独成立（P0-2）。
+    CommandCheck {
+        check_id: String,
+        /// 是否接受 Agent 报告的检查。默认 `EngineOnly`。
+        #[serde(default)]
+        trust: CheckTrust,
+    },
     /// 同一 check_id 必须"修复前失败、修复后通过"。
     ReproductionChanged { check_id: String },
     /// 必须有一份指定角色给出 Pass 的评审。
     AgentReview { reviewer_role: String },
     /// 必须由人确认。永远不能自动通过。
     HumanApproval,
+}
+
+/// 检查的可信度要求。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckTrust {
+    /// 只认引擎执行的检查（默认）。
+    #[default]
+    EngineOnly,
+    /// 也接受 Agent 报告的检查。
+    Any,
+}
+
+/// 由**引擎**执行的检查规范。
+///
+/// 模板声明"要跑什么"（稳定的 `check_id` + 命令），引擎负责执行并落证。
+/// Agent 不再承担验证职责——这解决了 `check_id` 与命令文本对不上的问题。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CheckSpec {
+    /// 稳定标识，模板的 `Gate::CommandCheck` 用它引用。
+    pub check_id: String,
+    /// 实际执行的命令。
+    pub command: String,
+    /// 超时秒数。
+    #[serde(default = "default_check_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_check_timeout() -> u64 {
+    600
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -31,6 +68,9 @@ pub struct TaskSpec {
     pub depends_on: Vec<TaskId>,
     pub gates: Vec<Gate>,
     pub max_attempts: u32,
+    /// 引擎要执行的检查。门禁通过 `check_id` 引用它们。
+    #[serde(default)]
+    pub checks: Vec<CheckSpec>,
 }
 
 impl TaskSpec {
@@ -43,6 +83,7 @@ impl TaskSpec {
             depends_on: Vec::new(),
             gates: Vec::new(),
             max_attempts: 1,
+            checks: Vec::new(),
         }
     }
 
@@ -53,6 +94,20 @@ impl TaskSpec {
 
     pub fn gate(mut self, gate: Gate) -> Self {
         self.gates.push(gate);
+        self
+    }
+
+    /// 声明一个由引擎执行的检查，并自动加上对应的门禁。
+    pub fn check(mut self, check_id: &str, command: &str) -> Self {
+        self.checks.push(CheckSpec {
+            check_id: check_id.to_string(),
+            command: command.to_string(),
+            timeout_secs: default_check_timeout(),
+        });
+        self.gates.push(Gate::CommandCheck {
+            check_id: check_id.to_string(),
+            trust: CheckTrust::EngineOnly,
+        });
         self
     }
 }

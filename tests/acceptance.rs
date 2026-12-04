@@ -10,6 +10,19 @@ use a7gent::store::Store;
 use a7gent::workflow;
 use std::path::Path;
 
+/// 一个必然能通过 `cargo test` 的最小项目，供需要 EngineOnly 检查的测试使用。
+fn minimal_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname=\"t\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+    dir
+}
+
 fn new_run(store: &mut Store, plan: &Plan) -> RunId {
     let run = RunId::new();
     store.create_run(run, plan, RunState::Draft).unwrap();
@@ -23,7 +36,7 @@ fn demo_for(plan: &Plan) -> ScriptedExecutor {
         for gate in &task.gates {
             out = match gate {
                 Gate::ArtifactRequired { kind } => out.artifact(kind),
-                Gate::CommandCheck { check_id } => out.check(check_id, CheckPhase::After, true),
+                Gate::CommandCheck { check_id, .. } => out.check(check_id, CheckPhase::After, true),
                 Gate::ReproductionChanged { check_id } => out
                     .check(check_id, CheckPhase::Before, false)
                     .check(check_id, CheckPhase::After, true),
@@ -264,8 +277,12 @@ fn ac8_success_is_traceable_to_evidence() {
     let mut store = Store::open_in_memory().unwrap();
     let run = new_run(&mut store, &plan);
     let mut exec = demo_for(&plan);
+    // 模板要求引擎自己跑检查（EngineOnly），必须给一个明确的工作目录。
+    let ws = minimal_workspace();
     let reports = {
-        let mut engine = Engine::new(&mut store, run).unwrap();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
         engine.approve_plan().unwrap();
         drive(&mut engine, &mut exec, 64).unwrap()
     };
@@ -291,7 +308,7 @@ fn ac8_success_is_traceable_to_evidence() {
                     "任务 {} 缺少产物 {kind}",
                     task.title
                 ),
-                Gate::CommandCheck { check_id } => assert!(
+                Gate::CommandCheck { check_id, .. } => assert!(
                     evidence
                         .checks
                         .iter()
@@ -511,6 +528,7 @@ fn retry_cannot_hide_current_failure_behind_old_pass() {
     let mut t = TaskSpec::new("flaky", "dev", Access::Write)
         .gate(Gate::CommandCheck {
             check_id: "c".into(),
+            trust: a7gent::plan::CheckTrust::EngineOnly,
         })
         .gate(Gate::ArtifactRequired {
             kind: "diff".into(),
@@ -652,6 +670,7 @@ fn command_check_verifies_exit_code() {
 
     let task = TaskSpec::new("a", "dev", Access::Write).gate(Gate::CommandCheck {
         check_id: "c".into(),
+        trust: a7gent::plan::CheckTrust::EngineOnly,
     });
     let plan = Plan {
         objective: "o".into(),
@@ -672,6 +691,7 @@ fn command_check_verifies_exit_code() {
         exit_code: Some(1),
         output_ref: None,
         attempt: 0,
+        source: a7gent::domain::CheckSource::Agent,
     });
 
     let mut exec = ScriptedExecutor::new().with("a", forged);
