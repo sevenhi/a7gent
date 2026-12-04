@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>a7gent</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <div class="brand">a7gent</div>
+      <div class="run-meta">
+        <span id="workflow" class="muted"></span>
+        <span id="run-state" class="state">—</span>
+      </div>
+      <div class="actions">
+        <button id="btn-pause" type="button">暂停</button>
+        <button id="btn-resume" type="button">继续</button>
+        <button id="btn-cancel" type="button" class="danger">取消</button>
+        <button id="btn-accept" type="button">验收</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="tasks">
+        <h2>任务</h2>
+        <ul id="task-list"></ul>
+      </aside>
+
+      <section class="timeline">
+        <h2 id="timeline-title">过程</h2>
+        <ol id="events"></ol>
+      </section>
+    </main>
+
+    <footer class="pending" id="pending" hidden>
+      <span id="pending-text"></span>
+      <button id="btn-approve" type="button" class="primary">放行</button>
+    </footer>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

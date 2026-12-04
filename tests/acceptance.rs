@@ -1037,3 +1037,34 @@ fn c4_panicking_task_does_not_kill_others() {
         Some(TaskState::Failed)
     );
 }
+
+/// 崩溃恢复：只改任务不改 Run 会留下"Run 还在跑但任务全失败"的不一致。
+/// 恢复后 Run 必须一并收敛。
+#[test]
+fn recovery_also_settles_run_state() {
+    let plan = workflow::investigation("x");
+    let mut store = Store::open_in_memory().unwrap();
+    let run = new_run(&mut store, &plan);
+    let task = plan.tasks[0].id;
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine
+            .set_task_state_stub(task, TaskState::Running)
+            .unwrap();
+        engine.set_run_state_stub(RunState::Running).unwrap();
+    }
+    // 模拟重启
+    {
+        let _engine = Engine::new(&mut store, run).unwrap();
+    }
+    assert_eq!(
+        store.task_state(run, task).unwrap(),
+        Some(TaskState::Failed)
+    );
+    assert_ne!(
+        store.run_state(run).unwrap(),
+        Some(RunState::Running),
+        "恢复后 Run 不应还停在 running"
+    );
+}

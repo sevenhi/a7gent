@@ -6,6 +6,7 @@
 //! 安全默认：只监听 `127.0.0.1`。
 
 use crate::domain::{RunId, TaskState};
+use crate::engine::Engine;
 use crate::store::{Store, StoreError};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -16,6 +17,9 @@ use std::sync::Arc;
 pub struct ServerConfig {
     pub bind: String,
     pub db_path: PathBuf,
+    /// 非回环地址上是否允许写操作（会驱动真实 Agent 执行命令）。
+    /// 默认 false：只有显式开启才能远程下发操作。
+    pub allow_remote_writes: bool,
 }
 
 impl Default for ServerConfig {
@@ -23,6 +27,7 @@ impl Default for ServerConfig {
         Self {
             bind: "127.0.0.1:7777".to_string(),
             db_path: PathBuf::from("a7gent.db"),
+            allow_remote_writes: false,
         }
     }
 }
@@ -31,18 +36,28 @@ impl Default for ServerConfig {
 pub fn serve(config: ServerConfig, shutdown: Arc<AtomicBool>) -> std::io::Result<()> {
     let listener = TcpListener::bind(&config.bind)?;
     listener.set_nonblocking(true)?;
-    println!("a7gent 事件流: http://{}/health", config.bind);
 
-    let db = Arc::new(config.db_path);
+    let host = config.bind.rsplit_once(':').map(|(h, _)| h).unwrap_or("");
+    let bind_is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    if !bind_is_loopback && !config.allow_remote_writes {
+        println!("注意: 监听非回环地址 {host}，写操作已禁用（加 --allow-remote-writes 开启）");
+    }
+    println!("a7gent UI: http://{}/", config.bind);
+
+    let ctx = Arc::new(ServerCtx {
+        db_path: config.db_path,
+        allow_remote_writes: config.allow_remote_writes,
+        bind_is_loopback,
+    });
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
         match listener.accept() {
             Ok((stream, _peer)) => {
-                let db = db.clone();
+                let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = handle(stream, &db) {
+                    if let Err(e) = handle(stream, &ctx) {
                         eprintln!("请求处理失败: {e}");
                     }
                 });
@@ -56,51 +71,265 @@ pub fn serve(config: ServerConfig, shutdown: Arc<AtomicBool>) -> std::io::Result
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, db: &PathBuf) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
-    // 读完请求头，避免客户端等待。
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
-            break;
-        }
-    }
+/// 一次请求解析后的结果。
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    body: String,
+}
 
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    if method != "GET" {
-        return respond(&mut stream, 405, "text/plain", "method not allowed");
+impl Request {
+    fn param(&self, key: &str) -> Option<&str> {
+        self.query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
     }
+}
 
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (target, ""),
+/// 服务运行期的共享上下文。
+pub struct ServerCtx {
+    pub db_path: PathBuf,
+    /// 是否允许非回环地址上的写操作。
+    pub allow_remote_writes: bool,
+    /// bind 是否为回环地址。
+    pub bind_is_loopback: bool,
+}
+
+impl ServerCtx {
+    /// 写操作是否被允许。
+    fn writes_allowed(&self) -> bool {
+        self.bind_is_loopback || self.allow_remote_writes
+    }
+}
+
+fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
+    let request = match read_request(&mut stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(e) => return respond(&mut stream, 400, "text/plain", &format!("bad request: {e}")),
     };
 
-    match path {
-        "/health" => respond_json(
+    // CORS 预检：浏览器调试时跨端口访问会先发 OPTIONS。
+    if request.method == "OPTIONS" {
+        return respond_cors_preflight(&mut stream);
+    }
+
+    let path = request.path.as_str();
+    match (request.method.as_str(), path) {
+        ("GET", "/health") => respond_json(
             &mut stream,
             serde_json::json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }),
         ),
-        "/runs" => list_runs(&mut stream, db),
-        p if p.starts_with("/runs/") && p.ends_with("/snapshot") => {
+        ("GET", "/") | ("GET", "/index.html") => respond(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            include_str!("../web/index.html"),
+        ),
+        ("GET", "/app.js") => respond(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            include_str!("../web/app.js"),
+        ),
+        ("GET", "/style.css") => respond(
+            &mut stream,
+            200,
+            "text/css; charset=utf-8",
+            include_str!("../web/style.css"),
+        ),
+        ("GET", "/runs") => list_runs(&mut stream, &ctx.db_path),
+        ("POST", p) if p.starts_with("/runs/") => write_action(&mut stream, ctx, &request, p),
+        ("GET", p) if p.starts_with("/runs/") && p.ends_with("/snapshot") => {
             let id = p.trim_start_matches("/runs/").trim_end_matches("/snapshot");
-            snapshot(&mut stream, db, id)
+            snapshot(&mut stream, &ctx.db_path, id)
         }
-        p if p.starts_with("/runs/") && p.ends_with("/events") => {
+        ("GET", p) if p.starts_with("/runs/") && p.ends_with("/events") => {
             let id = p.trim_start_matches("/runs/").trim_end_matches("/events");
-            let after = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("after="))
+            let after = request
+                .param("after")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            stream_events(&mut stream, db, id, after)
+            stream_events(&mut stream, &ctx.db_path, id, after)
+        }
+        (_, p) if p.starts_with("/runs/") => {
+            respond(&mut stream, 405, "text/plain", "method not allowed")
         }
         _ => respond(&mut stream, 404, "text/plain", "not found"),
     }
+}
+
+/// 读取完整请求（含 body）。必须读完 body，否则客户端会一直等。
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(None);
+    }
+
+    let (method, target) = {
+        let mut parts = request_line.split_whitespace();
+        (
+            parts.next().unwrap_or("").to_string(),
+            parts.next().unwrap_or("/").to_string(),
+        )
+    };
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            content_length = v.trim().parse().unwrap_or(0);
+        }
+    }
+
+    let mut body = String::new();
+    if content_length > 0 {
+        let mut buf = vec![0u8; content_length];
+        use std::io::Read;
+        reader.read_exact(&mut buf)?;
+        body = String::from_utf8_lossy(&buf).into_owned();
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+
+    Ok(Some(Request {
+        method,
+        path,
+        query,
+        body,
+    }))
+}
+
+fn respond_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(
+        b"HTTP/1.1 204 No Content\r\n\
+          Access-Control-Allow-Origin: *\r\n\
+          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+          Access-Control-Allow-Headers: Content-Type\r\n\
+          Access-Control-Max-Age: 600\r\n\
+          Content-Length: 0\r\n\
+          Connection: close\r\n\r\n",
+    )?;
+    stream.flush()
+}
+
+/// 处理 POST /runs/{id}/{action}。
+fn write_action(
+    stream: &mut TcpStream,
+    ctx: &ServerCtx,
+    request: &Request,
+    path: &str,
+) -> std::io::Result<()> {
+    if !ctx.writes_allowed() {
+        return respond_json_status(
+            stream,
+            403,
+            serde_json::json!({
+                "ok": false,
+                "error": "写操作已禁用：服务监听在非回环地址，需显式加 --allow-remote-writes"
+            }),
+        );
+    }
+
+    let rest = path.trim_start_matches("/runs/");
+    let Some((raw_id, action)) = rest.rsplit_once('/') else {
+        return respond(stream, 404, "text/plain", "unknown action");
+    };
+    let run_id: RunId = match raw_id.parse() {
+        Ok(id) => id,
+        Err(_) => return respond(stream, 400, "text/plain", "invalid run id"),
+    };
+
+    let body: serde_json::Value = if request.body.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(&request.body) {
+            Ok(v) => v,
+            Err(_) => return respond(stream, 400, "text/plain", "invalid json body"),
+        }
+    };
+
+    let store = match open(&ctx.db_path) {
+        Ok(s) => s,
+        Err(e) => return respond(stream, 500, "text/plain", &e.to_string()),
+    };
+    let mut store = store;
+
+    // 引擎只用于操作；不存在则 404。
+    let engine = match Engine::new(&mut store, run_id) {
+        Ok(e) => e,
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("不存在") { 404 } else { 409 };
+            return respond_json_status(
+                stream,
+                code,
+                serde_json::json!({ "ok": false, "error": msg }),
+            );
+        }
+    };
+    let mut engine = engine;
+
+    let result: Result<(), String> = match action {
+        "approve" => {
+            let Some(task) = body
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .and_then(|v| v.parse().ok())
+            else {
+                return respond(stream, 400, "text/plain", "task_id required");
+            };
+            engine.approve(task).map_err(|e| e.to_string())
+        }
+        "accept" => engine.accept().map_err(|e| e.to_string()),
+        "cancel" => {
+            let reason = body
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("用户在 UI 取消");
+            engine.cancel(reason).map_err(|e| e.to_string())
+        }
+        "pause" => engine.pause().map_err(|e| e.to_string()),
+        "resume" => engine.resume().map_err(|e| e.to_string()),
+        _ => return respond(stream, 404, "text/plain", "unknown action"),
+    };
+
+    match result {
+        Ok(()) => {
+            // 回传操作后的真实状态，便于调用方确认写操作生效。
+            let state = engine.run_state().ok().flatten();
+            respond_json_status(
+                stream,
+                200,
+                serde_json::json!({ "ok": true, "state": state }),
+            )
+        }
+        Err(e) => respond_json_status(stream, 409, serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+/// 超过阈值的内联内容替换为占位，避免事件流被大 payload 拖慢。
+const DETAIL_LIMIT: usize = 4096;
+
+fn slim(detail: &serde_json::Value) -> serde_json::Value {
+    let text = detail.to_string();
+    if text.len() <= DETAIL_LIMIT {
+        return detail.clone();
+    }
+    serde_json::json!({
+        "truncated": true,
+        "size": text.len(),
+        "preview": text.chars().take(512).collect::<String>(),
+    })
 }
 
 fn open(db: &PathBuf) -> Result<Store, StoreError> {
@@ -164,6 +393,27 @@ fn snapshot(stream: &mut TcpStream, db: &PathBuf, raw_id: &str) -> std::io::Resu
     let events = store.events(run_id).unwrap_or_default();
     let last_seq = events.last().map(|e| e.sequence).unwrap_or(0);
 
+    // 首屏补空白：只带活动事件（不含状态机迁移），最多 50 条。
+    let recent: Vec<serde_json::Value> = events
+        .iter()
+        .filter(|e| e.kind == "task.activity")
+        .rev()
+        .take(50)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|e| {
+            serde_json::json!({
+                "sequence": e.sequence,
+                "task_id": e.task_id.map(|t| t.to_string()),
+                "ts_millis": e.ts_millis,
+                "activity": e.payload.get("activity"),
+                "summary": e.payload.get("summary"),
+                "detail": slim(&e.payload.get("detail").cloned().unwrap_or(serde_json::Value::Null)),
+            })
+        })
+        .collect();
+
     respond_json(
         stream,
         serde_json::json!({
@@ -173,6 +423,7 @@ fn snapshot(stream: &mut TcpStream, db: &PathBuf, raw_id: &str) -> std::io::Resu
             "workflow_version": plan.workflow_version,
             "state": store.run_state(run_id).ok().flatten(),
             "tasks": tasks,
+            "recent_events": recent,
             "last_sequence": last_seq,
         }),
     )
@@ -212,12 +463,19 @@ fn stream_events(
             .cloned()
             .collect();
         for event in pending {
+            // detail 过大时瘦身：完整内容可按 sequence 单取，避免单条 SSE 几十 KB。
+            let mut payload = event.payload.clone();
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(detail) = obj.get("detail").cloned() {
+                    obj.insert("detail".into(), slim(&detail));
+                }
+            }
             let payload = serde_json::json!({
                 "sequence": event.sequence,
                 "kind": event.kind,
                 "task_id": event.task_id.map(|t| t.to_string()),
                 "actor": event.actor,
-                "payload": event.payload,
+                "payload": payload,
                 "ts_millis": event.ts_millis,
             });
             write!(stream, "id: {}\ndata: {}\n\n", event.sequence, payload)?;
@@ -258,6 +516,19 @@ fn stream_events(
     Ok(())
 }
 
+fn respond_json_status(
+    stream: &mut TcpStream,
+    status: u16,
+    body: serde_json::Value,
+) -> std::io::Result<()> {
+    respond(
+        stream,
+        status,
+        "application/json",
+        &serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string()),
+    )
+}
+
 fn respond_json(stream: &mut TcpStream, body: serde_json::Value) -> std::io::Result<()> {
     respond(
         stream,
@@ -277,7 +548,10 @@ fn respond(
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        204 => "No Content",
+        403 => "Forbidden",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         _ => "Internal Server Error",
     };
     write!(
@@ -290,4 +564,33 @@ fn respond(
         body.len()
     )?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod slim_tests {
+    use super::*;
+
+    /// U7：小 detail 原样保留，大 detail 被替换为占位。
+    #[test]
+    fn small_detail_passes_through() {
+        let small = serde_json::json!({ "command": "ls" });
+        assert_eq!(slim(&small), small);
+    }
+
+    #[test]
+    fn large_detail_is_truncated_with_size() {
+        let big = serde_json::json!({ "output": "x".repeat(10_000) });
+        let s = slim(&big);
+        assert_eq!(s["truncated"], true);
+        assert!(s["size"].as_u64().unwrap() > DETAIL_LIMIT as u64);
+        assert!(
+            s["preview"].as_str().unwrap().chars().count() <= 512,
+            "预览应被限制长度"
+        );
+        assert!(
+            s.to_string().len() < DETAIL_LIMIT,
+            "瘦身后必须显著变小: {}",
+            s.to_string().len()
+        );
+    }
 }

@@ -113,7 +113,7 @@ fn print_tasks(store: &Store, plan: &a7gent::plan::Plan, run: RunId) {
 fn usage() -> ExitCode {
     eprintln!("用法:");
     eprintln!("  a7gent run <template> \"<objective>\" [选项]");
-    eprintln!("  a7gent serve [--bind <addr>] [--db <path>]");
+    eprintln!("  a7gent serve [--bind <addr>] [--db <path>] [--allow-remote-writes]");
     eprintln!();
     eprintln!("run 选项:");
     eprintln!("  --approve            自动放行人工门禁并验收");
@@ -144,9 +144,11 @@ fn main() -> ExitCode {
             .cloned()
             .unwrap_or_else(|| "a7gent.db".to_string());
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let allow_remote_writes = args.iter().any(|a| a == "--allow-remote-writes");
         let config = a7gent::server::ServerConfig {
             bind,
             db_path: std::path::PathBuf::from(db),
+            allow_remote_writes,
         };
         println!("按 Ctrl-C 停止");
         return match a7gent::server::serve(config, shutdown) {

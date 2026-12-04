@@ -24,6 +24,7 @@ fn start_server(db: &std::path::Path) -> (u16, Arc<AtomicBool>) {
     let config = ServerConfig {
         bind: format!("127.0.0.1:{port}"),
         db_path: db.to_path_buf(),
+        allow_remote_writes: false,
     };
     let flag = shutdown.clone();
     std::thread::spawn(move || {
@@ -69,6 +70,43 @@ fn http_get(port: u16, path: &str) -> (u16, String) {
         reader.read_exact(&mut body).unwrap();
     }
     (code, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status).unwrap();
+    let code = status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut buf = vec![0u8; content_length];
+    use std::io::Read;
+    if content_length > 0 {
+        reader.read_exact(&mut buf).unwrap();
+    }
+    (code, String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn seed_run(db: &std::path::Path) -> RunId {
@@ -262,6 +300,264 @@ fn f5_snapshot_reports_pending_human_gate() {
         .find(|t| t["title"] == "用户验收")
         .unwrap();
     assert_eq!(accept["state"], "awaiting_input");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+// ---------- v0.4 UI/API 验收 ----------
+
+/// U1：GET / 返回 HTML，含 app.js 引用。
+#[test]
+fn u1_index_serves_html() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    seed_run(&db);
+    let (port, shutdown) = start_server(&db);
+
+    let (code, body) = http_get(port, "/");
+    assert_eq!(code, 200);
+    assert!(body.contains("app.js"), "HTML 应引用 app.js");
+    assert!(body.contains("a7gent"));
+
+    for asset in ["/app.js", "/style.css"] {
+        let (code, body) = http_get(port, asset);
+        assert_eq!(code, 200, "{asset} 应可获取");
+        assert!(!body.is_empty());
+    }
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// U2：snapshot 含 recent_events，首屏不必等 SSE。
+#[test]
+fn u2_snapshot_includes_recent_events() {
+    use a7gent::executor::TaskOutcome;
+    use a7gent::runtime::{Activity, ProcessEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let plan = workflow::investigation("看现状");
+    let mut store = Store::open(&db).unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let awaiting = {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        // 带上过程事件，模拟真实执行器。
+        let with_events = |kind: &str| {
+            let mut o: TaskOutcome = outcome().artifact(kind);
+            o.process_events = vec![
+                ProcessEvent::new(1, Activity::Reading, "阅读 src/lib.rs"),
+                ProcessEvent::new(2, Activity::RunningCommand, "运行命令: cargo test"),
+            ];
+            o
+        };
+        let mut exec = ScriptedExecutor::new()
+            .with("调查现状", with_events("investigation_report"))
+            .with("汇总结论", with_events("conclusion"));
+        drive(&mut engine, &mut exec, 8).unwrap();
+        engine.awaiting_tasks().unwrap()
+    };
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        for id in awaiting {
+            engine.approve(id).unwrap();
+        }
+        engine.accept().unwrap();
+    }
+
+    let (port, shutdown) = start_server(&db);
+
+    let (code, body) = http_get(port, &format!("/runs/{run}/snapshot"));
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let recent = v["recent_events"]
+        .as_array()
+        .expect("recent_events 必须是数组");
+    assert!(!recent.is_empty(), "首屏应有活动事件");
+    // 只带活动事件，不放状态机迁移
+    for e in recent {
+        assert!(e.get("activity").is_some(), "recent_events 应是活动事件");
+    }
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// U3：POST /approve 能放行人工门禁，状态随之更新。
+#[test]
+fn u3_approve_advances_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let plan = workflow::bug_fix("x");
+    let mut store = Store::open(&db).unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let awaiting = {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let mut exec = ScriptedExecutor::new()
+            .with(
+                "复现问题",
+                outcome().check("repro", CheckPhase::Before, false).check(
+                    "repro",
+                    CheckPhase::After,
+                    true,
+                ),
+            )
+            .with("定位根因", outcome().artifact("root_cause"))
+            .with(
+                "实施修复",
+                outcome()
+                    .artifact("diff")
+                    .check("repro", CheckPhase::After, true),
+            )
+            .with(
+                "同场景复验",
+                outcome()
+                    .artifact("verification")
+                    .check("tests", CheckPhase::After, true),
+            )
+            .with(
+                "独立审查",
+                outcome().review("reviewer", a7gent::domain::Verdict::Pass),
+            );
+        drive(&mut engine, &mut exec, 16).unwrap();
+        engine.awaiting_tasks().unwrap()
+    };
+    assert_eq!(awaiting.len(), 1, "应停在一个人工门禁");
+
+    let (port, shutdown) = start_server(&db);
+    let body = format!(r#"{{"task_id":"{}"}}"#, awaiting[0]);
+    let (code, resp) = http_post(port, &format!("/runs/{run}/approve"), &body);
+    assert_eq!(code, 200, "{resp}");
+
+    let (code, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert_eq!(v["state"], "reviewing", "放行后应进入待验收");
+
+    // 再验收
+    let (code, _) = http_post(port, &format!("/runs/{run}/accept"), "{}");
+    assert_eq!(code, 200);
+    let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert_eq!(v["state"], "accepted");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// U4：POST /cancel 后 Run=cancelled，且没有 Running 残留。
+#[test]
+fn u4_cancel_ends_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let plan = workflow::investigation("x");
+    let mut store = Store::open(&db).unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let mut exec = ScriptedExecutor::new()
+            .with("调查现状", outcome().artifact("investigation_report"))
+            .with("汇总结论", outcome().artifact("conclusion"));
+        drive(&mut engine, &mut exec, 8).unwrap();
+    }
+
+    let (port, shutdown) = start_server(&db);
+    let (code, resp) = http_post(
+        port,
+        &format!("/runs/{run}/cancel"),
+        r#"{"reason":"测试取消"}"#,
+    );
+    assert_eq!(code, 200, "{resp}");
+
+    let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert_eq!(v["state"], "cancelled");
+    for t in v["tasks"].as_array().unwrap() {
+        assert_ne!(t["state"], "running", "取消后不应有 Running: {t}");
+    }
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// U5：非法状态的操作返回 409，且不改变状态。
+#[test]
+fn u5_invalid_operation_returns_409() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let run = seed_run(&db); // 已完成
+    let (port, shutdown) = start_server(&db);
+
+    let (code, resp) = http_post(port, &format!("/runs/{run}/pause"), "{}");
+    assert_eq!(code, 409, "已结束的运行不能暂停: {resp}");
+
+    let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert_eq!(v["state"], "accepted", "失败的操作不得改变状态");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// U6：非回环 bind 且未显式允许时，写端点 403。
+#[test]
+fn u6_remote_bind_blocks_writes_by_default() {
+    // 直接用 0.0.0.0 绑定不方便测，改为构造非回环的 ctx 语义：
+    // 用 allow_remote_writes=false + 非回环 bind 启动（端口仍可连到本机）。
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let run = seed_run(&db);
+
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = shutdown.clone();
+    let db2 = db.clone();
+    std::thread::spawn(move || {
+        let _ = serve(
+            ServerConfig {
+                bind: format!("0.0.0.0:{port}"),
+                db_path: db2,
+                allow_remote_writes: false,
+            },
+            flag,
+        );
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (code, body) = http_post(port, &format!("/runs/{run}/pause"), "{}");
+    assert_eq!(code, 403, "非回环默认应拒绝写操作: {body}");
+    assert!(body.contains("allow-remote-writes"), "{body}");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// U5b：CORS 预检返回 204 与允许的方法。
+#[test]
+fn u5b_cors_preflight_is_handled() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    seed_run(&db);
+    let (port, shutdown) = start_server(&db);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(
+            b"OPTIONS /runs/x/pause HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:5173\r\n\r\n",
+        )
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status).unwrap();
+    assert!(status.contains("204"), "{status}");
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 }

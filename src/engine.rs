@@ -85,6 +85,7 @@ impl<'a> Engine<'a> {
             .filter(|(_, s)| *s == TaskState::Running)
             .map(|(id, _)| id)
             .collect();
+        let recovered = !stale.is_empty();
         for id in stale {
             store.set_task_state_raw(run_id, id, TaskState::Failed)?;
             store.append_event(
@@ -95,6 +96,29 @@ impl<'a> Engine<'a> {
                 serde_json::json!({ "reason": "进程重启时任务仍在 Running，结果未知" }),
                 now_millis(),
             )?;
+        }
+
+        // 只改任务不改 Run 会留下"Run 还在跑但任务全失败"的不一致状态。
+        // 恢复后必须把 Run 一并收敛，否则 UI/订阅方会看到永远 running 的运行。
+        if recovered {
+            let run_state = store.run_state(run_id)?.unwrap_or(RunState::Draft);
+            if matches!(
+                run_state,
+                RunState::Running | RunState::Ready | RunState::Blocked
+            ) {
+                store.transition_run_atomic(
+                    run_id,
+                    RunState::Failed,
+                    "core",
+                    "run.state_changed",
+                    serde_json::json!({
+                        "from": run_state,
+                        "to": RunState::Failed,
+                        "reason": "崩溃恢复：存在结果未知的任务",
+                    }),
+                    now_millis(),
+                )?;
+            }
         }
 
         Ok(Self {
@@ -1177,5 +1201,65 @@ mod tests {
             .err()
             .expect("cycle must be rejected");
         assert!(matches!(err, EngineError::InvalidPlan(_)));
+    }
+}
+
+#[cfg(test)]
+mod late_result_probe {
+    use super::*;
+    use crate::domain::{RunState, TaskId, TaskState};
+    use crate::store::Store;
+
+    /// **已知缺陷记录（P0）**：迟到的执行结果会覆盖重试后的新状态。
+    ///
+    /// 这是 LoopForge 用 lease+generation+attempt 三重栅栏防住的场景，
+    /// 我们目前没有这层保护。本测试**断言当前错误行为**，因此默认 ignore；
+    /// 修复后应把断言反过来并去掉 ignore。
+    ///
+    /// 实测：attempt=1 的迟到失败把 `Succeeded` 覆盖成 `Failed`。
+    #[test]
+    #[ignore = "已知缺陷：缺少 generation/attempt 栅栏，见 docs/ANALYSIS-loopforge-codexhost.md P0"]
+    fn late_result_overwrites_completed_task() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = crate::workflow::investigation("x");
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task: TaskId = plan.tasks[0].id;
+
+        // attempt 1 开始执行（真实场景里这是一个慢任务）
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+        let attempt1 = store.bump_attempts(run, task).unwrap();
+
+        // 引擎判定超时 → 重试：先回 Pending，再跑，再成功
+        store
+            .set_task_state_raw(run, task, TaskState::Pending)
+            .unwrap();
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+        let attempt2 = store.bump_attempts(run, task).unwrap();
+        store
+            .set_task_state_raw(run, task, TaskState::Succeeded)
+            .unwrap();
+
+        let completed = store.task_state(run, task).unwrap();
+
+        // attempt 1 的执行器结果现在才回来，并且是失败
+        // 引擎没有任何栅栏阻止这次写入：
+        store
+            .set_task_state_raw(run, task, TaskState::Failed)
+            .unwrap();
+        let after = store.task_state(run, task).unwrap();
+
+        eprintln!("attempt1={attempt1} attempt2={attempt2}");
+        eprintln!("迟到写入前={completed:?}，写入后={after:?}");
+
+        assert_eq!(
+            after,
+            Some(TaskState::Succeeded),
+            "缺陷：迟到的失败结果覆盖了已完成的任务状态"
+        );
     }
 }
