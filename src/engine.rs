@@ -1935,7 +1935,7 @@ mod check_source_tests {
     use super::*;
     use crate::domain::{Access, CheckPhase, CheckSource, RunState, TaskState};
     use crate::executor::{outcome, ScriptedExecutor};
-    use crate::plan::{Gate, Plan, TaskSpec};
+    use crate::plan::{CheckTrust, Gate, Plan, TaskSpec};
     use crate::store::Store;
 
     fn plan_with(command: &str, trust: CheckTrust) -> Plan {
@@ -2063,7 +2063,7 @@ mod streaming_tests {
     use crate::executor::{
         CancelToken, ExecError, Executor, ExecutorFactory, TaskOutcome, UpstreamInput,
     };
-    use crate::plan::{CheckTrust, Gate, Plan, TaskSpec};
+    use crate::plan::{Gate, Plan, TaskSpec};
     use crate::store::Store;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -2072,7 +2072,6 @@ mod streaming_tests {
     /// 慢执行器：每 10ms 检查一次取消信号，被取消就返回。
     struct SlowCancelable {
         cancelled_observed: Arc<AtomicBool>,
-        work: Duration,
         slow_work: Duration,
     }
 
@@ -2113,7 +2112,6 @@ mod streaming_tests {
                 cancelled_observed: self.cancelled.clone(),
                 // 只有 "slow" 真的慢；其余任务立即完成，
                 // 这样测的是"返工触发取消"，而不是被 root 的耗时干扰。
-                work: Duration::from_millis(0),
                 slow_work: self.work,
             })
         }
