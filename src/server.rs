@@ -6,7 +6,6 @@
 //! 安全默认：只监听 `127.0.0.1`。
 
 use crate::domain::{RunId, TaskState};
-use crate::engine::Engine;
 use crate::store::{Store, StoreError};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -264,23 +263,12 @@ fn write_action(
     };
     let mut store = store;
 
-    // 引擎只用于操作；不存在则 404。
-    // 写操作（approve/pause/cancel）不触发引擎检查，因此不需要 workspace。
-    let engine = match Engine::new(&mut store, run_id) {
-        Ok(e) => e,
-        Err(e) => {
-            let msg = e.to_string();
-            let code = if msg.contains("不存在") { 404 } else { 409 };
-            return respond_json_status(
-                stream,
-                code,
-                serde_json::json!({ "ok": false, "error": msg }),
-            );
-        }
-    };
-    let mut engine = engine;
-
-    let result: Result<(), String> = match action {
+    // 控制面：直接操作 Store，不构造 Engine。
+    //
+    // 这是 M3 的关键——`Engine` 需要 workspace / 执行上下文，
+    // 而 pause/cancel/approve 是用户在 UI 触发控制操作，不该依赖执行面。
+    // 之前的做法会因"任务正在跑"而拿不到执行权，导致控制操作全部失败。
+    let result: Result<(), crate::control::ControlError> = match action {
         "approve" => {
             let Some(task) = body
                 .get("task_id")
@@ -289,32 +277,51 @@ fn write_action(
             else {
                 return respond(stream, 400, "text/plain", "task_id required");
             };
-            engine.approve(task).map_err(|e| e.to_string())
+            let by = body
+                .get("approved_by")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ui");
+            let reason = body.get("reason").and_then(|v| v.as_str());
+            crate::control::approve(&mut store, run_id, task, by, reason)
         }
-        "accept" => engine.accept().map_err(|e| e.to_string()),
+        "accept" => crate::control::accept(&mut store, run_id),
         "cancel" => {
             let reason = body
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("用户在 UI 取消");
-            engine.cancel(reason).map_err(|e| e.to_string())
+            crate::control::cancel(&mut store, run_id, reason)
         }
-        "pause" => engine.pause().map_err(|e| e.to_string()),
-        "resume" => engine.resume().map_err(|e| e.to_string()),
+        "pause" => crate::control::pause(&mut store, run_id),
+        "resume" => crate::control::resume(&mut store, run_id),
         _ => return respond(stream, 404, "text/plain", "unknown action"),
     };
 
     match result {
         Ok(()) => {
             // 回传操作后的真实状态，便于调用方确认写操作生效。
-            let state = engine.run_state().ok().flatten();
+            let state = store.run_state(run_id).ok().flatten();
             respond_json_status(
                 stream,
                 200,
                 serde_json::json!({ "ok": true, "state": state }),
             )
         }
-        Err(e) => respond_json_status(stream, 409, serde_json::json!({ "ok": false, "error": e })),
+        Err(crate::control::ControlError::NotFound(msg)) => respond_json_status(
+            stream,
+            404,
+            serde_json::json!({ "ok": false, "error": msg }),
+        ),
+        Err(crate::control::ControlError::NotAllowed(msg)) => respond_json_status(
+            stream,
+            409,
+            serde_json::json!({ "ok": false, "error": msg }),
+        ),
+        Err(e) => respond_json_status(
+            stream,
+            500,
+            serde_json::json!({ "ok": false, "error": e.to_string() }),
+        ),
     }
 }
 

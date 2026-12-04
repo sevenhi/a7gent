@@ -580,3 +580,56 @@ fn u5b_cors_preflight_is_handled() {
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+// ---------- M3：控制面与执行面分离 ----------
+
+/// M3 核心：任务正在执行时，控制操作仍应成功（不再抢执行锁）。
+#[test]
+fn m3_pause_succeeds_while_task_is_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let plan = workflow::investigation("x");
+    let mut store = Store::open(&db).unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let task = plan.tasks[0].id;
+
+    // 模拟"执行者正在跑这个任务"：用引 provolone 公开接口到达 Running。
+    // 先批准计划 → Ready/Running，再把任务置为 Running。
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        engine
+            .set_task_state_stub(task, a7gent::domain::TaskState::Running)
+            .unwrap();
+        engine.set_run_state_stub(RunState::Running).unwrap();
+    }
+
+    let (port, shutdown) = start_server(&db);
+    let (code, body) = http_post(port, &format!("/runs/{run}/pause"), "{}");
+    assert_eq!(code, 200, "任务运行中 pause 必须成功，实际: {body}");
+
+    let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert_eq!(v["state"], "paused");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 控制面拒绝非法状态时返回 409，且不改变状态。
+#[test]
+fn m3_control_rejects_invalid_state_with_409() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let run = seed_run(&db); // 已 accepted
+    let (port, shutdown) = start_server(&db);
+
+    let (code, body) = http_post(port, &format!("/runs/{run}/resume"), "{}");
+    assert_eq!(code, 409, "{body}");
+
+    let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert_eq!(v["state"], "accepted");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
