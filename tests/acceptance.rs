@@ -324,7 +324,11 @@ fn ac8_success_is_traceable_to_evidence() {
                     task.title
                 ),
                 Gate::HumanApproval => {
-                    assert!(evidence.human_approved, "任务 {} 缺少人工放行", task.title)
+                    assert!(
+                        evidence.human_approved.is_some(),
+                        "任务 {} 缺少人工放行",
+                        task.title
+                    )
                 }
             }
         }
@@ -449,7 +453,7 @@ fn executor_cannot_forge_human_approval() {
     );
     let evidence = store.evidence(run, plan.tasks[0].id).unwrap();
     assert!(
-        !evidence.human_approved,
+        evidence.human_approved.is_none(),
         "人工放行必须由 Core 的 approve() 写入"
     );
 }
@@ -667,6 +671,7 @@ fn command_check_verifies_exit_code() {
         passed: true,
         exit_code: Some(1),
         output_ref: None,
+        attempt: 0,
     });
 
     let mut exec = ScriptedExecutor::new().with("a", forged);
@@ -720,6 +725,7 @@ fn downstream_receives_upstream_artifacts() {
                 task_id: task.id,
                 kind: "report".into(),
                 reference: format!("saw {inherited} bytes from upstream"),
+                attempt: 0,
             });
             Ok(out)
         }

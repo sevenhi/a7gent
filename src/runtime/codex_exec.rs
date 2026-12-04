@@ -164,6 +164,7 @@ impl CodexExecExecutor {
                     passed: code == Some(0),
                     exit_code: code,
                     output_ref: Some(String::from_utf8_lossy(&out.stdout).into_owned()),
+                    attempt: 0,
                 }
             }
             Err(e) => CheckResult {
@@ -172,6 +173,7 @@ impl CodexExecExecutor {
                 passed: false,
                 exit_code: None,
                 output_ref: Some(e.to_string()),
+                attempt: 0,
             },
         }
     }
@@ -295,6 +297,7 @@ impl Executor for CodexExecExecutor {
                 passed: false,
                 exit_code: failed[0].exit_code,
                 output_ref: Some(failed[0].command.clone()),
+                attempt: 0,
             });
         }
 
@@ -346,6 +349,7 @@ impl TaskOutcome {
             task_id,
             kind: kind.to_string(),
             reference: content.to_string(),
+            attempt: 0,
         });
         self
     }

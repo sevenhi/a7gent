@@ -25,7 +25,16 @@ impl std::fmt::Display for GateFailure {
 }
 
 /// 只有全部门禁通过才返回 Ok。
-pub fn evaluate(gates: &[Gate], evidence: &TaskEvidence) -> Result<(), Vec<GateFailure>> {
+/// 求值门禁。
+///
+/// `current_attempt` 是**本次执行**的代次：证据只在这一代内有效。
+/// 返工/重试后 attempt 变化，旧代的产物、检查、评审、人工放行全部失效
+/// （PLAN v3 §P0-1「证据按代隔离」）。
+pub fn evaluate(
+    gates: &[Gate],
+    evidence: &TaskEvidence,
+    current_attempt: u32,
+) -> Result<(), Vec<GateFailure>> {
     let mut failures = Vec::new();
 
     for gate in gates {
@@ -33,6 +42,7 @@ pub fn evaluate(gates: &[Gate], evidence: &TaskEvidence) -> Result<(), Vec<GateF
             Gate::ArtifactRequired { kind } => evidence
                 .artifacts
                 .iter()
+                .filter(|a| a.attempt == current_attempt)
                 .find(|a| &a.kind == kind)
                 .map(|_| ())
                 .ok_or_else(|| GateFailure::new(format!("artifact:{kind}"), "缺少必需产物")),
@@ -61,16 +71,21 @@ pub fn evaluate(gates: &[Gate], evidence: &TaskEvidence) -> Result<(), Vec<GateF
             }
             Gate::ReproductionChanged { check_id } => {
                 // 同样取最新一条，避免历史记录掩盖本次结果。
-                let before = evidence
-                    .checks
-                    .iter()
-                    .rev()
-                    .find(|c| &c.check_id == check_id && c.phase == CheckPhase::Before);
-                let after = evidence
-                    .checks
-                    .iter()
-                    .rev()
-                    .find(|c| &c.check_id == check_id && c.phase == CheckPhase::After);
+                // Before 允许来自**当前或更早**的执行代：
+                //   - 同代：本任务内先证失败、再证通过（现有模板的用法）
+                //   - 跨代：复现任务在前、复验任务在后
+                // After 必须是**当前代**，否则等于拿旧结果冒充本次验证。
+                // 更严格的跨代归属由 M2 的 `ReproductionLink` 承担。
+                let before = evidence.checks.iter().rev().find(|c| {
+                    &c.check_id == check_id
+                        && c.phase == CheckPhase::Before
+                        && c.attempt <= current_attempt
+                });
+                let after = evidence.checks.iter().rev().find(|c| {
+                    &c.check_id == check_id
+                        && c.phase == CheckPhase::After
+                        && c.attempt == current_attempt
+                });
                 match (before, after) {
                     (None, _) => Err(GateFailure::new(
                         format!("reproduction:{check_id}"),
@@ -94,14 +109,21 @@ pub fn evaluate(gates: &[Gate], evidence: &TaskEvidence) -> Result<(), Vec<GateF
             Gate::AgentReview { reviewer_role } => evidence
                 .reviews
                 .iter()
+                .filter(|r| r.attempt == current_attempt)
                 .find(|r| &r.reviewer_role == reviewer_role && r.verdict == Verdict::Pass)
                 .map(|_| ())
                 .ok_or_else(|| {
                     GateFailure::new(format!("review:{reviewer_role}"), "没有该角色的通过评审")
                 }),
             Gate::HumanApproval => {
-                if evidence.human_approved {
+                // 只认"当前这一次执行"的放行：返工后旧批准自动失效。
+                if evidence.approved_for(current_attempt) {
                     Ok(())
+                } else if evidence.human_approved.is_some() {
+                    Err(GateFailure::new(
+                        "human",
+                        "已有放行记录但属于更早的执行，需要重新确认",
+                    ))
                 } else {
                     Err(GateFailure::new("human", "等待用户确认"))
                 }
@@ -123,7 +145,7 @@ pub fn evaluate(gates: &[Gate], evidence: &TaskEvidence) -> Result<(), Vec<GateF
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Artifact, ArtifactId, CheckResult, Review, TaskId};
+    use crate::domain::{Artifact, ArtifactId, CheckResult, HumanApproval, Review, TaskId};
 
     fn artifact(kind: &str) -> Artifact {
         Artifact {
@@ -131,22 +153,29 @@ mod tests {
             task_id: TaskId::new(),
             kind: kind.into(),
             reference: "ref://x".into(),
+            attempt: 0,
         }
     }
 
-    fn check(id: &str, phase: CheckPhase, passed: bool) -> CheckResult {
+    fn check_at(id: &str, phase: CheckPhase, passed: bool, attempt: u32) -> CheckResult {
         CheckResult {
             check_id: id.into(),
             phase,
             passed,
             exit_code: Some(if passed { 0 } else { 1 }),
             output_ref: None,
+            attempt,
         }
+    }
+
+    /// 默认代次 0 的便捷构造。
+    fn check(id: &str, phase: CheckPhase, passed: bool) -> CheckResult {
+        check_at(id, phase, passed, 0)
     }
 
     #[test]
     fn no_gates_always_passes() {
-        assert!(evaluate(&[], &TaskEvidence::default()).is_ok());
+        assert!(evaluate(&[], &TaskEvidence::default(), 0).is_ok());
     }
 
     #[test]
@@ -154,7 +183,7 @@ mod tests {
         let gates = vec![Gate::ArtifactRequired {
             kind: "diff".into(),
         }];
-        let err = evaluate(&gates, &TaskEvidence::default()).unwrap_err();
+        let err = evaluate(&gates, &TaskEvidence::default(), 0).unwrap_err();
         assert_eq!(err[0].gate, "artifact:diff");
     }
 
@@ -165,7 +194,7 @@ mod tests {
         }];
         let mut e = TaskEvidence::default();
         e.artifacts.push(artifact("diff"));
-        assert!(evaluate(&gates, &e).is_ok());
+        assert!(evaluate(&gates, &e, 0).is_ok());
     }
 
     #[test]
@@ -175,7 +204,7 @@ mod tests {
         }];
         let mut e = TaskEvidence::default();
         e.checks.push(check("test", CheckPhase::After, false));
-        assert!(evaluate(&gates, &e).is_err());
+        assert!(evaluate(&gates, &e, 0).is_err());
     }
 
     #[test]
@@ -184,10 +213,13 @@ mod tests {
             check_id: "scroll".into(),
         }];
         let mut e = TaskEvidence::default();
-        // before 通过 → 说明根本没有复现出缺陷
-        e.checks.push(check("scroll", CheckPhase::Before, true));
-        e.checks.push(check("scroll", CheckPhase::After, true));
-        let err = evaluate(&gates, &e).unwrap_err();
+        // before 通过 → 说明根本没有复现出缺陷。
+        // before 来自更早的执行代（复现任务），after 来自当前代（复验任务）。
+        e.checks
+            .push(check_at("scroll", CheckPhase::Before, true, 1));
+        e.checks
+            .push(check_at("scroll", CheckPhase::After, true, 2));
+        let err = evaluate(&gates, &e, 2).unwrap_err();
         assert!(err[0].reason.contains("没有可复现的缺陷"), "{:?}", err);
     }
 
@@ -197,9 +229,28 @@ mod tests {
             check_id: "scroll".into(),
         }];
         let mut e = TaskEvidence::default();
-        e.checks.push(check("scroll", CheckPhase::Before, false));
-        e.checks.push(check("scroll", CheckPhase::After, true));
-        assert!(evaluate(&gates, &e).is_ok());
+        // 跨代：复现任务（代 1）失败，复验任务（代 2）通过。
+        e.checks
+            .push(check_at("scroll", CheckPhase::Before, false, 1));
+        e.checks
+            .push(check_at("scroll", CheckPhase::After, true, 2));
+        assert!(evaluate(&gates, &e, 2).is_ok());
+    }
+
+    /// 证据必须按代隔离：旧代的产物不能顶替当前代。
+    #[test]
+    fn evidence_from_older_attempt_does_not_satisfy_gate() {
+        let gates = vec![Gate::ArtifactRequired {
+            kind: "diff".into(),
+        }];
+        let mut e = TaskEvidence::default();
+        let mut old = artifact("diff");
+        old.attempt = 1;
+        e.artifacts.push(old);
+        // 当前是第 2 代：旧代产物不算
+        assert!(evaluate(&gates, &e, 2).is_err());
+        // 第 1 代时它算
+        assert!(evaluate(&gates, &e, 1).is_ok());
     }
 
     #[test]
@@ -212,26 +263,33 @@ mod tests {
             reviewer_role: "someone-else".into(),
             verdict: Verdict::Pass,
             summary: "ok".into(),
+            attempt: 0,
         });
-        assert!(evaluate(&gates, &e).is_err());
+        assert!(evaluate(&gates, &e, 0).is_err());
 
         e.reviews.push(Review {
             reviewer_role: "reviewer".into(),
             verdict: Verdict::Pass,
             summary: "ok".into(),
+            attempt: 0,
         });
-        assert!(evaluate(&gates, &e).is_ok());
+        assert!(evaluate(&gates, &e, 0).is_ok());
     }
 
     #[test]
     fn human_approval_is_never_implicit() {
         let gates = vec![Gate::HumanApproval];
-        assert!(evaluate(&gates, &TaskEvidence::default()).is_err());
+        assert!(evaluate(&gates, &TaskEvidence::default(), 0).is_err());
         let e = TaskEvidence {
-            human_approved: true,
+            human_approved: Some(HumanApproval {
+                attempt: 0,
+                approved_at_millis: 0,
+                approved_by: "test".into(),
+                reason: None,
+            }),
             ..Default::default()
         };
-        assert!(evaluate(&gates, &e).is_ok());
+        assert!(evaluate(&gates, &e, 0).is_ok());
     }
 
     #[test]
@@ -244,7 +302,7 @@ mod tests {
                 check_id: "test".into(),
             },
         ];
-        let err = evaluate(&gates, &TaskEvidence::default()).unwrap_err();
+        let err = evaluate(&gates, &TaskEvidence::default(), 0).unwrap_err();
         assert_eq!(err.len(), 2);
     }
 }

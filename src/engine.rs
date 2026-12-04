@@ -219,7 +219,9 @@ impl<'a> Engine<'a> {
             self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
             self.transition_task(id, TaskState::Running, "派发", &mut report)?;
             report.started.push(id);
-            jobs.push((id, task, upstream));
+            // 派发时分配执行代（M1）。
+            let exec_id = self.store.begin_execution(self.run_id, id)?;
+            jobs.push((id, task, upstream, exec_id));
         }
 
         // 每个任务一个线程；用信号量限制同时在跑的数量。
@@ -228,7 +230,7 @@ impl<'a> Engine<'a> {
         let (tx, rx) = mpsc::channel();
         let permits = std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1)));
 
-        for (id, task, upstream) in jobs {
+        for (id, task, upstream, exec_id) in jobs {
             let tx = tx.clone();
             let permits = permits.clone();
             let exec = factory.create();
@@ -261,27 +263,30 @@ impl<'a> Engine<'a> {
                         let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
                         *p += 1;
                     }
-                    let _ = tx.send((id, payload));
+                    let _ = tx.send((id, exec_id, payload));
                 })
                 .map_err(|e| EngineError::Store(format!("无法创建执行线程: {e}")))?;
         }
         drop(tx);
 
-        let mut results: std::collections::BTreeMap<TaskId, Result<_, String>> =
-            std::collections::BTreeMap::new();
-        for (id, payload) in rx {
-            results.insert(id, payload);
+        #[allow(clippy::type_complexity)]
+        let mut results: std::collections::BTreeMap<
+            TaskId,
+            (crate::domain::ExecutionId, Result<_, String>),
+        > = std::collections::BTreeMap::new();
+        for (id, exec_id, payload) in rx {
+            results.insert(id, (exec_id, payload));
         }
 
         // 串行落盘：按计划顺序处理，保证事件顺序确定。
         for task in self.plan.tasks.clone() {
-            let Some(payload) = results.remove(&task.id) else {
+            let Some((exec_id, payload)) = results.remove(&task.id) else {
                 continue;
             };
             match payload {
                 Ok((outcome, events)) => {
                     let mut merged = self.store.evidence(self.run_id, task.id)?;
-                    merged.merge_agent(&outcome.evidence);
+                    merged.merge_agent_at(&outcome.evidence, exec_id.attempt);
                     self.store.save_evidence(self.run_id, task.id, &merged)?;
 
                     for (_tid, ev) in &events {
@@ -309,15 +314,17 @@ impl<'a> Engine<'a> {
                         (self.clock)(),
                     )?;
 
-                    match gate::evaluate(&task.gates, &merged) {
+                    match gate::evaluate(&task.gates, &merged, exec_id.attempt) {
                         Ok(()) => {
-                            self.transition_task(
-                                task.id,
+                            // 走栅栏：若期间被接管/重试，这次成功会被拒绝。
+                            if self.commit_task(
+                                &exec_id,
                                 TaskState::Succeeded,
                                 "门禁通过",
                                 &mut report,
-                            )?;
-                            report.succeeded.push(task.id);
+                            )? {
+                                report.succeeded.push(task.id);
+                            }
                         }
                         Err(failures) => {
                             let only_human = failures.len() == 1 && failures[0].gate == "human";
@@ -397,6 +404,8 @@ impl<'a> Engine<'a> {
             self.transition_task(id, TaskState::Running, "派发", &mut report)?;
             report.started.push(id);
 
+            // 派发时分配执行代（M1）：后续提交必须携带它。
+            let exec_id = self.store.begin_execution(self.run_id, id)?;
             let upstream = self.upstream_inputs(&task)?;
             let outcome = match exec.execute_task(&task, &upstream, sink) {
                 Ok(o) => o,
@@ -407,10 +416,10 @@ impl<'a> Engine<'a> {
                 }
             };
 
-            // 证据先落盘，再求值门禁：崩溃后不会出现"成功但无证据"。
+            // 证据先落盘（按代归属），再求值门禁：崩溃后不会出现"成功但无证据"。
             // 只合并 Agent 证据；`human_approved` 只由 Core 的 approve() 写入。
             let mut merged = self.store.evidence(self.run_id, id)?;
-            merged.merge_agent(&outcome.evidence);
+            merged.merge_agent_at(&outcome.evidence, exec_id.attempt);
             self.store.save_evidence(self.run_id, id, &merged)?;
 
             for ev in &outcome.process_events {
@@ -437,10 +446,12 @@ impl<'a> Engine<'a> {
                 (self.clock)(),
             )?;
 
-            match gate::evaluate(&task.gates, &merged) {
+            match gate::evaluate(&task.gates, &merged, exec_id.attempt) {
                 Ok(()) => {
-                    self.transition_task(id, TaskState::Succeeded, "门禁通过", &mut report)?;
-                    report.succeeded.push(id);
+                    if self.commit_task(&exec_id, TaskState::Succeeded, "门禁通过", &mut report)?
+                    {
+                        report.succeeded.push(id);
+                    }
                 }
                 Err(failures) => {
                     let needs_human = failures.iter().any(|f| f.gate == "human");
@@ -625,6 +636,12 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// 仅供测试：访问内部 store（构造栅栏场景用）。
+    #[doc(hidden)]
+    pub fn store_mut(&mut self) -> &mut crate::store::Store {
+        self.store
+    }
+
     /// 仅供测试：把任务直接置为某个状态，用于构造"执行中"的场景。
     #[doc(hidden)]
     pub fn set_task_state_stub(
@@ -668,17 +685,45 @@ impl<'a> Engine<'a> {
     }
 
     /// 放行一个人工门禁任务，并继续推进。
+    ///
+    /// 放行绑定**当前执行代**（`attempt`）：返工后旧批准自动失效，
+    /// 必须重新确认（PLAN v3 §P0-1）。
     pub fn approve(&mut self, task_id: TaskId) -> Result<(), EngineError> {
+        self.approve_with_source(task_id, "cli", None)
+    }
+
+    /// 同上，可指定放行来源与理由（UI / API 用）。
+    pub fn approve_with_source(
+        &mut self,
+        task_id: TaskId,
+        approved_by: &str,
+        reason: Option<&str>,
+    ) -> Result<(), EngineError> {
         let state = self.store.task_state(self.run_id, task_id)?;
         if state != Some(TaskState::AwaitingInput) {
             return Err(EngineError::Store(format!(
                 "任务 {task_id} 不在等待确认状态（当前 {state:?}）"
             )));
         }
-        self.store.approve_human(self.run_id, task_id)?;
+        let runtime = self
+            .store
+            .task_runtime(self.run_id, task_id)?
+            .ok_or_else(|| EngineError::Store(format!("任务 {task_id} 不存在")))?;
+
+        self.store.approve_human(
+            self.run_id,
+            task_id,
+            crate::domain::HumanApproval {
+                attempt: runtime.attempt,
+                approved_at_millis: (self.clock)(),
+                approved_by: approved_by.to_string(),
+                reason: reason.map(|s| s.to_string()),
+            },
+        )?;
+
         let evidence = self.store.evidence(self.run_id, task_id)?;
         let task = self.plan.task(task_id).expect("task exists").clone();
-        gate::evaluate(&task.gates, &evidence)
+        gate::evaluate(&task.gates, &evidence, runtime.attempt)
             .map_err(|f| EngineError::Store(format!("确认后门禁仍未通过: {f:?}")))?;
 
         let mut report = StepReport {
@@ -829,6 +874,54 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// 有执行上下文时的状态迁移：走栅栏（`commit_execution`）。
+    ///
+    /// 这是 M1 的接线点。与 `transition_task` 的区别是它校验
+    /// `(generation, attempt)`，迟到的结果会被拒绝而不是覆盖状态。
+    fn commit_task(
+        &mut self,
+        exec: &crate::domain::ExecutionId,
+        next: TaskState,
+        reason: &str,
+        _report: &mut StepReport,
+    ) -> Result<bool, EngineError> {
+        let current = self
+            .store
+            .task_state(self.run_id, exec.task_id)?
+            .unwrap_or(TaskState::Pending);
+        if current == next {
+            return Ok(true);
+        }
+        if !current.can_transition_to(next) {
+            return Err(EngineError::Store(format!(
+                "非法状态迁移 {}: {current:?} -> {next:?}",
+                exec.task_id
+            )));
+        }
+        let outcome = self.store.commit_execution(
+            exec,
+            next,
+            &crate::domain::AgentEvidence::default(),
+            "core",
+            "task.state_changed",
+            serde_json::json!({
+                "from": current,
+                "to": next,
+                "reason": reason,
+                "attempt": exec.attempt,
+            }),
+            (self.clock)(),
+        )?;
+        match outcome {
+            crate::domain::CommitOutcome::Committed => Ok(true),
+            crate::domain::CommitOutcome::Rejected { reason } => {
+                // 迟到结果：不报错，但要让人看见（事件已由 store 写入）。
+                eprintln!("执行结果被栅栏拒绝: {reason}");
+                Ok(false)
+            }
+        }
+    }
+
     fn transition_task(
         &mut self,
         task_id: TaskId,
@@ -867,7 +960,13 @@ impl<'a> Engine<'a> {
         report: &mut StepReport,
     ) -> Result<(), EngineError> {
         let task = self.plan.task(task_id).expect("task exists").clone();
-        let attempts = self.store.bump_attempts(self.run_id, task_id)?;
+        // attempt 在**派发时**已由 `begin_execution` 递增（M1），
+        // 这里不能再加一次，否则会双重计数。
+        let attempts = self
+            .store
+            .task_runtime(self.run_id, task_id)?
+            .map(|r| r.attempt)
+            .unwrap_or(0);
 
         if attempts >= task.max_attempts {
             self.transition_task(
@@ -1237,60 +1336,95 @@ mod tests {
 #[cfg(test)]
 mod late_result_probe {
     use super::*;
-    use crate::domain::{RunState, TaskId, TaskState};
+    use crate::domain::{RunState, TaskState};
     use crate::store::Store;
 
-    /// **已知缺陷记录（P0）**：迟到的执行结果会覆盖重试后的新状态。
+    /// **M1 验收**：迟到的执行结果不得覆盖新的状态。
     ///
-    /// 这是 LoopForge 用 lease+generation+attempt 三重栅栏防住的场景，
-    /// 我们目前没有这层保护。本测试**断言当前错误行为**，因此默认 ignore；
-    /// 修复后应把断言反过来并去掉 ignore。
-    ///
-    /// 实测：attempt=1 的迟到失败把 `Succeeded` 覆盖成 `Failed`。
+    /// 场景：attempt=1 的慢任务结果迟到，此时任务已被重试并成功（attempt=2）。
+    /// 修复前实测会覆盖成 Failed；现在栅栏必须拒绝。
     #[test]
-    #[ignore = "已知缺陷：缺少 generation/attempt 栅栏，见 docs/ANALYSIS-loopforge-codexhost.md P0"]
-    fn late_result_overwrites_completed_task() {
+    fn late_result_is_rejected_by_fence() {
         let mut store = Store::open_in_memory().unwrap();
         let plan = crate::workflow::investigation("x");
         let run = RunId::new();
         store.create_run(run, &plan, RunState::Draft).unwrap();
-        let task: TaskId = plan.tasks[0].id;
+        let task = plan.tasks[0].id;
 
-        // attempt 1 开始执行（真实场景里这是一个慢任务）
+        // attempt 1：派发（begin_execution 会递增到 1）
         store
             .transition_task_atomic_stub(run, task, TaskState::Running)
             .unwrap();
-        let attempt1 = store.bump_attempts(run, task).unwrap();
+        let exec1 = store.begin_execution(run, task).unwrap();
+        assert_eq!(exec1.attempt, 1);
 
-        // 引擎判定超时 → 重试：先回 Pending，再跑，再成功
+        // 引擎判定超时 → 回到 Pending，重试
         store
-            .set_task_state_raw(run, task, TaskState::Pending)
+            .reset_task_atomic(
+                run,
+                task,
+                TaskState::Pending,
+                "core",
+                "task.retry_reset",
+                serde_json::json!({}),
+                0,
+            )
             .unwrap();
         store
             .transition_task_atomic_stub(run, task, TaskState::Running)
             .unwrap();
-        let attempt2 = store.bump_attempts(run, task).unwrap();
-        store
-            .set_task_state_raw(run, task, TaskState::Succeeded)
+        let exec2 = store.begin_execution(run, task).unwrap();
+        assert_eq!(exec2.attempt, 2);
+
+        // attempt 2 成功提交
+        let outcome = store
+            .commit_execution(
+                &exec2,
+                TaskState::Succeeded,
+                &crate::domain::AgentEvidence::default(),
+                "core",
+                "task.state_changed",
+                serde_json::json!({}),
+                0,
+            )
             .unwrap();
-
-        let completed = store.task_state(run, task).unwrap();
-
-        // attempt 1 的执行器结果现在才回来，并且是失败
-        // 引擎没有任何栅栏阻止这次写入：
-        store
-            .set_task_state_raw(run, task, TaskState::Failed)
-            .unwrap();
-        let after = store.task_state(run, task).unwrap();
-
-        eprintln!("attempt1={attempt1} attempt2={attempt2}");
-        eprintln!("迟到写入前={completed:?}，写入后={after:?}");
-
+        assert!(outcome.is_committed(), "{outcome:?}");
         assert_eq!(
-            after,
-            Some(TaskState::Succeeded),
-            "缺陷：迟到的失败结果覆盖了已完成的任务状态"
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Succeeded)
         );
+
+        // attempt 1 的结果迟到：必须被拒绝
+        let late = store
+            .commit_execution(
+                &exec1,
+                TaskState::Failed,
+                &crate::domain::AgentEvidence::default(),
+                "core",
+                "task.state_changed",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        assert!(
+            matches!(late, crate::domain::CommitOutcome::Rejected { .. }),
+            "迟到的 attempt=1 结果必须被拒绝，实际 {late:?}"
+        );
+
+        // 状态未被覆盖
+        assert_eq!(
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Succeeded),
+            "迟到结果不得覆盖已完成状态"
+        );
+
+        // 拒绝必须可观测
+        let rejected = store
+            .events(run)
+            .unwrap()
+            .into_iter()
+            .any(|e| e.kind == "execution.rejected");
+        assert!(rejected, "被拒绝的提交必须留下事件");
     }
 }
 
@@ -1359,5 +1493,262 @@ mod recovery_safety_probe {
             .iter()
             .any(|e| e.kind == "task.recovered_as_failed");
         assert!(has_event, "恢复动作必须留下事件");
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::domain::{AgentEvidence, CommitOutcome, RunState, TaskState};
+    use crate::store::Store;
+
+    fn setup() -> (Store, RunId, TaskId) {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = crate::workflow::investigation("x");
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+        (store, run, task)
+    }
+
+    fn commit(
+        store: &mut Store,
+        exec: &crate::domain::ExecutionId,
+        next: TaskState,
+    ) -> CommitOutcome {
+        store
+            .commit_execution(
+                exec,
+                next,
+                &AgentEvidence::default(),
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap()
+    }
+
+    /// 栅栏：同一 attempt 只能提交一次（终态后不可再改）。
+    #[test]
+    fn second_commit_on_same_attempt_is_rejected() {
+        let (mut store, run, task) = setup();
+        let exec = store.begin_execution(run, task).unwrap();
+        assert!(commit(&mut store, &exec, TaskState::Succeeded).is_committed());
+        let again = commit(&mut store, &exec, TaskState::Failed);
+        assert!(matches!(again, CommitOutcome::Rejected { .. }), "{again:?}");
+    }
+
+    /// 栅栏：generation 不匹配时拒绝（接管后旧 worker 的结果作废）。
+    #[test]
+    fn mismatched_generation_is_rejected() {
+        let (mut store, run, task) = setup();
+        let mut exec = store.begin_execution(run, task).unwrap();
+        exec.generation = 99; // 模拟"被接管后仍持有旧代"
+        let out = commit(&mut store, &exec, TaskState::Succeeded);
+        assert!(matches!(out, CommitOutcome::Rejected { .. }), "{out:?}");
+    }
+
+    /// 栅栏：任务不在 Running/AwaitingInput 时拒绝。
+    #[test]
+    fn commit_on_pending_task_is_rejected() {
+        let (mut store, run, task) = setup();
+        let exec = store.begin_execution(run, task).unwrap();
+        store
+            .reset_task_atomic(
+                run,
+                task,
+                TaskState::Pending,
+                "core",
+                "reset",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        let out = commit(&mut store, &exec, TaskState::Succeeded);
+        assert!(matches!(out, CommitOutcome::Rejected { .. }), "{out:?}");
+    }
+
+    /// 证据按代归属：新提交的证据只对当前代有效。
+    #[test]
+    fn evidence_is_tagged_with_attempt() {
+        let (mut store, run, task) = setup();
+        let exec = store.begin_execution(run, task).unwrap();
+        let mut ev = AgentEvidence::default();
+        ev.artifacts.push(crate::domain::Artifact {
+            id: crate::domain::ArtifactId::new(),
+            task_id: task,
+            kind: "diff".into(),
+            reference: "r".into(),
+            attempt: 0, // 执行器不知道代次，由 Core 赋值
+        });
+        store
+            .commit_execution(
+                &exec,
+                TaskState::Succeeded,
+                &ev,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+
+        let saved = store.evidence(run, task).unwrap();
+        assert_eq!(saved.artifacts.len(), 1);
+        assert_eq!(
+            saved.artifacts[0].attempt, exec.attempt,
+            "证据必须被打上当前执行代"
+        );
+    }
+
+    /// 人工放行绑定代次：返工后旧批准失效。
+    #[test]
+    fn human_approval_is_attempt_scoped() {
+        use crate::domain::HumanApproval;
+        let e = crate::domain::TaskEvidence {
+            human_approved: Some(HumanApproval {
+                attempt: 1,
+                approved_at_millis: 0,
+                approved_by: "test".into(),
+                reason: None,
+            }),
+            ..Default::default()
+        };
+        assert!(e.approved_for(1));
+        assert!(!e.approved_for(2), "返工后旧批准必须失效");
+    }
+}
+
+#[cfg(test)]
+mod fence_through_engine {
+    use super::*;
+    use crate::domain::{Access, RunState, TaskState};
+    use crate::executor::ScriptedExecutor;
+    use crate::plan::{Gate, Plan, TaskSpec};
+    use crate::store::Store;
+
+    fn plan_one() -> Plan {
+        Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![
+                TaskSpec::new("t", "dev", Access::Read).gate(Gate::ArtifactRequired {
+                    kind: "diff".into(),
+                }),
+            ],
+            max_parallel: 1,
+        }
+    }
+
+    /// 到期派发一次，返回 ExecutionId（通过 engine 内部 store）。
+    fn dispatch(engine: &mut Engine<'_>, run: RunId, task: TaskId) -> crate::domain::ExecutionId {
+        let store = engine.store_mut();
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Ready)
+            .unwrap();
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+        store.begin_execution(run, task).unwrap()
+    }
+
+    /// 关键验收：过期执行代的提交被引擎拒绝，且状态不被覆盖。
+    #[test]
+    fn engine_commit_respects_fence() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = plan_one();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+
+        let exec1 = dispatch(&mut engine, run, task);
+
+        // 模拟"期间被重试"：回 Pending，再派发一次
+        engine
+            .store_mut()
+            .reset_task_atomic(
+                run,
+                task,
+                TaskState::Pending,
+                "core",
+                "reset",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        let _exec2 = dispatch(&mut engine, run, task);
+
+        // exec1 已过期：提交必须被拒
+        let mut report = engine.empty_report();
+        let accepted = engine
+            .commit_task(&exec1, TaskState::Succeeded, "迟到的成功", &mut report)
+            .unwrap();
+        assert!(!accepted, "过期执行代的提交必须被引擎拒绝");
+        assert_ne!(
+            engine.store_mut().task_state(run, task).unwrap(),
+            Some(TaskState::Succeeded)
+        );
+
+        let rejected = engine
+            .store_mut()
+            .events(run)
+            .unwrap()
+            .into_iter()
+            .any(|e| e.kind == "execution.rejected");
+        assert!(rejected, "被拒绝的提交必须写事件");
+    }
+
+    /// 正常路径：代次匹配时提交成功。
+    #[test]
+    fn engine_commit_succeeds_on_matching_execution() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = plan_one();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let exec = dispatch(&mut engine, run, task);
+
+        let mut report = engine.empty_report();
+        let ok = engine
+            .commit_task(&exec, TaskState::Succeeded, "门禁通过", &mut report)
+            .unwrap();
+        assert!(ok);
+        assert_eq!(
+            engine.store_mut().task_state(run, task).unwrap(),
+            Some(TaskState::Succeeded)
+        );
+    }
+
+    /// 真实 `step` 链路走栅栏后仍能正常完成。
+    #[test]
+    fn step_pipeline_uses_fence() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = plan_one();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let mut exec =
+            ScriptedExecutor::new().with("t", crate::executor::outcome().artifact("diff"));
+        let report = engine.step(&mut exec).unwrap();
+        assert_eq!(report.succeeded.len(), 1, "{report:?}");
+        assert_eq!(
+            engine.run_state().unwrap(),
+            Some(RunState::Reviewing),
+            "{:?}",
+            report.run_state
+        );
     }
 }

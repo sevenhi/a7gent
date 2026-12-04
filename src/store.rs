@@ -6,7 +6,8 @@
 //! - 证据（产物、检查、评审）与状态分开存，避免"状态成功但证据丢失"。
 
 use crate::domain::{
-    Artifact, CheckResult, EventId, Review, RunId, RunState, TaskEvidence, TaskId, TaskState,
+    Artifact, CheckResult, EventId, Review, RunId, RunState, TaskEvidence, TaskId, TaskRuntime,
+    TaskState,
 };
 use crate::plan::{Plan, TaskSpec};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -327,9 +328,14 @@ impl Store {
         self.save_evidence(run_id, task_id, &evidence)
     }
 
-    pub fn approve_human(&mut self, run_id: RunId, task_id: TaskId) -> StoreResult<()> {
+    pub fn approve_human(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        approval: crate::domain::HumanApproval,
+    ) -> StoreResult<()> {
         let mut evidence = self.evidence(run_id, task_id)?;
-        evidence.human_approved = true;
+        evidence.human_approved = Some(approval);
         self.save_evidence(run_id, task_id, &evidence)
     }
 
@@ -432,6 +438,175 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(event)
+    }
+
+    /// 任务当前的执行代与状态（栅栏读取用）。
+    pub fn task_runtime(&self, run_id: RunId, task_id: TaskId) -> StoreResult<Option<TaskRuntime>> {
+        let row: Option<(String, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT state, attempts, generation FROM tasks WHERE run_id = ?1 AND id = ?2",
+                params![run_id.to_string(), task_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((state, attempts, generation)) => Ok(Some(TaskRuntime {
+                state: from_json("tasks.state", &state)?,
+                attempt: attempts as u32,
+                generation: generation as u64,
+            })),
+        }
+    }
+
+    /// 派发时分配执行代：`attempt += 1`，并返回本次的 `ExecutionId`。
+    ///
+    /// **必须在派发时分配**，不是失败后递增——否则并发的两次执行无法区分。
+    pub fn begin_execution(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+    ) -> StoreResult<crate::domain::ExecutionId> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE tasks SET attempts = attempts + 1 WHERE run_id = ?1 AND id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+        )?;
+        let (attempt, generation): (i64, i64) = tx.query_row(
+            "SELECT attempts, generation FROM tasks WHERE run_id = ?1 AND id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.commit()?;
+        Ok(crate::domain::ExecutionId {
+            run_id,
+            task_id,
+            generation: generation as u64,
+            attempt: attempt as u32,
+        })
+    }
+
+    /// 提交一次执行的结果：**校验栅栏 → 写证据 → 写状态 → 写事件**，单事务。
+    ///
+    /// 这是任务状态变更的唯一生产入口（M1）。校验失败返回 `Rejected`
+    /// 并写一条 `execution.rejected` 事件——被拒绝必须可观测。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_execution(
+        &mut self,
+        exec: &crate::domain::ExecutionId,
+        next: TaskState,
+        evidence: &crate::domain::AgentEvidence,
+        actor: &str,
+        kind: &str,
+        payload: serde_json::Value,
+        ts_millis: i64,
+    ) -> StoreResult<crate::domain::CommitOutcome> {
+        let tx = self.conn.transaction()?;
+
+        // 1. 栅栏校验
+        let row: Option<(String, i64, i64)> = tx
+            .query_row(
+                "SELECT state, attempts, generation FROM tasks WHERE run_id = ?1 AND id = ?2",
+                params![exec.run_id.to_string(), exec.task_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((state_raw, attempts, generation)) = row else {
+            return Ok(crate::domain::CommitOutcome::Rejected {
+                reason: "task not found".into(),
+            });
+        };
+        let state: TaskState = from_json("tasks.state", &state_raw)?;
+        let reject = if generation as u64 != exec.generation {
+            Some(format!(
+                "generation 不匹配：当前 {generation}，提交 {}",
+                exec.generation
+            ))
+        } else if attempts as u32 != exec.attempt {
+            Some(format!(
+                "attempt 不匹配：当前 {attempts}，提交 {}",
+                exec.attempt
+            ))
+        } else if !matches!(state, TaskState::Running | TaskState::AwaitingInput) {
+            Some(format!("任务不在可提交状态：{state:?}"))
+        } else {
+            None
+        };
+
+        if let Some(reason) = reject {
+            // 被拒绝也要留痕，否则"结果丢了"无法排查。
+            let next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+                params![exec.run_id.to_string()],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO events
+                    (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'core', 'execution.rejected', ?6)",
+                params![
+                    exec.run_id.to_string(),
+                    next_seq,
+                    EventId::new().to_string(),
+                    ts_millis,
+                    exec.task_id.to_string(),
+                    serde_json::json!({
+                        "reason": reason,
+                        "submitted": { "generation": exec.generation, "attempt": exec.attempt },
+                        "current": { "generation": generation, "attempt": attempts, "state": state },
+                    })
+                    .to_string(),
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(crate::domain::CommitOutcome::Rejected { reason });
+        }
+
+        // 2. 写证据（按代归属）
+        let mut merged: crate::domain::TaskEvidence = {
+            let raw: String = tx.query_row(
+                "SELECT evidence FROM tasks WHERE run_id = ?1 AND id = ?2",
+                params![exec.run_id.to_string(), exec.task_id.to_string()],
+                |r| r.get(0),
+            )?;
+            from_json("tasks.evidence", &raw)?
+        };
+        merged.merge_agent_at(evidence, exec.attempt);
+        tx.execute(
+            "UPDATE tasks SET evidence = ?1, state = ?2 WHERE run_id = ?3 AND id = ?4",
+            params![
+                json(&merged),
+                json(&next),
+                exec.run_id.to_string(),
+                exec.task_id.to_string()
+            ],
+        )?;
+
+        // 3. 写事件
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+            params![exec.run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO events
+                (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                exec.run_id.to_string(),
+                next_seq,
+                EventId::new().to_string(),
+                ts_millis,
+                exec.task_id.to_string(),
+                actor,
+                kind,
+                payload.to_string(),
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(crate::domain::CommitOutcome::Committed)
     }
 
     /// 把任务从终态回退到 Pending 并**同时**写事件，单事务。
@@ -715,6 +890,7 @@ mod tests {
                     task_id: task,
                     kind: "report".into(),
                     reference: "ref://r".into(),
+                    attempt: 0,
                 },
             )
             .unwrap();
@@ -728,6 +904,7 @@ mod tests {
                     passed: true,
                     exit_code: Some(0),
                     output_ref: None,
+                    attempt: 0,
                 },
             )
             .unwrap();

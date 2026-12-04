@@ -192,6 +192,9 @@ pub struct CheckResult {
     pub passed: bool,
     pub exit_code: Option<i32>,
     pub output_ref: Option<String>,
+    /// 归属：哪一次执行产生的。
+    #[serde(default)]
+    pub attempt: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +209,9 @@ pub struct Review {
     pub reviewer_role: String,
     pub verdict: Verdict,
     pub summary: String,
+    /// 归属：哪一次执行产出的评审。
+    #[serde(default)]
+    pub attempt: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -215,6 +221,9 @@ pub struct Artifact {
     pub kind: String,
     /// 产物内容引用（路径或内容哈希）。v0.1 只保存引用，不内联大内容。
     pub reference: String,
+    /// 产出它的执行代。门禁只读当前的代（PLAN v3 §P0-1）。
+    #[serde(default)]
+    pub attempt: u32,
 }
 
 /// 执行器能提交的证据。**不含** `human_approved`：
@@ -227,6 +236,41 @@ pub struct AgentEvidence {
     pub reviews: Vec<Review>,
 }
 
+/// 一次执行的唯一令牌。**派发时**分配。
+///
+/// 栅栏比对 `(run_id, task_id, generation, attempt)` 全匹配才允许提交；
+/// 成功与失败一视同仁，没有豁免（PLAN v3 §P0-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionId {
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    /// Run 的代际：接管 / 重做时递增。
+    pub generation: u64,
+    /// 该任务的第几次执行：派发时 +1。
+    pub attempt: u32,
+}
+
+/// 任务的运行时状态快照（栅栏读取用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskRuntime {
+    pub state: TaskState,
+    pub attempt: u32,
+    pub generation: u64,
+}
+
+/// 提交结果。被拒绝不是错误，是可观测的正常分支。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Committed,
+    Rejected { reason: String },
+}
+
+impl CommitOutcome {
+    pub fn is_committed(&self) -> bool {
+        matches!(self, CommitOutcome::Committed)
+    }
+}
+
 /// 门禁求值使用的完整证据 = Agent 证据 + Core 记录的人工放行。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -234,7 +278,30 @@ pub struct TaskEvidence {
     pub artifacts: Vec<Artifact>,
     pub checks: Vec<CheckResult>,
     pub reviews: Vec<Review>,
-    pub human_approved: bool,
+    /// 人工放行记录。`None` 表示尚未放行。
+    /// 带 attempt 使其只对"被批准的那次执行"有效——返工后自动失效。
+    #[serde(default)]
+    pub human_approved: Option<HumanApproval>,
+}
+
+/// 人工放行的记录。相比裸 `bool`，它能回答"批准的是哪一次"。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HumanApproval {
+    /// 批准的是哪一次执行的产出。
+    pub attempt: u32,
+    pub approved_at_millis: i64,
+    /// 来源：cli / ui / api。
+    pub approved_by: String,
+    pub reason: Option<String>,
+}
+
+impl TaskEvidence {
+    /// 当前代是否已被人工放行。
+    pub fn approved_for(&self, attempt: u32) -> bool {
+        self.human_approved
+            .as_ref()
+            .is_some_and(|a| a.attempt == attempt)
+    }
 }
 
 impl TaskEvidence {
@@ -243,6 +310,25 @@ impl TaskEvidence {
         self.artifacts.extend(agent.artifacts.iter().cloned());
         self.checks.extend(agent.checks.iter().cloned());
         self.reviews.extend(agent.reviews.iter().cloned());
+    }
+
+    /// 按执行代合并 Agent 证据：所有条目打上本次 attempt。
+    pub fn merge_agent_at(&mut self, agent: &AgentEvidence, attempt: u32) {
+        for a in &agent.artifacts {
+            let mut a = a.clone();
+            a.attempt = attempt;
+            self.artifacts.push(a);
+        }
+        for c in &agent.checks {
+            let mut c = c.clone();
+            c.attempt = attempt;
+            self.checks.push(c);
+        }
+        for r in &agent.reviews {
+            let mut r = r.clone();
+            r.attempt = attempt;
+            self.reviews.push(r);
+        }
     }
 
     pub fn agent_view(&self) -> AgentEvidence {

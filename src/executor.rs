@@ -219,6 +219,8 @@ impl TaskOutcome {
             task_id: TaskId::new(),
             kind: kind.to_string(),
             reference: format!("ref://{kind}"),
+            // 由引擎在提交时按当前执行代统一赋值。
+            attempt: 0,
         });
         self
     }
@@ -230,6 +232,7 @@ impl TaskOutcome {
             passed,
             exit_code: Some(if passed { 0 } else { 1 }),
             output_ref: Some(format!("ref://check/{check_id}")),
+            attempt: 0,
         });
         self
     }
@@ -239,6 +242,7 @@ impl TaskOutcome {
             reviewer_role: role.to_string(),
             verdict,
             summary: format!("{role} said {verdict:?}"),
+            attempt: 0,
         });
         self
     }
