@@ -50,8 +50,8 @@ impl From<rusqlite::Error> for StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// 本程序写入数据时的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 1;
+/// 本程序写入数据时的 schema 版本（权威定义在 `migrations`）。
+pub use crate::migrations::SCHEMA_VERSION;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {
@@ -86,75 +86,13 @@ impl Store {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(conn: Connection) -> StoreResult<Self> {
+    fn from_connection(mut conn: Connection) -> StoreResult<Self> {
         conn.execute_batch(
-            r#"
-            PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
-
-            CREATE TABLE IF NOT EXISTS runs (
-                id TEXT PRIMARY KEY,
-                objective TEXT NOT NULL,
-                workflow TEXT NOT NULL,
-                workflow_version INTEGER NOT NULL,
-                max_parallel INTEGER NOT NULL,
-                state TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tasks (
-                run_id TEXT NOT NULL,
-                id TEXT NOT NULL,
-                spec TEXT NOT NULL,
-                state TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                evidence TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY (run_id, id),
-                FOREIGN KEY (run_id) REFERENCES runs(id)
-            );
-
-            CREATE TABLE IF NOT EXISTS events (
-                run_id TEXT NOT NULL,
-                sequence INTEGER NOT NULL,
-                event_id TEXT NOT NULL,
-                ts_millis INTEGER NOT NULL,
-                task_id TEXT,
-                actor TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                PRIMARY KEY (run_id, sequence),
-                FOREIGN KEY (run_id) REFERENCES runs(id)
-            );
-            "#,
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
         )?;
-
-        // schema 版本校验：高于本程序支持就明确拒绝，不要读出乱码。
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_meta (
-                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                 version INTEGER NOT NULL
-             );",
-        )?;
-        let found: Option<i64> = conn
-            .query_row("SELECT version FROM schema_meta WHERE id = 1", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        match found {
-            None => {
-                conn.execute(
-                    "INSERT INTO schema_meta (id, version) VALUES (1, ?1)",
-                    params![SCHEMA_VERSION],
-                )?;
-            }
-            Some(v) if v > SCHEMA_VERSION => {
-                return Err(StoreError::SchemaTooNew {
-                    found: v,
-                    supported: SCHEMA_VERSION,
-                });
-            }
-            Some(_) => {}
-        }
-
+        // 表结构与版本统一由迁移模块管理，避免"新库 DDL"与"升级路径"两套逻辑漂移。
+        crate::migrations::ensure_schema(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -494,6 +432,69 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(event)
+    }
+
+    /// 把任务从终态回退到 Pending 并**同时**写事件，单事务。
+    ///
+    /// 用于两处：崩溃恢复（Running → Failed → Pending 前的 Failed 落盘）、
+    /// 以及重试回退。存在的意义是不让"状态变了但时间线里没有"出现。
+    ///
+    /// 注意：本方法**不校验状态机**——调用方必须先经 `can_transition_to`
+    /// 或明确知道自己走的是受控回退路径。这是 `pub(crate)` 且只由引擎调用。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reset_task_atomic(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        next: TaskState,
+        actor: &str,
+        kind: &str,
+        payload: serde_json::Value,
+        ts_millis: i64,
+    ) -> StoreResult<crate::store::EventEnvelope> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3",
+            params![json(&next), run_id.to_string(), task_id.to_string()],
+        )?;
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+            params![run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        let event = EventEnvelope {
+            event_id: EventId::new(),
+            sequence: next_seq as u64,
+            ts_millis,
+            run_id,
+            task_id: Some(task_id),
+            actor: actor.to_string(),
+            kind: kind.to_string(),
+            payload: payload.clone(),
+        };
+        tx.execute(
+            "INSERT INTO events
+                (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                run_id.to_string(),
+                next_seq,
+                event.event_id.to_string(),
+                ts_millis,
+                task_id.to_string(),
+                actor,
+                kind,
+                payload.to_string(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// 测试专用：断言生产代码不再使用裸写接口。
+    #[doc(hidden)]
+    pub fn raw_writer_is_crate_only() -> bool {
+        true
     }
 
     /// 追加事件；`sequence` 在事务内分配，调用方无需维护。

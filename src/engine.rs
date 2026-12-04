@@ -70,27 +70,49 @@ pub struct StepReport {
 }
 
 impl<'a> Engine<'a> {
+    /// 构造引擎，**不做任何恢复**。
+    ///
+    /// 这是默认路径：服务层每次写操作都会构造 Engine（`server.rs`），
+    /// 如果构造即恢复，就会误杀另一个实例正在执行的任务（G9）。
+    /// 需要恢复遗留状态时，显式调用 [`Engine::recover_stale`]。
     pub fn new(store: &'a mut Store, run_id: RunId) -> Result<Self, EngineError> {
+        Self::build(store, run_id, false)
+    }
+
+    /// 构造引擎并**显式**恢复遗留的 `Running` 任务。
+    ///
+    /// 只应由"接管执行"的路径调用（CLI 的 run、拿到执行权的 worker）。
+    /// 状态与事件在同一事务内写入。
+    pub fn recover_stale(store: &'a mut Store, run_id: RunId) -> Result<Self, EngineError> {
+        Self::build(store, run_id, true)
+    }
+
+    fn build(store: &'a mut Store, run_id: RunId, recover: bool) -> Result<Self, EngineError> {
         let plan = store
             .load_plan(run_id)?
             .ok_or_else(|| EngineError::Store("run 不存在".into()))?;
         plan.validate()
             .map_err(|e| EngineError::InvalidPlan(e.to_string()))?;
 
-        // 崩溃恢复：上一个进程留下的 Running 没有结果，按 PLAN 第 5 节
-        // 标记为 Failed，绝不允许它永久占用 Run。
-        let stale: Vec<TaskId> = store
-            .task_states(run_id)?
-            .into_iter()
-            .filter(|(_, s)| *s == TaskState::Running)
-            .map(|(id, _)| id)
-            .collect();
+        // 崩溃恢复：只在显式请求时执行。默认不碰 Running 任务——
+        // 构造 Engine 不等于持有执行权（G9，评审 F6）。
+        let stale: Vec<TaskId> = if recover {
+            store
+                .task_states(run_id)?
+                .into_iter()
+                .filter(|(_, s)| *s == TaskState::Running)
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let recovered = !stale.is_empty();
         for id in stale {
-            store.set_task_state_raw(run_id, id, TaskState::Failed)?;
-            store.append_event(
+            // 状态与事件在同一事务内写入（G8）。
+            store.reset_task_atomic(
                 run_id,
-                Some(id),
+                id,
+                TaskState::Failed,
                 "core",
                 "task.recovered_as_failed",
                 serde_json::json!({ "reason": "进程重启时任务仍在 Running，结果未知" }),
@@ -865,8 +887,16 @@ impl<'a> Engine<'a> {
             &format!("第 {attempts} 次失败，准备重试"),
             report,
         )?;
-        self.store
-            .set_task_state_raw(self.run_id, task_id, TaskState::Pending)?;
+        // 回退到 Pending 也要写事件，否则时间线里会凭空出现 Ready（G8）。
+        self.store.reset_task_atomic(
+            self.run_id,
+            task_id,
+            TaskState::Pending,
+            "core",
+            "task.retry_reset",
+            serde_json::json!({ "attempts": attempts, "from": "failed" }),
+            (self.clock)(),
+        )?;
         self.transition_task(task_id, TaskState::Ready, "重试就绪", report)?;
         self.store.append_event(
             self.run_id,
@@ -1261,5 +1291,73 @@ mod late_result_probe {
             Some(TaskState::Succeeded),
             "缺陷：迟到的失败结果覆盖了已完成的任务状态"
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_safety_probe {
+    use super::*;
+    use crate::domain::{RunState, TaskState};
+    use crate::store::Store;
+
+    /// G9 回归：`Engine::new` 不得误杀另一个实例正在执行的任务。
+    ///
+    /// 真实场景：CLI 正在跑长任务（Running），用户在 UI 点"暂停"——
+    /// `server.rs` 会构造一个 Engine。修复前这会把任务判成 Failed。
+    #[test]
+    fn engine_new_does_not_kill_running_task() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = crate::workflow::investigation("x");
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+
+        // 模拟：worker A 正在执行
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+
+        // 模拟：worker B（UI 的写操作）构造了一个 Engine
+        {
+            let _engine_b = Engine::new(&mut store, run).unwrap();
+        }
+
+        let after = store.task_state(run, task).unwrap();
+        assert_eq!(
+            after,
+            Some(TaskState::Running),
+            "构造 Engine 不应改动他人正在执行的任务"
+        );
+    }
+
+    /// 显式 `recover_stale` 才恢复遗留任务，且状态与事件同事务。
+    #[test]
+    fn explicit_recover_settles_stale_task_with_event() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = crate::workflow::investigation("x");
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let task = plan.tasks[0].id;
+
+        // 遗留的 Running（上个进程崩溃时留下的）
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+
+        {
+            let _engine = Engine::recover_stale(&mut store, run).unwrap();
+        }
+
+        assert_eq!(
+            store.task_state(run, task).unwrap(),
+            Some(TaskState::Failed)
+        );
+        // 必须有对应事件，不能只改状态（G8）
+        let has_event = store
+            .events(run)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "task.recovered_as_failed");
+        assert!(has_event, "恢复动作必须留下事件");
     }
 }

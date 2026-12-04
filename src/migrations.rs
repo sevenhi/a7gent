@@ -1,0 +1,279 @@
+//! Schema 迁移。
+//!
+//! 设计要点：
+//! - 每个版本一个幂等函数，按序执行，执行过的记进 `schema_meta.version`。
+//! - 迁移在**单事务**内完成；失败整体回滚，不留半升级状态。
+//! - 新库也走同一条路径（从 0 开始跑全部迁移），避免"新库 DDL"与"迁移"两套逻辑漂移。
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::store::{StoreError, StoreResult};
+
+/// 当前代码期望的 schema 版本。
+pub const SCHEMA_VERSION: i64 = 2;
+
+pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_meta (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             version INTEGER NOT NULL
+         );",
+    )
+    .map_err(StoreError::Db)?;
+
+    let found: Option<i64> = conn
+        .query_row("SELECT version FROM schema_meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(StoreError::Db)?;
+
+    let current = found.unwrap_or(0);
+    if current > SCHEMA_VERSION {
+        return Err(StoreError::SchemaTooNew {
+            found: current,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if current == SCHEMA_VERSION {
+        return Ok(current);
+    }
+
+    // 逐个版本升级，每个版本一个事务。
+    for target in (current + 1)..=SCHEMA_VERSION {
+        let tx = conn.transaction().map_err(StoreError::Db)?;
+        migrate_to(&tx, target)?;
+        tx.execute(
+            "INSERT INTO schema_meta (id, version) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET version = excluded.version",
+            rusqlite::params![target],
+        )
+        .map_err(StoreError::Db)?;
+        tx.commit().map_err(StoreError::Db)?;
+    }
+    Ok(SCHEMA_VERSION)
+}
+
+/// 每个版本的迁移体。必须幂等：用 `IF NOT EXISTS` 或先查再加。
+fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()> {
+    match version {
+        1 => v1_initial(conn),
+        2 => v2_execution_identity(conn),
+        other => Err(StoreError::Corrupt {
+            field: "schema_meta.version",
+            raw: format!("未知的迁移版本 {other}"),
+        }),
+    }
+}
+
+/// v1：初始表结构。
+fn v1_initial(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS runs (
+            id TEXT PRIMARY KEY,
+            objective TEXT NOT NULL,
+            workflow TEXT NOT NULL,
+            workflow_version INTEGER NOT NULL,
+            max_parallel INTEGER NOT NULL,
+            state TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS tasks (
+            run_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            spec TEXT NOT NULL,
+            state TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            evidence TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (run_id, id),
+            FOREIGN KEY (run_id) REFERENCES runs(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS events (
+            run_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL,
+            event_id TEXT NOT NULL,
+            ts_millis INTEGER NOT NULL,
+            task_id TEXT,
+            actor TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (run_id, sequence),
+            FOREIGN KEY (run_id) REFERENCES runs(id)
+        );
+        "#,
+    )
+    .map_err(StoreError::Db)
+}
+
+/// v2：执行身份（M1 的栅栏依赖这两列）。
+///
+/// - `runs.generation`：Run 的代际。接管 / 重做时递增。
+/// - `tasks.generation`：任务所属代际，与 Run 的对应值同步。
+fn v2_execution_identity(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    // SQLite 的 ADD COLUMN 不支持 IF NOT EXISTS，先查表结构。
+    let has_run_gen = column_exists(conn, "runs", "generation")?;
+    if !has_run_gen {
+        conn.execute(
+            "ALTER TABLE runs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(StoreError::Db)?;
+    }
+    let has_task_gen = column_exists(conn, "tasks", "generation")?;
+    if !has_task_gen {
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(StoreError::Db)?;
+    }
+    Ok(())
+}
+
+fn column_exists(conn: &rusqlite::Transaction<'_>, table: &str, column: &str) -> StoreResult<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(StoreError::Db)?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(StoreError::Db)?
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .map_err(StoreError::Db)?;
+    Ok(names.iter().any(|n| n == column))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn fresh() -> Connection {
+        Connection::open_in_memory().unwrap()
+    }
+
+    /// 新库从 0 升级到当前版本，所有表与列都在。
+    #[test]
+    fn fresh_database_reaches_current_version() {
+        let mut conn = fresh();
+        let v = ensure_schema(&mut conn).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        for t in ["runs", "tasks", "events", "schema_meta"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "缺少表 {t}");
+        }
+        assert!(has_col(&conn, "runs", "generation"));
+        assert!(has_col(&conn, "tasks", "generation"));
+    }
+
+    /// 幂等：重复调用不报错、不改版本。
+    #[test]
+    fn ensure_schema_is_idempotent() {
+        let mut conn = fresh();
+        ensure_schema(&mut conn).unwrap();
+        ensure_schema(&mut conn).unwrap();
+        let v = current_version(&conn);
+        assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    /// 从 v1 升级到 v2：老数据完好，新列已补且默认 0。
+    #[test]
+    fn upgrade_from_v1_preserves_data() {
+        let mut conn = fresh();
+        // 手动造一个 v1 库
+        conn.execute_batch(
+            "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        v1_initial(&tx).unwrap();
+        tx.execute("INSERT INTO schema_meta (id, version) VALUES (1, 1)", [])
+            .unwrap();
+        tx.execute(
+            "INSERT INTO runs (id, objective, workflow, workflow_version, max_parallel, state)
+             VALUES ('run-x', 'obj', 'wf', 1, 2, '\"draft\"')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks (run_id, id, spec, state, attempts, evidence)
+             VALUES ('run-x', 'task-y', '{}', '\"pending\"', 0, '{}')",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let v = ensure_schema(&mut conn).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+
+        // 老数据还在
+        let obj: String = conn
+            .query_row("SELECT objective FROM runs WHERE id='run-x'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(obj, "obj");
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks WHERE run_id='run-x'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(cnt, 1);
+
+        // 新列默认 0
+        let gen: i64 = conn
+            .query_row("SELECT generation FROM runs WHERE id='run-x'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(gen, 0);
+        let tgen: i64 = conn
+            .query_row(
+                "SELECT generation FROM tasks WHERE run_id='run-x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tgen, 0);
+    }
+
+    /// 未来版本被拒绝。
+    #[test]
+    fn future_version_is_rejected() {
+        let mut conn = fresh();
+        ensure_schema(&mut conn).unwrap();
+        conn.execute(
+            "UPDATE schema_meta SET version = ?1",
+            rusqlite::params![SCHEMA_VERSION + 3],
+        )
+        .unwrap();
+        let err = ensure_schema(&mut conn).expect_err("应拒绝");
+        assert!(matches!(err, StoreError::SchemaTooNew { .. }), "{err}");
+    }
+
+    fn has_col(conn: &Connection, table: &str, column: &str) -> bool {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        names.iter().any(|n| n == column)
+    }
+
+    fn current_version(conn: &Connection) -> i64 {
+        conn.query_row("SELECT version FROM schema_meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+}

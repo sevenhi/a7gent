@@ -578,9 +578,9 @@ fn stale_running_is_recovered_as_failed() {
     drop(std::panic::take_hook());
     let _ = task_id;
 
-    // 重开引擎时应把它标成失败。
+    // 重开引擎并显式恢复时，应把它标成失败。
     {
-        let _engine = Engine::new(&mut store, run).unwrap();
+        let _engine = Engine::recover_stale(&mut store, run).unwrap();
     }
     assert_eq!(
         store.task_state(run, task_id).unwrap(),
@@ -1040,6 +1040,9 @@ fn c4_panicking_task_does_not_kill_others() {
 
 /// 崩溃恢复：只改任务不改 Run 会留下"Run 还在跑但任务全失败"的不一致。
 /// 恢复后 Run 必须一并收敛。
+///
+/// 注意：恢复现在必须显式请求（`recover_stale`），
+/// 普通 `Engine::new` 不再动他人的 Running 任务（G9）。
 #[test]
 fn recovery_also_settles_run_state() {
     let plan = workflow::investigation("x");
@@ -1054,9 +1057,9 @@ fn recovery_also_settles_run_state() {
             .unwrap();
         engine.set_run_state_stub(RunState::Running).unwrap();
     }
-    // 模拟重启
+    // 模拟重启：显式请求恢复
     {
-        let _engine = Engine::new(&mut store, run).unwrap();
+        let _engine = Engine::recover_stale(&mut store, run).unwrap();
     }
     assert_eq!(
         store.task_state(run, task).unwrap(),

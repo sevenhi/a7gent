@@ -7,6 +7,7 @@ pub mod domain;
 pub mod engine;
 pub mod executor;
 pub mod gate;
+pub mod migrations;
 pub mod plan;
 pub mod runtime;
 pub mod scheduler;

@@ -250,7 +250,8 @@ fn main() -> ExitCode {
     }
     let mut awaiting: Vec<TaskId> = Vec::new();
     let final_state = {
-        let mut engine = match Engine::new(&mut store, run) {
+        // CLI 是接管执行的路径：恢复上一个进程遗留的 Running 任务。
+        let mut engine = match Engine::recover_stale(&mut store, run) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("初始化引擎失败: {e}");
