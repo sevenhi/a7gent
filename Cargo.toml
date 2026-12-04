@@ -2,6 +2,10 @@
 name = "a7gent"
 version = "0.1.0"
 edition = "2021"
+description = "Workflow-driven multi-agent orchestration with gated execution"
+repository = "https://github.com/sevenhi/a7gent"
+license = "MIT"
+readme = "README.md"
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

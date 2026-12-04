@@ -33,6 +33,14 @@ impl Default for ServerConfig {
 
 /// 启动服务并阻塞。`shutdown` 置真后停止接受新连接。
 pub fn serve(config: ServerConfig, shutdown: Arc<AtomicBool>) -> std::io::Result<()> {
+    serve_with_mailbox(config, shutdown, Default::default())
+}
+
+pub fn serve_with_mailbox(
+    config: ServerConfig,
+    shutdown: Arc<AtomicBool>,
+    mailbox: crate::executor::MailboxRegistry,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(&config.bind)?;
     listener.set_nonblocking(true)?;
 
@@ -47,6 +55,7 @@ pub fn serve(config: ServerConfig, shutdown: Arc<AtomicBool>) -> std::io::Result
         db_path: config.db_path,
         allow_remote_writes: config.allow_remote_writes,
         bind_is_loopback,
+        mailbox,
     });
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -93,6 +102,7 @@ pub struct ServerCtx {
     pub allow_remote_writes: bool,
     /// bind 是否为回环地址。
     pub bind_is_loopback: bool,
+    pub mailbox: crate::executor::MailboxRegistry,
 }
 
 impl ServerCtx {
@@ -273,6 +283,28 @@ fn write_action(
     // 这是 M3 的关键——`Engine` 需要 workspace / 执行上下文，
     // 而 pause/cancel/approve 是用户在 UI 触发控制操作，不该依赖执行面。
     // 之前的做法会因"任务正在跑"而拿不到执行权，导致控制操作全部失败。
+    let mailbox_response = if action == "mailbox" {
+        let task_id = body
+            .get("task_id")
+            .and_then(|value| value.as_str())
+            .and_then(|value| value.parse().ok());
+        let text = body.get("text").and_then(|value| value.as_str());
+        let (Some(task_id), Some(text)) = (task_id, text) else {
+            return respond(stream, 400, "text/plain", "task_id and text required");
+        };
+        match crate::control::send_mailbox(&mut store, run_id, task_id, text, &ctx.mailbox) {
+            Ok(delivery) => Some(serde_json::json!({
+                "delivered": delivery.delivered,
+                "queued": delivery.queued,
+            })),
+            Err(error) => {
+                return respond_control_error(stream, error);
+            }
+        }
+    } else {
+        None
+    };
+
     let result: Result<(), crate::control::ControlError> = match action {
         "approve" => {
             let Some(task) = body
@@ -299,11 +331,15 @@ fn write_action(
         }
         "pause" => crate::control::pause(&mut store, run_id),
         "resume" => crate::control::resume(&mut store, run_id),
+        "mailbox" => Ok(()),
         _ => return respond(stream, 404, "text/plain", "unknown action"),
     };
 
     match result {
         Ok(()) => {
+            if let Some(delivery) = mailbox_response {
+                return respond_json_status(stream, 200, delivery);
+            }
             // 回传操作后的真实状态，便于调用方确认写操作生效。
             let state = store.run_state(run_id).ok().flatten();
             respond_json_status(
@@ -326,6 +362,29 @@ fn write_action(
             stream,
             500,
             serde_json::json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
+}
+
+fn respond_control_error(
+    stream: &mut TcpStream,
+    error: crate::control::ControlError,
+) -> std::io::Result<()> {
+    match error {
+        crate::control::ControlError::NotFound(message) => respond_json_status(
+            stream,
+            404,
+            serde_json::json!({ "ok": false, "error": message }),
+        ),
+        crate::control::ControlError::NotAllowed(message) => respond_json_status(
+            stream,
+            409,
+            serde_json::json!({ "ok": false, "error": message }),
+        ),
+        other => respond_json_status(
+            stream,
+            500,
+            serde_json::json!({ "ok": false, "error": other.to_string() }),
         ),
     }
 }

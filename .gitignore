@@ -1,4 +1,11 @@
 /target
+/.env
+/.env.*
+!/.env.example
+/.remember/
+/.agents/
+/.aws/
+/.codex/
 *.db
 *.db-wal
 *.db-shm
@@ -10,4 +17,5 @@
 # 编辑器 / 系统
 .DS_Store
 .idea/
+.vscode/
 *.swp

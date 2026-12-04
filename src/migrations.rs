@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::store::{StoreError, StoreResult};
 
 /// 当前代码期望的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
     conn.execute_batch(
@@ -62,6 +62,7 @@ fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()>
         3 => v3_lease(conn),
         4 => v4_rework(conn),
         5 => v5_fleet(conn),
+        6 => v6_mailbox(conn),
         other => Err(StoreError::Corrupt {
             field: "schema_meta.version",
             raw: format!("未知的迁移版本 {other}"),
@@ -193,6 +194,24 @@ fn v5_fleet(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
     .map_err(StoreError::Db)
 }
 
+/// v6：运行中追加指令的持久化信箱（M10）。
+fn v6_mailbox(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS mailbox (
+            run_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            delivered_at INTEGER,
+            PRIMARY KEY (run_id, task_id, seq),
+            FOREIGN KEY (run_id, task_id) REFERENCES tasks(run_id, id)
+        );
+        "#,
+    )
+    .map_err(StoreError::Db)
+}
+
 fn column_exists(conn: &rusqlite::Transaction<'_>, table: &str, column: &str) -> StoreResult<bool> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -227,6 +246,7 @@ mod tests {
             "schema_meta",
             "devices",
             "device_runs",
+            "mailbox",
         ] {
             let n: i64 = conn
                 .query_row(
@@ -249,6 +269,24 @@ mod tests {
         ensure_schema(&mut conn).unwrap();
         let v = current_version(&conn);
         assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v6_mailbox_migration_is_idempotent() {
+        let mut conn = fresh();
+        ensure_schema(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        v6_mailbox(&tx).unwrap();
+        v6_mailbox(&tx).unwrap();
+        tx.commit().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='mailbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     /// 从 v1 升级到 v2：老数据完好，新列已补且默认 0。

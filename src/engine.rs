@@ -4,7 +4,7 @@
 //! 是否成功由 `gate::evaluate` 决定。
 
 use crate::domain::{RunId, RunState, TaskId, TaskState};
-use crate::executor::{Executor, UpstreamInput};
+use crate::executor::{Executor, MailboxRegistry, UpstreamInput};
 use crate::gate;
 use crate::plan::Plan;
 use crate::scheduler::{self, ScheduleInput};
@@ -62,6 +62,13 @@ pub struct Engine<'a> {
     /// **必须显式指定**：默认继承进程 cwd 会让 `cargo test` 之类的检查
     /// 在错误的地方跑（实测会在 a7gent 仓库里递归跑全量测试）。
     workspace: Option<std::path::PathBuf>,
+    mailbox: MailboxRegistry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxDelivery {
+    pub delivered: bool,
+    pub queued: bool,
 }
 
 /// 一次 `step` 的结果，便于 CLI 输出和测试断言。
@@ -169,6 +176,7 @@ impl<'a> Engine<'a> {
             clock: Box::new(now_millis),
             lease: None,
             workspace: None,
+            mailbox: MailboxRegistry::default(),
         })
     }
 
@@ -225,6 +233,69 @@ impl<'a> Engine<'a> {
     pub fn with_workspace(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.workspace = Some(dir.into());
         self
+    }
+
+    pub fn with_mailbox_registry(mut self, mailbox: MailboxRegistry) -> Self {
+        self.mailbox = mailbox;
+        self
+    }
+
+    pub fn mailbox_registry(&self) -> MailboxRegistry {
+        self.mailbox.clone()
+    }
+
+    pub fn send_mailbox(
+        &mut self,
+        task_id: TaskId,
+        text: &str,
+    ) -> Result<MailboxDelivery, EngineError> {
+        if self.store.task_state(self.run_id, task_id)?.is_none() {
+            return Err(EngineError::Store(format!("任务 {task_id} 不存在")));
+        }
+        let message = self.store.enqueue_mailbox(self.run_id, task_id, text)?;
+        let delivered = self.store.task_state(self.run_id, task_id)? == Some(TaskState::Running)
+            && self.mailbox.deliver(self.run_id, task_id, text).is_ok();
+        if delivered {
+            self.store
+                .mark_mailbox_delivered(self.run_id, task_id, message.seq, (self.clock)())?;
+        }
+        Ok(MailboxDelivery {
+            delivered,
+            queued: true,
+        })
+    }
+
+    fn mailbox_prefix(
+        &self,
+        task_id: TaskId,
+    ) -> Result<(Vec<crate::store::MailboxMessage>, Vec<UpstreamInput>), EngineError> {
+        let messages = self.store.peek_mailbox(self.run_id, task_id)?;
+        let upstream = if messages.is_empty() {
+            Vec::new()
+        } else {
+            vec![UpstreamInput {
+                task_title: "运行中追加指令".into(),
+                role: "user".into(),
+                artifacts: messages
+                    .iter()
+                    .map(|message| ("mailbox".into(), message.text.clone()))
+                    .collect(),
+            }]
+        };
+        Ok((messages, upstream))
+    }
+
+    fn record_prefix_delivery(
+        &mut self,
+        task_id: TaskId,
+        messages: &[crate::store::MailboxMessage],
+    ) -> Result<(), EngineError> {
+        let delivered_at = (self.clock)();
+        for message in messages {
+            self.store
+                .mark_mailbox_delivered(self.run_id, task_id, message.seq, delivered_at)?;
+        }
+        Ok(())
     }
 
     /// 由引擎执行任务声明的检查，产出 `Engine` 来源的证据。
@@ -328,14 +399,15 @@ impl<'a> Engine<'a> {
                 .task(id)
                 .expect("scheduler returns ids from plan")
                 .clone();
-            let upstream = self.upstream_inputs(&task)?;
+            let (mailbox, mut upstream) = self.mailbox_prefix(id)?;
+            upstream.extend(self.upstream_inputs(&task)?);
             self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
             self.transition_task(id, TaskState::Running, "派发", &mut report)?;
             report.started.push(id);
             // 派发时分配执行代（M1）；代际在提交时与 Run 的当前代比较。
             let exec_id = self.store.begin_execution(self.run_id, id)?;
             self.freeze_review_subject(&task)?;
-            jobs.push((id, task, upstream, exec_id));
+            jobs.push((id, task, upstream, exec_id, mailbox));
         }
 
         // 每个任务一个线程；用信号量限制同时在跑的数量。
@@ -347,10 +419,13 @@ impl<'a> Engine<'a> {
         let mut cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken> =
             std::collections::BTreeMap::new();
 
-        for (id, task, upstream, exec_id) in jobs {
+        for (id, task, upstream, exec_id, mailbox) in jobs {
             let tx = tx.clone();
             let permits = permits.clone();
             let exec = factory.create();
+            let mailbox_session = self
+                .mailbox
+                .register(self.run_id, id, exec.supports_mailbox());
             let cancel = crate::executor::CancelToken::new();
             cancels.insert(id, cancel.clone());
             std::thread::Builder::new()
@@ -371,7 +446,13 @@ impl<'a> Engine<'a> {
                     let mut buf = crate::runtime::CollectingSink::default();
                     let cancel_inner = cancel.clone();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        exec.execute_with_cancel(&task, &upstream, &mut buf, &cancel_inner)
+                        exec.execute_with_mailbox(
+                            &task,
+                            &upstream,
+                            &mut buf,
+                            &cancel_inner,
+                            mailbox_session.receiver(),
+                        )
                     }));
                     let payload = match result {
                         Ok(Ok(outcome)) => Ok((outcome, buf.events)),
@@ -383,7 +464,7 @@ impl<'a> Engine<'a> {
                         let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
                         *p += 1;
                     }
-                    let _ = tx.send((id, exec_id, payload));
+                    let _ = tx.send((id, exec_id, payload, mailbox));
                 })
                 .map_err(|e| EngineError::Store(format!("无法创建执行线程: {e}")))?;
         }
@@ -398,10 +479,7 @@ impl<'a> Engine<'a> {
         // 若把它们放进 pending，按计划顺序推进时会永远卡在它们身上。
         let mut pending: std::collections::BTreeSet<TaskId> =
             report.started.iter().copied().collect();
-        let mut results: std::collections::BTreeMap<
-            TaskId,
-            (crate::domain::ExecutionId, Result<_, String>),
-        > = std::collections::BTreeMap::new();
+        let mut results: std::collections::BTreeMap<TaskId, _> = std::collections::BTreeMap::new();
         let mut rework_upstream: Option<TaskId> = None;
 
         // 用非阻塞轮询，而不是 `for .. in rx`：
@@ -423,14 +501,14 @@ impl<'a> Engine<'a> {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'stream,
             };
-            let (id, exec_id, payload) = next;
+            let (id, exec_id, payload, mailbox) = next;
             // 若已经决定返工，剩余结果一律丢弃（由栅栏兜底），
             // 且不再等待剩余任务——否则又退化成"等全部跑完"。
             if rework_upstream.is_some() {
                 let _ = id;
                 break 'stream;
             }
-            results.insert(id, (exec_id, payload));
+            results.insert(id, (exec_id, payload, mailbox));
             if (self.clock)() > deadline {
                 break 'stream;
             }
@@ -450,11 +528,12 @@ impl<'a> Engine<'a> {
                 .collect();
             while let Some(task_id) = order.iter().copied().find(|id| pending.contains(id)) {
                 // 前面还有未处理的任务？且它已经到齐？按顺序必须先处理前面的。
-                let Some((exec_id, payload)) = results.remove(&task_id) else {
+                let Some((exec_id, payload, mailbox)) = results.remove(&task_id) else {
                     break;
                 };
                 let task = self.plan.task(task_id).expect("task id from plan").clone();
                 pending.remove(&task_id);
+                self.record_prefix_delivery(task_id, &mailbox)?;
 
                 match payload {
                     Ok((outcome, events)) => {
@@ -519,6 +598,7 @@ impl<'a> Engine<'a> {
                                     &mut report,
                                 )? {
                                     report.succeeded.push(task.id);
+                                    self.store.clear_mailbox_for_task(self.run_id, task.id)?;
                                 }
                             }
                             Err(failures) => {
@@ -615,7 +695,7 @@ impl<'a> Engine<'a> {
         let unfinished: Vec<(TaskId, crate::domain::ExecutionId)> = results
             .into_iter()
             .filter(|(id, _)| pending.contains(id))
-            .map(|(id, (exec_id, _))| (id, exec_id))
+            .map(|(id, (exec_id, _, _))| (id, exec_id))
             .collect();
         for (id, exec_id) in unfinished {
             if !pending.contains(&id) {
@@ -709,7 +789,8 @@ impl<'a> Engine<'a> {
             // 派发时分配执行代（M1）：后续提交必须携带它。
             let exec_id = self.store.begin_execution(self.run_id, id)?;
             self.freeze_review_subject(&task)?;
-            let upstream = self.upstream_inputs(&task)?;
+            let (mailbox, mut upstream) = self.mailbox_prefix(id)?;
+            upstream.extend(self.upstream_inputs(&task)?);
 
             // Script 节点：引擎直接执行，**不经过 Executor**（M7）。
             let outcome = if let crate::plan::TaskKind::Script {
@@ -766,8 +847,19 @@ impl<'a> Engine<'a> {
                 });
                 Ok(o)
             } else {
-                exec.execute_task(&task, &upstream, sink)
+                let cancel = crate::executor::CancelToken::new();
+                let mailbox_session =
+                    self.mailbox
+                        .register(self.run_id, id, exec.supports_mailbox());
+                exec.execute_with_mailbox(
+                    &task,
+                    &upstream,
+                    sink,
+                    &cancel,
+                    mailbox_session.receiver(),
+                )
             };
+            self.record_prefix_delivery(id, &mailbox)?;
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
@@ -851,6 +943,7 @@ impl<'a> Engine<'a> {
                         &mut report,
                     )? {
                         report.succeeded.push(id);
+                        self.store.clear_mailbox_for_task(self.run_id, id)?;
                     }
                 }
                 Err(failures) => {
@@ -1641,6 +1734,198 @@ pub fn drive_with_sink(
         }
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::*;
+    use crate::domain::Access;
+    use crate::executor::{outcome, ExecError, MailboxReceiver, TaskOutcome};
+    use crate::plan::{Gate, TaskSpec};
+    use crate::runtime::ProcessSink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn setup() -> (Store, RunId, TaskId) {
+        let task = TaskSpec::new("t", "dev", Access::Read).gate(Gate::ArtifactRequired {
+            kind: "diff".into(),
+        });
+        let task_id = task.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run_id = RunId::new();
+        store.create_run(run_id, &plan, RunState::Draft).unwrap();
+        (store, run_id, task_id)
+    }
+
+    struct CaptureExecutor {
+        captured: mpsc::Sender<Vec<UpstreamInput>>,
+        outcome: TaskOutcome,
+    }
+
+    impl Executor for CaptureExecutor {
+        fn execute(&mut self, _task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+            unreachable!()
+        }
+
+        fn execute_with_context(
+            &mut self,
+            _task: &TaskSpec,
+            upstream: &[UpstreamInput],
+        ) -> Result<TaskOutcome, ExecError> {
+            self.captured.send(upstream.to_vec()).unwrap();
+            Ok(self.outcome.clone())
+        }
+    }
+
+    #[test]
+    fn unsupported_executor_queues_message() {
+        let (mut store, run_id, task_id) = setup();
+        let mut engine = Engine::new(&mut store, run_id).unwrap();
+        let delivery = engine.send_mailbox(task_id, "补充约束").unwrap();
+        assert!(!delivery.delivered);
+        assert!(delivery.queued);
+        let messages = engine.store.peek_mailbox(run_id, task_id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "补充约束");
+        assert_eq!(messages[0].delivered_at, None);
+    }
+
+    #[test]
+    fn queued_messages_are_prefix_input_and_success_clears_queue() {
+        let (mut store, run_id, task_id) = setup();
+        let (captured, received) = mpsc::channel();
+        {
+            let mut engine = Engine::new(&mut store, run_id).unwrap();
+            engine.send_mailbox(task_id, "补充约束").unwrap();
+            engine.approve_plan().unwrap();
+            let mut executor = CaptureExecutor {
+                captured,
+                outcome: outcome().artifact("diff"),
+            };
+            engine.step(&mut executor).unwrap();
+        }
+        let input = received.recv().unwrap();
+        assert_eq!(input[0].role, "user");
+        assert_eq!(input[0].artifacts[0].1, "补充约束");
+        assert_eq!(
+            store.task_state(run_id, task_id).unwrap(),
+            Some(TaskState::Succeeded)
+        );
+        assert!(store.peek_mailbox(run_id, task_id).unwrap().is_empty());
+    }
+
+    struct LiveMailboxExecutor {
+        ready: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        delivered: mpsc::Sender<String>,
+    }
+
+    impl Executor for LiveMailboxExecutor {
+        fn execute(&mut self, _task: &TaskSpec) -> Result<TaskOutcome, ExecError> {
+            unreachable!()
+        }
+
+        fn supports_mailbox(&self) -> bool {
+            true
+        }
+
+        fn deliver_mailbox(&mut self, msg: &str) -> Result<(), ExecError> {
+            self.delivered.send(msg.to_string()).unwrap();
+            Ok(())
+        }
+
+        fn execute_with_mailbox(
+            &mut self,
+            _task: &TaskSpec,
+            _upstream: &[UpstreamInput],
+            _sink: &mut dyn ProcessSink,
+            _cancel: &crate::executor::CancelToken,
+            mailbox: &MailboxReceiver,
+        ) -> Result<TaskOutcome, ExecError> {
+            self.ready.send(()).unwrap();
+            loop {
+                if self.release.try_recv().is_ok() {
+                    return Ok(outcome().artifact("diff"));
+                }
+                mailbox.recv_timeout(self, Duration::from_millis(5)).ok();
+            }
+        }
+    }
+
+    #[test]
+    fn running_supported_executor_receives_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a7.db");
+        let task = TaskSpec::new("t", "dev", Access::Read).gate(Gate::ArtifactRequired {
+            kind: "diff".into(),
+        });
+        let task_id = task.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let run_id = RunId::new();
+        let mailbox = MailboxRegistry::default();
+        let (ready, started) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (delivered_tx, delivered_rx) = mpsc::channel();
+        let run_mailbox = mailbox.clone();
+        let execution_db = db.clone();
+        {
+            let mut store = Store::open(&execution_db).unwrap();
+            store.create_run(run_id, &plan, RunState::Draft).unwrap();
+        }
+        let execution = std::thread::spawn(move || {
+            let mut store = Store::open(&execution_db).unwrap();
+            let mut engine = Engine::new(&mut store, run_id)
+                .unwrap()
+                .with_mailbox_registry(run_mailbox);
+            engine.approve_plan().unwrap();
+            let mut executor = LiveMailboxExecutor {
+                ready,
+                release: release_rx,
+                delivered: delivered_tx,
+            };
+            engine.step(&mut executor).unwrap();
+        });
+        started.recv().unwrap();
+        let mut store = Store::open(&db).unwrap();
+        let delivery =
+            crate::control::send_mailbox(&mut store, run_id, task_id, "运行中补充", &mailbox)
+                .unwrap();
+        assert!(delivery.delivered);
+        assert!(delivery.queued);
+        assert_eq!(delivered_rx.recv().unwrap(), "运行中补充");
+        release_tx.send(()).unwrap();
+        execution.join().unwrap();
+        assert!(store.peek_mailbox(run_id, task_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_task_keeps_queued_messages() {
+        let (mut store, run_id, task_id) = setup();
+        store
+            .transition_task_atomic_stub(run_id, task_id, TaskState::Running)
+            .unwrap();
+        let mut engine = Engine::new(&mut store, run_id).unwrap();
+        let delivery = engine.send_mailbox(task_id, "失败后保留").unwrap();
+        assert!(!delivery.delivered);
+        engine
+            .store
+            .transition_task_atomic_stub(run_id, task_id, TaskState::Failed)
+            .unwrap();
+        assert_eq!(engine.store.peek_mailbox(run_id, task_id).unwrap().len(), 1);
+    }
 }
 
 #[cfg(test)]

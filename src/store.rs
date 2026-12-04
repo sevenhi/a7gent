@@ -113,6 +113,13 @@ pub struct EventEnvelope {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxMessage {
+    pub seq: u64,
+    pub text: String,
+    pub delivered_at: Option<i64>,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -132,6 +139,90 @@ impl Store {
 
     pub fn open_in_memory() -> StoreResult<Self> {
         Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    pub fn enqueue_mailbox(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        text: &str,
+    ) -> StoreResult<MailboxMessage> {
+        let tx = self.conn.transaction()?;
+        let task_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE run_id = ?1 AND id = ?2",
+                params![run_id.to_string(), task_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if task_exists.is_none() {
+            return Err(StoreError::NotFound {
+                entity: "task",
+                id: task_id.to_string(),
+            });
+        }
+        let seq: u64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM mailbox WHERE run_id = ?1 AND task_id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO mailbox (run_id, task_id, seq, text, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![run_id.to_string(), task_id.to_string(), seq, text],
+        )?;
+        tx.commit()?;
+        Ok(MailboxMessage {
+            seq,
+            text: text.to_string(),
+            delivered_at: None,
+        })
+    }
+
+    pub fn peek_mailbox(&self, run_id: RunId, task_id: TaskId) -> StoreResult<Vec<MailboxMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, text, delivered_at FROM mailbox
+             WHERE run_id = ?1 AND task_id = ?2 AND delivered_at IS NULL ORDER BY seq",
+        )?;
+        let messages = stmt
+            .query_map(params![run_id.to_string(), task_id.to_string()], |row| {
+                Ok(MailboxMessage {
+                    seq: row.get(0)?,
+                    text: row.get(1)?,
+                    delivered_at: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(messages)
+    }
+
+    pub fn mark_mailbox_delivered(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        seq: u64,
+        delivered_at: i64,
+    ) -> StoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE mailbox SET delivered_at = ?4
+             WHERE run_id = ?1 AND task_id = ?2 AND seq = ?3 AND delivered_at IS NULL",
+            params![run_id.to_string(), task_id.to_string(), seq, delivered_at],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "mailbox message",
+                id: seq.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn clear_mailbox_for_task(&mut self, run_id: RunId, task_id: TaskId) -> StoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM mailbox WHERE run_id = ?1 AND task_id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn insert_device(&mut self, device: &Device) -> StoreResult<()> {

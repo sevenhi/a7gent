@@ -6,7 +6,7 @@ use a7gent::domain::{CheckPhase, RunId, RunState};
 use a7gent::engine::{drive, Engine};
 use a7gent::executor::{outcome, ScriptedExecutor};
 use a7gent::fleet::{self, DeviceCapabilities};
-use a7gent::server::{serve, ServerConfig};
+use a7gent::server::{serve, serve_with_mailbox, ServerConfig};
 use a7gent::store::Store;
 use a7gent::workflow;
 use std::io::{BufRead, BufReader, Write};
@@ -146,6 +146,63 @@ fn seed_run(db: &std::path::Path) -> RunId {
         engine.accept().unwrap();
     }
     run
+}
+
+#[test]
+fn m10_mailbox_endpoint_queues_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let task = a7gent::plan::TaskSpec::new("t", "dev", a7gent::domain::Access::Read);
+    let task_id = task.id;
+    let plan = a7gent::plan::Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![task],
+        max_parallel: 1,
+    };
+    let run = RunId::new();
+    let mailbox = Default::default();
+    {
+        let mut store = Store::open(&db).unwrap();
+        store.create_run(run, &plan, RunState::Ready).unwrap();
+    }
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = shutdown.clone();
+    let config = ServerConfig {
+        bind: format!("127.0.0.1:{port}"),
+        db_path: db.clone(),
+        allow_remote_writes: false,
+    };
+    std::thread::spawn(move || {
+        serve_with_mailbox(config, flag, mailbox).unwrap();
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (code, body) = http_post(
+        port,
+        &format!("/runs/{run}/mailbox"),
+        &serde_json::json!({"task_id": task_id, "text": "补充信息"}).to_string(),
+    );
+    assert_eq!(code, 200, "{body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"delivered": false, "queued": true})
+    );
+    let store = Store::open(&db).unwrap();
+    assert_eq!(
+        store.peek_mailbox(run, task_id).unwrap()[0].text,
+        "补充信息"
+    );
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// F3-1：/health 返回 200 与版本。

@@ -11,6 +11,7 @@
 //! - 所有动作写事件，可审计。
 
 use crate::domain::{RunId, RunState, TaskId, TaskState};
+use crate::executor::MailboxRegistry;
 use crate::store::{Store, StoreError};
 
 #[derive(Debug)]
@@ -50,11 +51,39 @@ impl From<StoreError> for ControlError {
 
 pub type ControlResult<T> = Result<T, ControlError>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxDelivery {
+    pub delivered: bool,
+    pub queued: bool,
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+pub fn send_mailbox(
+    store: &mut Store,
+    run_id: RunId,
+    task_id: TaskId,
+    text: &str,
+    mailbox: &MailboxRegistry,
+) -> ControlResult<MailboxDelivery> {
+    if store.task_state(run_id, task_id)?.is_none() {
+        return Err(ControlError::NotFound(format!("任务 {task_id} 不存在")));
+    }
+    let message = store.enqueue_mailbox(run_id, task_id, text)?;
+    let delivered = store.task_state(run_id, task_id)? == Some(TaskState::Running)
+        && mailbox.deliver(run_id, task_id, text).is_ok();
+    if delivered {
+        store.mark_mailbox_delivered(run_id, task_id, message.seq, now())?;
+    }
+    Ok(MailboxDelivery {
+        delivered,
+        queued: true,
+    })
 }
 
 /// 取消整次运行：所有非终态任务 → Cancelled，Run → Cancelled。

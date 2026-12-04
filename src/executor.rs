@@ -429,6 +429,122 @@ pub trait ExecutorFactory {
     fn create(&self) -> Box<dyn Executor + Send>;
 }
 
+/// 控制面与正在执行的任务共享的信箱注册表。
+#[derive(Clone, Default)]
+pub struct MailboxRegistry {
+    inner: std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<(crate::domain::RunId, TaskId), MailboxHandle>>,
+    >,
+}
+
+struct MailboxRequest {
+    text: String,
+    ack: std::sync::mpsc::SyncSender<Result<(), String>>,
+}
+
+#[derive(Clone)]
+struct MailboxHandle {
+    sender: std::sync::mpsc::Sender<MailboxRequest>,
+}
+
+/// 执行线程持有的信箱接收端；收到消息后同步调用执行器并回执控制面。
+pub struct MailboxReceiver {
+    receiver: std::sync::mpsc::Receiver<MailboxRequest>,
+}
+
+impl MailboxReceiver {
+    pub fn recv_timeout<E: Executor + ?Sized>(
+        &self,
+        executor: &mut E,
+        timeout: std::time::Duration,
+    ) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
+        let request = self.receiver.recv_timeout(timeout)?;
+        let result = executor
+            .deliver_mailbox(&request.text)
+            .map_err(|error| error.to_string());
+        let _ = request.ack.send(result);
+        Ok(())
+    }
+}
+
+pub(crate) struct MailboxSession {
+    registry: MailboxRegistry,
+    run_id: crate::domain::RunId,
+    task_id: TaskId,
+    receiver: MailboxReceiver,
+    registered: bool,
+}
+
+impl MailboxSession {
+    pub(crate) fn receiver(&self) -> &MailboxReceiver {
+        &self.receiver
+    }
+}
+
+impl Drop for MailboxSession {
+    fn drop(&mut self) {
+        if self.registered {
+            self.registry
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&(self.run_id, self.task_id));
+        }
+    }
+}
+
+impl MailboxRegistry {
+    pub(crate) fn register(
+        &self,
+        run_id: crate::domain::RunId,
+        task_id: TaskId,
+        enabled: bool,
+    ) -> MailboxSession {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        if enabled {
+            self.inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert((run_id, task_id), MailboxHandle { sender });
+        }
+        MailboxSession {
+            registry: self.clone(),
+            run_id,
+            task_id,
+            receiver: MailboxReceiver { receiver },
+            registered: enabled,
+        }
+    }
+
+    pub(crate) fn deliver(
+        &self,
+        run_id: crate::domain::RunId,
+        task_id: TaskId,
+        text: &str,
+    ) -> Result<(), String> {
+        let handle = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(run_id, task_id))
+            .cloned();
+        let Some(handle) = handle else {
+            return Err("任务没有可用的信箱".into());
+        };
+        let (ack, receipt) = std::sync::mpsc::sync_channel(1);
+        handle
+            .sender
+            .send(MailboxRequest {
+                text: text.to_string(),
+                ack,
+            })
+            .map_err(|_| "任务信箱已关闭".to_string())?;
+        receipt
+            .recv()
+            .map_err(|_| "任务信箱未返回送达回执".to_string())?
+    }
+}
+
 /// 固定的脚本化工厂，便于测试并行行为。
 pub struct ScriptedFactory {
     outcome: TaskOutcome,
@@ -476,6 +592,14 @@ impl ExecutorFactory for ScriptedFactory {
 pub trait Executor {
     fn execute(&mut self, task: &TaskSpec) -> Result<TaskOutcome, ExecError>;
 
+    fn supports_mailbox(&self) -> bool {
+        false
+    }
+
+    fn deliver_mailbox(&mut self, _msg: &str) -> Result<(), ExecError> {
+        Err(ExecError("执行器不支持信箱".into()))
+    }
+
     /// 带上游上下文的执行。默认丢弃上下文，退化为 `execute`。
     fn execute_with_context(
         &mut self,
@@ -516,6 +640,18 @@ pub trait Executor {
         _cancel: &CancelToken,
     ) -> Result<TaskOutcome, ExecError> {
         self.execute_with_context(task, upstream)
+    }
+
+    /// 带运行中信箱的执行。支持信箱的执行器在安全点接收并处理消息。
+    fn execute_with_mailbox(
+        &mut self,
+        task: &TaskSpec,
+        upstream: &[UpstreamInput],
+        sink: &mut dyn crate::runtime::ProcessSink,
+        cancel: &CancelToken,
+        _mailbox: &MailboxReceiver,
+    ) -> Result<TaskOutcome, ExecError> {
+        self.execute_with_cancel(task, upstream, sink, cancel)
     }
 }
 
