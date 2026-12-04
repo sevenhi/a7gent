@@ -159,7 +159,7 @@ ProcessEvent { seq, activity, summary, detail }
 ## 开发
 
 ```bash
-cargo test                                # 177 单元 + 45 端到端
+cargo test                                # 单元 + 集成测试
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
