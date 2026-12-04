@@ -2,3 +2,12 @@
 *.db
 *.db-wal
 *.db-shm
+
+# CodeGraph 索引（本地生成，不入库）
+.codegraph/*
+!.codegraph/.gitignore
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+*.swp
