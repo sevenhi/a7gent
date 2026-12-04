@@ -242,6 +242,28 @@ pub struct HumanApproval {
    - `commit_execution` 被拒时写入 `execution.rejected` 事件
    - `approve` 路径也校验代际
 
+   **如何"真实制造迟到提交"（第二轮评审指出未给方法）**——用可控执行器：
+
+   ```rust
+   /// 测试专用：在 execute 内部阻塞，直到测试放行。
+   struct GateControlledExecutor {
+       release: Arc<(Mutex<bool>, Condvar)>,
+       outcome: TaskOutcome,
+   }
+   ```
+
+   时序：
+
+   1. 起 `step_parallel`（一个任务，慢）；
+   2. 等执行器进入阻塞（用 channel 通知测试）；
+   3. 主线程读 `ExecutionId`，人为把 generation 递增（模拟接管），
+      或直接把任务重置为 Pending 并重跑；
+   4. 放行旧执行器，让它带着**过期的 ExecutionId** 提交；
+   5. 断言 `CommitOutcome::Rejected` 且状态未被覆盖。
+
+   `approve` 的代际校验同理：先 `approve` 一次，再递增 generation，
+   第二次 `approve` 必须被拒。**不能只测 `Store` 层**。
+
 **验收**：5 条新测试全部驱动真实入口；原 130 条不回归；探针转正。
 
 ### P0-2 门禁的检查归属与来源
@@ -281,6 +303,37 @@ pub struct CheckSpec {
 
 **关键改动**：`check_id` 从"命令文本"变成"由 `CheckSpec` 给定的稳定标识"。
 Agent parser **只负责上报活动**，不再承担验证职责；验证由引擎统一命令运行器执行。
+
+**`repro` 的 Before/After 归属（第二轮评审判定未定义，现补充）**：
+
+`Gate::ReproductionChanged` 需要"修复前失败 + 修复后通过"两条记录，
+而它们**必然来自不同的 attempt**：
+
+```text
+attempt 2（复现问题）  : Before 记录 —— 证明缺陷存在
+attempt 5（同场景复验）: After  记录 —— 证明缺陷消失
+```
+
+所以这条门禁**不能用"只读当前 attempt 证据"的通用规则**，它需要显式的跨代引用：
+
+```rust
+pub struct ReproductionLink {
+    pub check_id: String,
+    pub before: CheckRef { task_id, attempt, phase: Before },
+    pub after:  CheckRef { task_id, attempt, phase: After },
+}
+```
+
+规则：
+
+1. `Before` 必须来自**计划中声明为"复现"的那个任务**的成功执行；
+2. `After` 必须来自**当前任务当前 attempt**；
+3. 两者的 `check_id` 必须相同；
+4. **跨代引用是有意的例外**，必须在代码里显式标注（不能混进通用证据查询）；
+5. 若复现任务被 rework 重置，其 `Before` 记录随之失效，需重新复现。
+
+**这是 P0-2 的一个独立子项**，验收时单独测试：
+"复现任务重跑后，旧的 Before 记录不能被新任务复用"。
 
 **步骤**：
 
@@ -771,6 +824,7 @@ M1 要求"消除裸写"，但 G8 清理在 M4。**依赖倒置。**
 **v3 仍未解决、需要第四轮讨论的**：
 
 1. 租约所有权模型（控制命令与执行是否共用）——P0-4 给了方向，但细节未定；
-2. `repro` 的 Before/After 与 attempt 的对应关系；
-3. 流式回收后，执行器的取消响应点如何定义（哪些 Agent 能在中途停）；
-4. 全后代重置的重跑代价是否可接受，或需要"产物失效"的细粒度机制。
+2. 流式回收后，执行器的取消响应点如何定义（哪些 Agent 能在中途停）；
+3. 全后代重置的重跑代价是否可接受，或需要"产物失效"的细粒度机制；
+4. **P0-4 的"控制命令表"是否需要独立进程/线程消费**，
+   还是由 `step` 开头同步消费即可（后者简单，但长任务期间命令会延迟生效）。
