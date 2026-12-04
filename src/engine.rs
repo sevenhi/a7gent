@@ -318,8 +318,10 @@ impl<'a> Engine<'a> {
         // 为什么必须这样：rework 判定发生在结果处理时，
         // 若等全部回收完再判定，"正在跑的下游"已经跑完，没有可取消的对象。
         // 现在每收到一个结果就判定；若判定为返工，立刻通知仍在跑的任务取消。
+        // 只跟踪**本轮派发**的任务：上一轮完成的任务不会出现在 results 里，
+        // 若把它们放进 pending，按计划顺序推进时会永远卡在它们身上。
         let mut pending: std::collections::BTreeSet<TaskId> =
-            self.plan.tasks.iter().map(|t| t.id).collect();
+            report.started.iter().copied().collect();
         let mut results: std::collections::BTreeMap<
             TaskId,
             (crate::domain::ExecutionId, Result<_, String>),
@@ -357,15 +359,26 @@ impl<'a> Engine<'a> {
             }
             results.insert(id, (exec_id, payload));
 
-            // 立即按计划顺序处理"已到齐且依赖已定"的任务，保持事件顺序确定。
-            for task in self.plan.tasks.clone() {
-                if !pending.contains(&task.id) {
-                    continue;
-                }
-                let Some((exec_id, payload)) = results.remove(&task.id) else {
-                    continue;
+            // 按**计划顺序**处理已到齐的任务。
+            //
+            // 关键：不能"谁先回谁先处理"——那会让事件顺序依赖线程调度，
+            // 同一输入两次运行得到不同时间线（实测 flaky）。
+            // 因此只在"计划中排在它前面、且尚未处理的任务都已处理"时才推进，
+            // 这样既保持流式（不等全部），又保证顺序确定。
+            let order: Vec<TaskId> = self
+                .plan
+                .tasks
+                .iter()
+                .map(|t| t.id)
+                .filter(|id| pending.contains(id))
+                .collect();
+            while let Some(task_id) = order.iter().copied().find(|id| pending.contains(id)) {
+                // 前面还有未处理的任务？且它已经到齐？按顺序必须先处理前面的。
+                let Some((exec_id, payload)) = results.remove(&task_id) else {
+                    break;
                 };
-                pending.remove(&task.id);
+                let task = self.plan.task(task_id).expect("task id from plan").clone();
+                pending.remove(&task_id);
 
                 match payload {
                     Ok((outcome, events)) => {
@@ -2138,6 +2151,8 @@ mod streaming_tests {
         };
         let slow = TaskSpec::new("slow", "dev", Access::Read).depends_on(root_id);
 
+        // 顺序敏感：`fast-fail` 必须排在 `slow` 之前，
+        // 因为流式回收按计划顺序处理——先判定失败、才能取消仍在跑的 slow。
         let plan = Plan {
             objective: "o".into(),
             workflow: "w".into(),
