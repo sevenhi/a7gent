@@ -221,9 +221,10 @@ impl Store {
         Ok(())
     }
 
+    /// 任务成功后只清理**已投递**的消息；未投递的保留给下一轮执行。
     pub fn clear_mailbox_for_task(&mut self, run_id: RunId, task_id: TaskId) -> StoreResult<()> {
         self.conn.execute(
-            "DELETE FROM mailbox WHERE run_id = ?1 AND task_id = ?2",
+            "DELETE FROM mailbox WHERE run_id = ?1 AND task_id = ?2 AND delivered_at IS NOT NULL",
             params![run_id.to_string(), task_id.to_string()],
         )?;
         Ok(())

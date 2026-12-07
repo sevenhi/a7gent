@@ -89,6 +89,79 @@ impl Default for ContextBudget {
 const GOAL_ANCHOR_BYTES: usize = 2 * 1024;
 const OMISSION_INDEX_BYTES: usize = 2 * 1024;
 
+/// 渲染发给 Agent 的完整请求：目标、任务、权限、交付要求是无条件必需段，
+/// 上游产物只是附加段。两个真实适配器共用这一处，避免目标注入只修一边。
+pub fn render_request(
+    task: &TaskSpec,
+    upstream: &[UpstreamInput],
+    budget: ContextBudget,
+) -> String {
+    let mut out = String::new();
+    out.push_str("## 目标\n");
+    out.push_str(task.objective.trim());
+    out.push_str("\n\n");
+    if !upstream.is_empty() {
+        out.push_str("你在一支多 Agent 团队里，下面是上游同事已完成的产出，必须基于它继续工作：\n");
+        let required_kinds = task
+            .gates
+            .iter()
+            .filter_map(|gate| match gate {
+                crate::plan::Gate::ArtifactRequired { kind } => Some(kind.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let (required, dependencies) = select_required_artifacts(upstream, &required_kinds);
+        let (rendered, truncated) = render_prioritized_upstream(
+            &task.objective,
+            &task.title,
+            &required,
+            &dependencies,
+            budget,
+        );
+        out.push_str(&rendered);
+        if truncated {
+            out.push_str(
+                "\n（注：上游内容为控制上下文长度已部分截断，需要细节时请自行读取相关文件。）\n",
+            );
+        }
+        out.push_str("\n---\n\n");
+    }
+    out.push_str(&format!("任务：{}\n", task.title));
+    out.push_str(&format!("角色：{}\n", task.role));
+    out.push_str(&format!(
+        "权限：{}\n",
+        match task.access {
+            crate::domain::Access::Read => "只读。只允许读取与检查，禁止修改任何文件。",
+            crate::domain::Access::Write => "可写。允许修改项目文件。",
+        }
+    ));
+    if !task.gates.is_empty() {
+        out.push_str("交付要求：\n");
+        for gate in &task.gates {
+            match gate {
+                crate::plan::Gate::ArtifactRequired { kind } => {
+                    out.push_str(&format!("- 产出一份 {kind}\n"))
+                }
+                crate::plan::Gate::CommandCheck { check_id, .. } => {
+                    out.push_str(&format!("- 运行并确保检查 {check_id} 通过\n"))
+                }
+                crate::plan::Gate::ReproductionBaseline { check_id } => {
+                    out.push_str(&format!("- 复现缺陷，留下 {check_id} 的失败基线\n"))
+                }
+                crate::plan::Gate::ReproductionChanged { check_id } => {
+                    out.push_str(&format!("- 先证明 {check_id} 失败，修复后再证明通过\n"))
+                }
+                crate::plan::Gate::AgentReview { reviewer_role } => {
+                    out.push_str(&format!("- 以 {reviewer_role} 身份给出结论\n"))
+                }
+                crate::plan::Gate::HumanApproval => {}
+            }
+        }
+    }
+    out.push_str("\n完成后用一段话说明你做了什么。");
+    out
+}
+
 /// 兼容入口：没有目标锚点和必需产物声明时，所有输入都按依赖产物处理。
 pub fn render_upstream(upstream: &[UpstreamInput], budget: ContextBudget) -> (String, bool) {
     render_prioritized_upstream("", "", &[], upstream, budget)
@@ -525,6 +598,97 @@ where
     Ok(receiver)
 }
 
+/// stderr 排空线程：子进程写满 stderr 管道会阻塞，所以必须持续读取。
+/// 只保留尾部 `keep_tail_bytes`，避免噪声把内存拖垮；返回接收端，调用方在
+/// 进程退出后用 `recv_timeout` 有界收取。
+pub(crate) fn spawn_stderr_drain(
+    stderr: std::process::ChildStderr,
+    keep_tail_bytes: usize,
+) -> std::io::Result<std::sync::mpsc::Receiver<String>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("a7-stderr-drain".into())
+        .spawn(move || {
+            use std::io::Read;
+            let mut tail = std::collections::VecDeque::new();
+            let mut total = 0usize;
+            let mut reader = stderr;
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        tail.push_back(buf[..n].to_vec());
+                        while tail.iter().map(|c| c.len()).sum::<usize>() > keep_tail_bytes
+                            && tail.len() > 1
+                        {
+                            tail.pop_front();
+                        }
+                    }
+                }
+            }
+            let mut text = String::new();
+            for chunk in tail {
+                text.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            if total > text.len() {
+                let _ = sender.send(format!(
+                    "…[stderr 共 {total} 字节，仅保留尾部 {} 字节]\n{text}",
+                    text.len()
+                ));
+            } else {
+                let _ = sender.send(text);
+            }
+        })?;
+    Ok(receiver)
+}
+
+/// 每任务 deadline 看门狗：到点触发 cancel token；`disarm()` 在执行正常返回后停止。
+/// 用独立的 finished 标志而不是 cancel token 来停止——否则正常完成的任务会被误判取消。
+pub(crate) struct DeadlineWatch {
+    finished: Arc<AtomicBool>,
+    monitor: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeadlineWatch {
+    pub(crate) fn disarm(&self) {
+        self.finished.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for DeadlineWatch {
+    fn drop(&mut self) {
+        self.disarm();
+        if let Some(monitor) = self.monitor.take() {
+            let _ = monitor.join();
+        }
+    }
+}
+
+pub(crate) fn spawn_deadline_watch(cancel: CancelToken, timeout_secs: u64) -> DeadlineWatch {
+    let finished = Arc::new(AtomicBool::new(false));
+    let monitor_finished = finished.clone();
+    let timeout = std::time::Duration::from_secs(timeout_secs.max(1));
+    let monitor = std::thread::Builder::new()
+        .name("a7-deadline".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            while !monitor_finished.load(Ordering::SeqCst) {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if started.elapsed() >= timeout {
+                    cancel.cancel();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+        .ok();
+    DeadlineWatch { finished, monitor }
+}
+
 /// 取消监视器只按 PID 给进程组发信号，不持有 `Child`，也不参与 wait/reap。
 pub(crate) struct ChildCancellation {
     finished: Arc<AtomicBool>,
@@ -837,7 +1001,7 @@ pub trait Executor {
     /// 但引擎调不到"。其余方法是**可选能力的收窄覆盖**，默认都转发到它。
     ///
     /// 早期版本有 5 个互相嵌套的默认方法，导致真实执行器实现 `execute_task`
-    /// 却被默认链跳过、上游与事件全部丢失（详见 docs/REVIEW-2026-12-04）。
+    /// 却被默认链跳过、上游与事件全部丢失（2026-12-04 评审发现）。
     fn execute_task(
         &mut self,
         task: &TaskSpec,

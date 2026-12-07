@@ -41,14 +41,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: 测试
-        # 这 3 个测试真实调用 codex/claude CLI 并消耗模型额度，CI 显式跳过。
-        # 不用 --skip real 宽匹配，以免跳过 runtime::codex::tests 的两个纯回放测试：
-        # parses_recorded_real_session 和 check_command_result_is_recorded_with_real_exit_code。
-        run: >-
-          cargo test --locked --all-targets --
-          --skip e2e_runs_real_claude
-          --skip e2e_runs_real_codex_and_reports_process_events
-          --skip real_executor_receives_upstream_and_emits_events
+        # 3 项真实模型测试已标 #[ignore]：默认不运行、不访问模型。
+        # 需要真实调用时显式 `cargo test -- --ignored`，缺依赖或调用失败必须失败。
+        run: cargo test --locked --all-targets
 
       - name: Release 构建
         run: cargo build --release --locked

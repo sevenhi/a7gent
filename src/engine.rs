@@ -9,6 +9,7 @@ use crate::gate;
 use crate::plan::Plan;
 use crate::scheduler::{self, ScheduleInput};
 use crate::store::{EventEnvelope, Store};
+use std::process::Command;
 
 /// 并行 step 收尾时等待执行线程退出的有界回收窗口。
 ///
@@ -463,6 +464,53 @@ impl<'a> Engine<'a> {
             .collect())
     }
 
+    /// Core 自己采集任务要求的 diff 工件：`git status --porcelain` + `git diff`。
+    /// Agent 的最终回复只是自述，不能当作 diff；零变更时不产出 diff 工件，
+    /// `ArtifactRequired { kind: "diff" }` 门禁随之失败。
+    fn core_diff_evidence(
+        &self,
+        task: &crate::plan::TaskSpec,
+        exec: &crate::domain::ExecutionId,
+    ) -> Result<crate::domain::AgentEvidence, EngineError> {
+        let wants_diff = task.gates.iter().any(|gate| {
+            matches!(
+                gate,
+                crate::plan::Gate::ArtifactRequired { kind } if kind == "diff"
+            )
+        });
+        if !wants_diff {
+            return Ok(crate::domain::AgentEvidence::default());
+        }
+        // 没有 workspace 就无法采集：视作没有 diff 产物，门禁会以"缺少必需产物"失败。
+        let Some(ws) = &self.workspace else {
+            return Ok(crate::domain::AgentEvidence::default());
+        };
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(ws)
+            .output();
+        let diff = Command::new("git").args(["diff"]).current_dir(ws).output();
+        // git 不可用或目录不是仓库：视作无法产出 diff，门禁会以"缺少必需产物"失败。
+        let (Ok(status), Ok(diff)) = (status, diff) else {
+            return Ok(crate::domain::AgentEvidence::default());
+        };
+        let status_text = String::from_utf8_lossy(&status.stdout).into_owned();
+        let mut evidence = crate::domain::AgentEvidence::default();
+        if !status_text.trim().is_empty() {
+            evidence.artifacts.push(crate::domain::Artifact {
+                id: crate::domain::ArtifactId::new(),
+                task_id: exec.task_id,
+                kind: "diff".into(),
+                reference: format!(
+                    "== git status --porcelain ==\n{status_text}\n== git diff ==\n{}",
+                    String::from_utf8_lossy(&diff.stdout)
+                ),
+                attempt: exec.attempt,
+            });
+        }
+        Ok(evidence)
+    }
+
     /// 脚本体自身成败对应的 Engine After 记录：`check_id` 固定为 `"script"`；
     /// 需要按声明的 check_id 落证时，由 `script_outcome` 改写。
     fn script_check(run: &crate::runner::ScriptRun) -> crate::domain::CheckResult {
@@ -704,7 +752,26 @@ impl<'a> Engine<'a> {
                 let thread = std::thread::Builder::new()
                     .name(format!("a7-script-{id}"))
                     .spawn(move || {
+                        // 脚本与 Agent 共用同一并发上限：否则混合计划的并行度会超出 Plan.max_parallel。
+                        loop {
+                            {
+                                let mut available = permits
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if *available > 0 {
+                                    *available -= 1;
+                                    break;
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
                         if cancel.is_cancelled() {
+                            {
+                                let mut available = permits
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                *available += 1;
+                            }
                             let _ = tx.send((id, exec_id, Err("脚本已取消".into()), mailbox));
                             return;
                         }
@@ -736,6 +803,13 @@ impl<'a> Engine<'a> {
                             &rerun,
                             format!("脚本执行完成（exit={:?}）", run.exit_code),
                         );
+                        // 先释放槽位，再回传结果：与 Agent 线程一致。
+                        {
+                            let mut available = permits
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *available += 1;
+                        }
                         let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox));
                     })
                     .map_err(|e| EngineError::Store(format!("无法创建脚本线程: {e}")))?;
@@ -925,6 +999,16 @@ impl<'a> Engine<'a> {
                         let empty = crate::domain::AgentEvidence::default();
                         let mut engine_increment = engine_evidence;
                         let is_script = matches!(task.kind, crate::plan::TaskKind::Script { .. });
+                        if !is_script
+                            && !outcome
+                                .evidence
+                                .artifacts
+                                .iter()
+                                .any(|artifact| artifact.kind == "diff")
+                        {
+                            let core = self.core_diff_evidence(&task, &exec_id)?;
+                            engine_increment.artifacts.extend(core.artifacts);
+                        }
                         if is_script {
                             engine_increment
                                 .artifacts
@@ -1288,6 +1372,10 @@ impl<'a> Engine<'a> {
             // 取消轮询器覆盖整个可取消区间：执行 + 引擎检查。
             // 与 `registration` 一样保留到本次循环迭代结束。
             let _poller = self.spawn_cancellation_poller(cancel.clone());
+            // 每任务整体 deadline：到点触发取消，由统一的取消路径回收进程并判失败。
+            // 用独立的 finished 标志停止看门狗，而不是 cancel token——
+            // 否则正常完成的任务会在"执行返回 → 看门狗停止"之间被误判取消。
+            let deadline = crate::executor::spawn_deadline_watch(cancel.clone(), task.timeout_secs);
 
             // Script 节点：引擎直接执行，**不经过 Executor**（M7）。
             let outcome = if let crate::plan::TaskKind::Script {
@@ -1341,6 +1429,8 @@ impl<'a> Engine<'a> {
                         .register(self.run_id, id, exec.supports_mailbox());
                 exec.execute_full(&task, &upstream, sink, &cancel, mailbox_session.receiver())
             };
+            // 执行已返回：停掉 deadline 看门狗。
+            deadline.disarm();
             // `registration` 与 `_poller` 在此仍存活，覆盖下面的引擎检查；
             // 本次循环迭代结束时自然 drop。
             self.record_prefix_delivery(id, &mailbox)?;
@@ -1403,6 +1493,11 @@ impl<'a> Engine<'a> {
             // `merge_engine_at` 合并，否则会被降级成 Agent 而被 EngineOnly 门禁拒绝。
             let mut merged = self.store.evidence(self.run_id, id)?;
             self.merge_reproduction_links_into(&mut merged, &reproduction_links)?;
+            // diff 等需要真实来源的产物由 Core 采集，不信 Agent 自述。
+            if !outcome.evidence.artifacts.iter().any(|a| a.kind == "diff") {
+                let core_artifacts = self.core_diff_evidence(&task, &exec_id)?;
+                engine_evidence.artifacts.extend(core_artifacts.artifacts);
+            }
             let empty = crate::domain::AgentEvidence::default();
             let mut engine_increment = engine_evidence;
             let is_script = matches!(task.kind, crate::plan::TaskKind::Script { .. });
@@ -1519,7 +1614,9 @@ impl<'a> Engine<'a> {
                                 (self.clock)(),
                             )?;
                             report.failed.push((id, reason));
-                            continue;
+                            // 返工重置了上游及其后代：本轮已构建的 ready 快照已经过期，
+                            // 兄弟任务不能再用返工前的产物执行。结束本轮，下一轮重算。
+                            break;
                         }
 
                         self.commit_task_parts(
@@ -1746,6 +1843,14 @@ impl<'a> Engine<'a> {
         reason: &str,
         report: &mut StepReport,
     ) -> Result<bool, EngineError> {
+        // 终态 Run 不能再被返工改写：验收/失败/取消之后的历史是定稿的审计记录。
+        if let Some(state) = self.store.run_state(self.run_id)? {
+            if state.is_terminal() {
+                return Err(EngineError::Store(format!(
+                    "Run 已处于终态 {state:?}，拒绝返工"
+                )));
+            }
+        }
         let Some(spec) = self.plan.task(requester) else {
             return Err(EngineError::Store(format!("返工请求方 {requester} 不存在")));
         };
@@ -1968,17 +2073,22 @@ impl<'a> Engine<'a> {
                 continue;
             };
             let evidence = self.store.evidence(self.run_id, *dep)?;
-            if evidence.artifacts.is_empty() {
+            // 只取上游**当前有效代**的产物：返工/重试后的旧结论已作废，
+            // 不能与新代产物一起进入下游 prompt。
+            let current_attempt = self.store.attempts(self.run_id, *dep)?;
+            let artifacts: Vec<(String, String)> = evidence
+                .artifacts
+                .iter()
+                .filter(|a| a.attempt == current_attempt)
+                .map(|a| (a.kind.clone(), a.reference.clone()))
+                .collect();
+            if artifacts.is_empty() {
                 continue;
             }
             inputs.push(UpstreamInput {
                 task_title: spec.title.clone(),
                 role: spec.role.clone(),
-                artifacts: evidence
-                    .artifacts
-                    .iter()
-                    .map(|a| (a.kind.clone(), a.reference.clone()))
-                    .collect(),
+                artifacts,
             });
         }
         Ok(inputs)
@@ -2609,6 +2719,70 @@ mod mailbox_tests {
             Some(TaskState::Succeeded)
         );
         assert!(store.peek_mailbox(run_id, task_id).unwrap().is_empty());
+    }
+
+    /// S0-#6：执行中入队、从未投递的消息不能被成功清理误删。
+    #[test]
+    fn undelivered_message_survives_task_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a7.db");
+        let task = TaskSpec::new("t", "dev", Access::Read).gate(Gate::ArtifactRequired {
+            kind: "diff".into(),
+        });
+        let task_id = task.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let run_id = RunId::new();
+        let mailbox = MailboxRegistry::default();
+        let (ready, started) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (delivered_tx, _delivered_rx) = mpsc::channel();
+        let run_mailbox = mailbox.clone();
+        let execution_db = db.clone();
+        {
+            let mut store = Store::open(&execution_db).unwrap();
+            store.create_run(run_id, &plan, RunState::Draft).unwrap();
+        }
+        let execution = std::thread::spawn(move || {
+            let mut store = Store::open(&execution_db).unwrap();
+            let mut engine = Engine::new(&mut store, run_id)
+                .unwrap()
+                .with_mailbox_registry(run_mailbox);
+            engine.approve_plan().unwrap();
+            let mut executor = LiveMailboxExecutor {
+                ready,
+                release: release_rx,
+                delivered: delivered_tx,
+            };
+            engine.step(&mut executor).unwrap();
+        });
+        started.recv().unwrap();
+        // 执行中入队一条消息，但执行器立刻返回，不消费它。
+        {
+            let mut store = Store::open(&db).unwrap();
+            store
+                .enqueue_mailbox(run_id, task_id, "执行中补充")
+                .unwrap();
+        }
+        release_tx.send(()).unwrap();
+        execution.join().unwrap();
+        let store = Store::open(&db).unwrap();
+        assert_eq!(
+            store.task_state(run_id, task_id).unwrap(),
+            Some(TaskState::Succeeded)
+        );
+        let pending = store.peek_mailbox(run_id, task_id).unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "未投递的消息必须保留给下一轮，实际: {pending:?}"
+        );
+        assert_eq!(pending[0].text, "执行中补充");
     }
 
     struct LiveMailboxExecutor {
@@ -4953,6 +5127,44 @@ mod streaming_tests {
                 // 这样测的是"返工触发取消"，而不是被 root 的耗时干扰。
                 slow_work: self.work,
             })
+        }
+    }
+
+    /// S0-#9：终态 Run 拒绝返工。
+    #[test]
+    fn terminal_run_rejects_rework() {
+        let store = Store::open_in_memory().unwrap();
+        let mut store = store;
+        let run = RunId::new();
+        let mut plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", crate::domain::Access::Read)],
+            max_parallel: 1,
+        };
+        plan.tasks
+            .push(TaskSpec::new("d", "dev", crate::domain::Access::Read));
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut report = StepReport {
+            started: vec![],
+            succeeded: vec![],
+            failed: vec![],
+            skipped: vec![],
+            awaiting_human: vec![],
+            run_state: RunState::Accepted,
+            events: vec![],
+        };
+        {
+            let mut engine = Engine::new(&mut store, run).unwrap();
+            engine.set_run_state_stub(RunState::Cancelled).unwrap();
+            let err = engine
+                .rework(plan.tasks[0].id, "reason", &mut report)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("终态"),
+                "应明确拒绝终态返工: {err}"
+            );
         }
     }
 

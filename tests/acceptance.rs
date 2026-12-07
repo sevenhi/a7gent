@@ -1,4 +1,4 @@
-//! 端到端验收：覆盖 docs/PLAN.md 第 11 节的 M0–M3 验收标准。
+//! 端到端验收：覆盖最初方案（v0.1）M0–M3 的验收标准。
 //!
 //! 这些测试只走公开 API，模拟外部调用方（CLI / 未来的 HTTP 层）。
 
@@ -1187,5 +1187,120 @@ fn repro_r5_cli_parallel_demo_mode_reaches_accepted() {
         output.status.success() && stdout.contains("结果: 已验收"),
         "R5 复现：演示执行器 + --parallel 2 未能跑到已验收\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
+    );
+}
+
+/// 记录每次执行看到的上游工件，并给 U 的产出打上代号便于区分新旧代。
+#[derive(Default)]
+struct ReworkRecorder {
+    log: Vec<(String, usize, Vec<String>)>,
+}
+
+impl a7gent::executor::Executor for ReworkRecorder {
+    fn execute_task(
+        &mut self,
+        task: &TaskSpec,
+        upstream: &[a7gent::executor::UpstreamInput],
+        _sink: &mut dyn a7gent::runtime::ProcessSink,
+    ) -> Result<a7gent::executor::TaskOutcome, a7gent::executor::ExecError> {
+        let kinds: Vec<String> = upstream
+            .iter()
+            .flat_map(|u| u.artifacts.iter().map(|(k, _)| k.clone()))
+            .collect();
+        let nth = self.log.iter().filter(|s| s.0 == task.title).count() + 1;
+        self.log.push((task.title.clone(), nth, kinds));
+        if task.title == "U" {
+            Ok(a7gent::executor::TaskOutcome {
+                evidence: a7gent::domain::AgentEvidence {
+                    artifacts: vec![a7gent::domain::Artifact {
+                        id: a7gent::domain::ArtifactId::new(),
+                        task_id: TaskId::new(),
+                        kind: format!("u-gen-{nth}"),
+                        reference: "ref".into(),
+                        attempt: 0,
+                    }],
+                    ..Default::default()
+                },
+                self_report: format!("U 第 {nth} 次执行"),
+                ..Default::default()
+            })
+        } else {
+            Ok(a7gent::executor::TaskOutcome::default())
+        }
+    }
+}
+
+/// S0-#7（B-1）：串行路径触发返工后必须结束本轮，兄弟任务不能消费返工前的产物。
+/// 计划：U → A（门禁恒失败，reject_to=U）、U → B。
+#[test]
+fn serial_rework_ends_round_before_dispatching_stale_sibling() {
+    let u = TaskSpec::new("U", "dev", Access::Read);
+    let u_id = u.id;
+    let a = TaskSpec::new("A", "dev", Access::Read)
+        .depends_on(u_id)
+        .gate(Gate::ArtifactRequired {
+            kind: "never-produced".into(),
+        })
+        .reject_to(u_id);
+    let b = TaskSpec::new("B", "dev", Access::Read).depends_on(u_id);
+    let b_id = b.id;
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![u, a, b],
+        // 与 bug-fix / feature 模板一致：ready 快照一次可含 2 个任务。
+        max_parallel: 2,
+    };
+    plan.validate().unwrap();
+
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+
+    let mut rec = ReworkRecorder::default();
+    {
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        for _ in 0..8 {
+            let report = engine
+                .step_with_sink(&mut rec, &mut a7gent::runtime::NoopSink)
+                .unwrap();
+            if report.run_state.is_terminal() {
+                break;
+            }
+        }
+    }
+
+    // B 必须在 U 的第二次执行之后派发，且看到的是新代产物。
+    let b_first = rec
+        .log
+        .iter()
+        .position(|(t, n, _)| t == "B" && *n == 1)
+        .expect("B 应被执行");
+    let u_second = rec
+        .log
+        .iter()
+        .position(|(t, n, _)| t == "U" && *n == 2)
+        .expect("U 应被返工重跑");
+    assert!(
+        b_first > u_second,
+        "B 必须晚于上游重跑（B@{b_first}，U#2@{u_second}）；执行序列: {:?}",
+        rec.log
+    );
+    assert_eq!(
+        rec.log[b_first].2.len(),
+        1,
+        "B 只应看到上游当前有效代的一份产物，不能混入返工前的旧结论: {:?}",
+        rec.log[b_first].2
+    );
+    assert!(
+        rec.log[b_first].2[0].starts_with("u-gen-"),
+        "应为上游产物: {:?}",
+        rec.log[b_first].2
+    );
+    assert_eq!(
+        store.task_state(run, b_id).unwrap(),
+        Some(TaskState::Succeeded)
     );
 }

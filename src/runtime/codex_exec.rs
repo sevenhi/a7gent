@@ -117,70 +117,7 @@ impl CodexExecExecutor {
     }
 
     fn prompt(&self, task: &TaskSpec, upstream: &[crate::executor::UpstreamInput]) -> String {
-        let mut p = String::new();
-        if !upstream.is_empty() {
-            p.push_str(
-                "你在一支多 Agent 团队里，下面是上游同事已完成的产出，必须基于它继续工作：\n",
-            );
-            let required_kinds = task
-                .gates
-                .iter()
-                .filter_map(|gate| match gate {
-                    crate::plan::Gate::ArtifactRequired { kind } => Some(kind.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            let (required, dependencies) =
-                crate::executor::select_required_artifacts(upstream, &required_kinds);
-            let (rendered, truncated) = crate::executor::render_prioritized_upstream(
-                &task.objective,
-                &task.title,
-                &required,
-                &dependencies,
-                self.budget,
-            );
-            p.push_str(&rendered);
-            if truncated {
-                p.push_str(
-                    "\n（注：上游内容为控制上下文长度已部分截断，需要细节时请自行读取相关文件。）\n",
-                );
-            }
-            p.push_str("\n---\n\n");
-        }
-        p.push_str(&format!("任务：{}\n", task.title));
-        p.push_str(&format!("角色：{}\n", task.role));
-        p.push_str(&format!(
-            "权限：{}\n",
-            match task.access {
-                crate::domain::Access::Read => "只读。只允许读取与检查，禁止修改任何文件。",
-                crate::domain::Access::Write => "可写。允许修改项目文件。",
-            }
-        ));
-        if !task.gates.is_empty() {
-            p.push_str("交付要求：\n");
-            for gate in &task.gates {
-                match gate {
-                    crate::plan::Gate::ArtifactRequired { kind } => {
-                        p.push_str(&format!("- 产出一份 {kind}\n"))
-                    }
-                    crate::plan::Gate::CommandCheck { check_id, .. } => {
-                        p.push_str(&format!("- 运行并确保检查 {check_id} 通过\n"))
-                    }
-                    crate::plan::Gate::ReproductionBaseline { check_id } => {
-                        p.push_str(&format!("- 复现缺陷，留下 {check_id} 的失败基线\n"))
-                    }
-                    crate::plan::Gate::ReproductionChanged { check_id } => {
-                        p.push_str(&format!("- 先证明 {check_id} 失败，修复后再证明通过\n"))
-                    }
-                    crate::plan::Gate::AgentReview { reviewer_role } => {
-                        p.push_str(&format!("- 以 {reviewer_role} 身份给出结论\n"))
-                    }
-                    crate::plan::Gate::HumanApproval => {}
-                }
-            }
-        }
-        p.push_str("\n完成后用一段话说明你做了什么。");
-        p
+        crate::executor::render_request(task, upstream, self.budget)
     }
 
     fn run_check(&self, command: &str, phase: CheckPhase) -> CheckResult {
@@ -303,6 +240,11 @@ impl CodexExecExecutor {
             .stdout
             .take()
             .ok_or_else(|| ExecError("无法读取 Agent 输出".into()))?;
+        // stderr 必须持续排空：子进程写满管道就会阻塞，表现为"卡住不返回"。
+        let stderr_tail = child
+            .stderr
+            .take()
+            .and_then(|stderr| crate::executor::spawn_stderr_drain(stderr, 16 * 1024).ok());
 
         let lines = crate::executor::spawn_line_reader(BufReader::new(stdout))
             .map_err(|e| ExecError(format!("启动输出读取线程失败: {e}")))?;
@@ -364,6 +306,10 @@ impl CodexExecExecutor {
         {
             return Err(ExecError(format!("取消 Agent 失败: {error}")));
         }
+        // 进程已退出：有界收取 stderr 尾部，用于失败诊断；不阻塞。
+        let stderr_tail = stderr_tail
+            .and_then(|rx| rx.recv_timeout(std::time::Duration::from_millis(200)).ok())
+            .unwrap_or_default();
         if cancelled {
             return Err(ExecError("Agent 执行已取消".into()));
         }
@@ -376,22 +322,10 @@ impl CodexExecExecutor {
         };
         if let Some(msg) = &facts.final_message {
             outcome.self_report = msg.clone();
-            // 只产出任务**要求**的产物种类，而不是自造一个名字。
-            let mut kinds: Vec<String> = task
-                .gates
-                .iter()
-                .filter_map(|g| match g {
-                    crate::plan::Gate::ArtifactRequired { kind } => Some(kind.clone()),
-                    _ => None,
-                })
-                .collect();
-            if kinds.is_empty() {
-                kinds.push("report".into());
-            }
-            kinds.sort();
-            kinds.dedup();
-            for kind in kinds {
-                outcome = outcome.artifact_with_content(&kind, msg);
+            // 最终回复只是 Agent 的**自述**，只能登记为 report；diff 等需要真实来源的
+            // 产物由 Core 自行采集（见 Engine::core_diff_evidence），不在这里复制。
+            if !msg.trim().is_empty() {
+                outcome = outcome.artifact_with_content("report", msg);
             }
         }
 
@@ -459,9 +393,10 @@ impl CodexExecExecutor {
 
         if !status.success() {
             return Err(ExecError(format!(
-                "Agent 进程退出码 {:?}；最终回复: {}",
+                "Agent 进程退出码 {:?}；最终回复: {}；stderr 尾部: {}",
                 status.code(),
-                facts.final_message.unwrap_or_else(|| "无".into())
+                facts.final_message.unwrap_or_else(|| "无".into()),
+                stderr_tail
             )));
         }
 
@@ -482,6 +417,17 @@ impl TaskOutcome {
         });
         self
     }
+}
+
+#[cfg(test)]
+fn check_codex_available() -> bool {
+    Command::new("codex")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// 便捷构造：把代码库路径解析成不可变引用，便于测试。
@@ -531,16 +477,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn check_codex_available() -> bool {
-        Command::new("codex")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
     }
 
     #[test]
@@ -823,13 +759,15 @@ mod tests {
         assert!(test_process::wait_dead(pid, Duration::from_secs(2)));
     }
 
-    /// 真实进程测试：需要本机安装并登录 codex，否则跳过（明确输出原因）。
+    /// 真实模型 E2E：默认 `#[ignore]`，显式 opt-in 后缺依赖或调用失败一律失败，
+    /// 不再打印 SKIP 后返回（那样的"通过"不构成证据）。
     #[test]
+    #[ignore = "真实调用 codex CLI，消耗模型额度；用 cargo test -- --ignored 显式启用"]
     fn e2e_runs_real_codex_and_reports_process_events() {
-        if !check_codex_available() {
-            eprintln!("SKIP: 本机没有 codex，跳过真实执行测试");
-            return;
-        }
+        assert!(
+            check_codex_available(),
+            "已显式启用真实模型测试，但本机没有可用的 codex CLI"
+        );
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
 
@@ -837,13 +775,9 @@ mod tests {
         let task = TaskSpec::new("读取文件内容", "investigator", Access::Read);
         let mut sink = CollectingSink::default();
 
-        let outcome = match exec.execute_task(&task, &[], &mut sink) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("SKIP: 真实 codex 执行不可用: {e}");
-                return;
-            }
-        };
+        let outcome = exec
+            .execute_task(&task, &[], &mut sink)
+            .expect("真实 codex 执行失败");
 
         assert!(!sink.events.is_empty(), "必须产生过程事件");
         // Agent 每次选用的命令不同（cat / find / git / ls），不能断言某一种具体动作。
@@ -916,18 +850,12 @@ mod provenance_probe {
     /// 导致真实执行器拿到空的 upstream、丢光事件。
     /// 本测试用真实子进程验证修复后不再发生。
     #[test]
+    #[ignore = "真实调用 codex CLI，消耗模型额度；用 cargo test -- --ignored 显式启用"]
     fn real_executor_receives_upstream_and_emits_events() {
-        if Command::new("codex")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| !s.success())
-            .unwrap_or(true)
-        {
-            eprintln!("SKIP: 无 codex");
-            return;
-        }
+        assert!(
+            check_codex_available(),
+            "已显式启用真实模型测试，但本机没有可用的 codex CLI"
+        );
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
 
@@ -942,13 +870,9 @@ mod provenance_probe {
         }];
 
         let mut sink = CollectingSink::default();
-        let out = match exec.execute_task(&task, &upstream, &mut sink) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("SKIP: {e}");
-                return;
-            }
-        };
+        let out = exec
+            .execute_task(&task, &upstream, &mut sink)
+            .expect("真实 codex 执行失败");
 
         // 1) 事件确实到达 sink（旧实现这里恒为空）
         assert!(!sink.events.is_empty(), "sink 必须收到过程事件");

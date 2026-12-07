@@ -60,64 +60,7 @@ impl ClaudeExecExecutor {
     }
 
     fn prompt(&self, task: &TaskSpec, upstream: &[UpstreamInput]) -> String {
-        let mut p = String::new();
-        if !upstream.is_empty() {
-            p.push_str(
-                "你在一支多 Agent 团队里，下面是上游同事已完成的产出，必须基于它继续工作：\n",
-            );
-            let required_kinds = task
-                .gates
-                .iter()
-                .filter_map(|gate| match gate {
-                    crate::plan::Gate::ArtifactRequired { kind } => Some(kind.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            let (required, dependencies) =
-                crate::executor::select_required_artifacts(upstream, &required_kinds);
-            let (rendered, truncated) = crate::executor::render_prioritized_upstream(
-                &task.objective,
-                &task.title,
-                &required,
-                &dependencies,
-                self.budget,
-            );
-            p.push_str(&rendered);
-            if truncated {
-                p.push_str("\n（注：上游内容已部分截断，需要细节时请自行读取文件。）\n");
-            }
-            p.push_str("\n---\n\n");
-        }
-        p.push_str(&format!("任务：{}\n角色：{}\n", task.title, task.role));
-        p.push_str(match task.access {
-            crate::domain::Access::Read => "权限：只读。只允许读取与检查，禁止修改任何文件。\n",
-            crate::domain::Access::Write => "权限：可写。允许修改项目文件。\n",
-        });
-        if !task.gates.is_empty() {
-            p.push_str("交付要求：\n");
-            for gate in &task.gates {
-                match gate {
-                    crate::plan::Gate::ArtifactRequired { kind } => {
-                        p.push_str(&format!("- 产出 {kind}\n"))
-                    }
-                    crate::plan::Gate::CommandCheck { check_id, .. } => {
-                        p.push_str(&format!("- 确保检查 {check_id} 通过\n"))
-                    }
-                    crate::plan::Gate::ReproductionBaseline { check_id } => {
-                        p.push_str(&format!("- 复现缺陷，留下 {check_id} 的失败基线\n"))
-                    }
-                    crate::plan::Gate::ReproductionChanged { check_id } => {
-                        p.push_str(&format!("- 先证明 {check_id} 失败，修复后再证明通过\n"))
-                    }
-                    crate::plan::Gate::AgentReview { reviewer_role } => {
-                        p.push_str(&format!("- 以 {reviewer_role} 身份给出结论\n"))
-                    }
-                    crate::plan::Gate::HumanApproval => {}
-                }
-            }
-        }
-        p.push_str("\n完成后用一段话说明你做了什么。");
-        p
+        crate::executor::render_request(task, upstream, self.budget)
     }
 
     fn run_check(&self, command: &str) -> CheckResult {
@@ -224,6 +167,11 @@ impl ClaudeExecExecutor {
             .stdout
             .take()
             .ok_or_else(|| ExecError("无法读取 Agent 输出".into()))?;
+        // stderr 必须持续排空：子进程写满管道就会阻塞，表现为"卡住不返回"。
+        let stderr_tail = child
+            .stderr
+            .take()
+            .and_then(|stderr| crate::executor::spawn_stderr_drain(stderr, 16 * 1024).ok());
 
         let lines = crate::executor::spawn_line_reader(BufReader::new(stdout))
             .map_err(|e| ExecError(format!("启动输出读取线程失败: {e}")))?;
@@ -286,6 +234,10 @@ impl ClaudeExecExecutor {
         {
             return Err(ExecError(format!("取消 Agent 失败: {error}")));
         }
+        // 进程已退出：有界收取 stderr 尾部，用于失败诊断；不阻塞。
+        let stderr_tail = stderr_tail
+            .and_then(|rx| rx.recv_timeout(std::time::Duration::from_millis(200)).ok())
+            .unwrap_or_default();
         if cancelled {
             return Err(ExecError("Agent 执行已取消".into()));
         }
@@ -298,24 +250,13 @@ impl ClaudeExecExecutor {
 
         if let Some(msg) = &facts.final_message {
             outcome.self_report = msg.clone();
-            let mut kinds: Vec<String> = task
-                .gates
-                .iter()
-                .filter_map(|g| match g {
-                    crate::plan::Gate::ArtifactRequired { kind } => Some(kind.clone()),
-                    _ => None,
-                })
-                .collect();
-            if kinds.is_empty() {
-                kinds.push("report".into());
-            }
-            kinds.sort();
-            kinds.dedup();
-            for kind in kinds {
+            // 最终回复只是 Agent 的**自述**，只能登记为 report；diff 等需要真实来源的
+            // 产物由 Core 自行采集（见 Engine::core_diff_evidence），不在这里复制。
+            if !msg.trim().is_empty() {
                 outcome.evidence.artifacts.push(Artifact {
                     id: ArtifactId::new(),
                     task_id: TaskId::default(),
-                    kind: kind.clone(),
+                    kind: "report".into(),
                     reference: msg.clone(),
                     attempt: 0,
                 });
@@ -378,7 +319,11 @@ impl ClaudeExecExecutor {
         }
 
         if !status.success() {
-            return Err(ExecError(format!("Agent 进程退出码 {:?}", status.code())));
+            return Err(ExecError(format!(
+                "Agent 进程退出码 {:?}；stderr 尾部: {}",
+                status.code(),
+                stderr_tail
+            )));
         }
         Ok(outcome)
     }
@@ -679,13 +624,15 @@ mod tests {
         assert!(test_process::wait_dead(pid, Duration::from_secs(2)));
     }
 
-    /// E4-3：真实 E2E。本机不可用则跳过并说明原因。
+    /// 真实模型 E2E：默认 `#[ignore]`，显式 opt-in 后缺依赖或调用失败一律失败，
+    /// 不再打印 SKIP 后返回（那样的"通过"不构成证据）。
     #[test]
+    #[ignore = "真实调用 claude CLI，消耗模型额度；用 cargo test -- --ignored 显式启用"]
     fn e2e_runs_real_claude() {
-        if !claude_available() {
-            eprintln!("SKIP: 本机没有 claude，跳过真实执行测试");
-            return;
-        }
+        assert!(
+            claude_available(),
+            "已显式启用真实模型测试，但本机没有可用的 claude CLI"
+        );
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.txt"), "hello from claude probe\n").unwrap();
 
@@ -693,13 +640,9 @@ mod tests {
         let task = TaskSpec::new("读取文件内容", "investigator", Access::Read);
         let mut sink = CollectingSink::default();
 
-        let outcome = match exec.execute_task(&task, &[], &mut sink) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("SKIP: 真实 claude 执行不可用: {e}");
-                return;
-            }
-        };
+        let outcome = exec
+            .execute_task(&task, &[], &mut sink)
+            .expect("真实 claude 执行失败");
 
         assert!(!sink.events.is_empty(), "必须产生过程事件");
         assert!(

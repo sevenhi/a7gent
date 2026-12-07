@@ -95,7 +95,16 @@ struct Request {
     path: String,
     query: String,
     body: String,
+    content_type: Option<String>,
+    origin: Option<String>,
+    host: Option<String>,
 }
+
+/// 请求体上限：控制命令与 mailbox 消息远小于此值。
+const MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// 请求头上限：防止畸形请求把内存拖垮。
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 impl Request {
     fn param(&self, key: &str) -> Option<&str> {
@@ -127,6 +136,14 @@ fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
     let request = match read_request(&mut stream) {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let status = if e.to_string().contains("body too large") {
+                413
+            } else {
+                400
+            };
+            return respond(&mut stream, status, "text/plain", &e.to_string());
+        }
         Err(e) => return respond(&mut stream, 400, "text/plain", &format!("bad request: {e}")),
     };
 
@@ -202,17 +219,40 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     };
 
     let mut content_length = 0usize;
+    let mut content_type: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut header_bytes = 0usize;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        header_bytes += line.len();
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "header too large",
+            ));
+        }
         let lower = line.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("content-length:") {
             content_length = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = lower.strip_prefix("content-type:") {
+            content_type = Some(v.trim().to_string());
+        } else if let Some(v) = lower.strip_prefix("origin:") {
+            origin = Some(v.trim().to_string());
+        } else if let Some(v) = lower.strip_prefix("host:") {
+            host = Some(v.trim().to_string());
         }
     }
 
+    if content_length > MAX_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "body too large",
+        ));
+    }
     let mut body = String::new();
     if content_length > 0 {
         let mut buf = vec![0u8; content_length];
@@ -231,13 +271,16 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
         path,
         query,
         body,
+        content_type,
+        origin,
+        host,
     }))
 }
 
+/// CORS 预检：UI 与服务同源，不需要跨源放行；外源一律拒绝。
 fn respond_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.write_all(
         b"HTTP/1.1 204 No Content\r\n\
-          Access-Control-Allow-Origin: *\r\n\
           Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
           Access-Control-Allow-Headers: Content-Type\r\n\
           Access-Control-Max-Age: 600\r\n\
@@ -254,6 +297,31 @@ fn write_action(
     request: &Request,
     path: &str,
 ) -> std::io::Result<()> {
+    // 来源校验：写端点会驱动真实 Agent 执行命令，不能接受任意来源。
+    // Origin 存在时必须与 Host 一致（浏览器跨站请求会带上外源 Origin）；
+    // 同源 curl / 测试客户端不带 Origin，允许。
+    if let Some(origin) = &request.origin {
+        let expected_host = request_host(request);
+        if !origin_is_same(origin, &expected_host) {
+            return respond_json_status(
+                stream,
+                403,
+                serde_json::json!({ "ok": false, "error": "拒绝跨站写请求" }),
+            );
+        }
+    }
+    // 内容类型必须是 JSON：浏览器"简单请求"（text/plain）不允许触发写操作。
+    let is_json = request
+        .content_type
+        .as_deref()
+        .is_some_and(|ct| ct.split(';').next().unwrap_or("").trim() == "application/json");
+    if !is_json {
+        return respond_json_status(
+            stream,
+            415,
+            serde_json::json!({ "ok": false, "error": "写请求要求 Content-Type: application/json" }),
+        );
+    }
     if !ctx.writes_allowed() {
         return respond_json_status(
             stream,
@@ -375,6 +443,21 @@ fn write_action(
             serde_json::json!({ "ok": false, "error": e.to_string() }),
         ),
     }
+}
+
+/// 从请求行里取 Host（请求对象未保存 Host 时，回退到 bind 地址的主机名）。
+fn request_host(request: &Request) -> String {
+    request.host.clone().unwrap_or_default()
+}
+
+fn origin_is_same(origin: &str, host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    origin
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        == host
 }
 
 fn respond_control_error(
@@ -553,8 +636,7 @@ fn stream_events(
         b"HTTP/1.1 200 OK\r\n\
           Content-Type: text/event-stream\r\n\
           Cache-Control: no-cache\r\n\
-          Connection: keep-alive\r\n\
-          Access-Control-Allow-Origin: *\r\n\r\n",
+          Connection: keep-alive\r\n\r\n",
     )?;
     stream.flush()?;
 
@@ -668,7 +750,6 @@ fn respond(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
          Connection: close\r\n\r\n{body}",
         body.len()
     )?;

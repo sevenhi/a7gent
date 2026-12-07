@@ -124,6 +124,13 @@ pub struct TaskSpec {
     /// 模板不需要填；`Plan::validate` 也不校验它。
     #[serde(default)]
     pub objective: String,
+    /// 单个任务的整体执行时限（秒）。超时后取消执行并判失败。
+    #[serde(default = "default_task_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_task_timeout() -> u64 {
+    600
 }
 
 fn default_max_reworks() -> u32 {
@@ -148,6 +155,7 @@ impl TaskSpec {
             max_reworks: default_max_reworks(),
             kind: TaskKind::Agent,
             objective: String::new(),
+            timeout_secs: default_task_timeout(),
         }
     }
 
