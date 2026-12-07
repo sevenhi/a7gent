@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>a7gent 深度评审与下一阶段整体方案 · 2026-12-07</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --card:#ffffff; --ink:#1d2433; --muted:#5b6472;
+    --line:#e3e6eb; --line-strong:#cfd4dc;
+    --accent:#2457d6; --accent-soft:#eef3ff;
+    --p0:#b42318; --p0-bg:#fef3f2; --p0-line:#f6c9c4;
+    --p1:#b54708; --p1-bg:#fffaeb; --p1-line:#f5d9a8;
+    --ok:#067647; --ok-bg:#ecfdf3;
+    --gap:#175cd3; --gap-bg:#eff8ff;
+    --code:#f3f4f6;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    font-size:15px; line-height:1.75;
+  }
+  .page{max-width:1180px;margin:0 auto;padding:28px 22px 80px}
+  header.hero{
+    background:linear-gradient(135deg,#101a33 0%,#1c3263 58%,#2457d6 100%);
+    color:#fff;border-radius:16px;padding:38px 40px 32px;margin-bottom:26px;
+    box-shadow:0 10px 30px rgba(16,26,51,.18);
+  }
+  header.hero .kicker{font-size:12.5px;letter-spacing:.16em;text-transform:uppercase;opacity:.72;margin-bottom:10px}
+  header.hero h1{margin:0 0 12px;font-size:34px;line-height:1.25;font-weight:700;letter-spacing:.01em}
+  header.hero .sub{font-size:16px;opacity:.9;max-width:900px}
+  header.hero .meta{display:flex;flex-wrap:wrap;gap:10px 22px;margin-top:22px;font-size:13px;opacity:.78}
+  header.hero .meta code{background:rgba(255,255,255,.14);color:#fff;padding:2px 7px;border-radius:5px}
+  nav.toc{
+    background:var(--card);border:1px solid var(--line);border-radius:12px;
+    padding:18px 22px;margin-bottom:26px;display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:4px 26px;
+  }
+  nav.toc a{color:var(--ink);text-decoration:none;font-size:14px;padding:3px 0;border-bottom:1px dashed transparent}
+  nav.toc a:hover{color:var(--accent);border-bottom-color:var(--accent)}
+  section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:30px 34px;margin-bottom:24px;box-shadow:0 1px 2px rgba(16,26,51,.04)}
+  h2{font-size:24px;margin:0 0 6px;letter-spacing:.01em}
+  h2 .no{color:var(--accent);font-weight:800;margin-right:8px}
+  h3{font-size:18px;margin:28px 0 10px}
+  h4{font-size:15.5px;margin:20px 0 8px}
+  p{margin:10px 0}
+  .lede{color:var(--muted);font-size:14.5px;margin:0 0 20px}
+  ul,ol{margin:10px 0;padding-left:24px}
+  li{margin:5px 0}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;background:var(--code);padding:1px 5px;border-radius:4px;font-size:.9em}
+  pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:18px 20px;overflow-x:auto;font-size:13px;line-height:1.6}
+  pre code{background:none;color:inherit;padding:0}
+  table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}
+  th,td{border:1px solid var(--line);padding:9px 11px;vertical-align:top;text-align:left}
+  th{background:#f2f4f7;font-weight:600;color:#344054;white-space:nowrap}
+  tbody tr:nth-child(even){background:#fbfcfd}
+  .nowrap{white-space:nowrap}
+  .badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:12px;font-weight:600;line-height:1.7;white-space:nowrap}
+  .b-p0{background:var(--p0-bg);color:var(--p0);border:1px solid var(--p0-line)}
+  .b-p1{background:var(--p1-bg);color:var(--p1);border:1px solid var(--p1-line)}
+  .b-ok{background:var(--ok-bg);color:var(--ok);border:1px solid #abefc6}
+  .b-gap{background:var(--gap-bg);color:var(--gap);border:1px solid #b2ddff}
+  .b-e{background:#f2f4f7;color:#475467;border:1px solid var(--line-strong);font-weight:500}
+  .callout{border-left:4px solid var(--accent);background:var(--accent-soft);border-radius:0 10px 10px 0;padding:16px 20px;margin:18px 0}
+  .callout.warn{border-left-color:var(--p1);background:var(--p1-bg)}
+  .callout.danger{border-left-color:var(--p0);background:var(--p0-bg)}
+  .callout.ok{border-left-color:var(--ok);background:var(--ok-bg)}
+  .callout p:first-child{margin-top:0}.callout p:last-child{margin-bottom:0}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .stat{background:#fbfcfd;border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+  .stat .n{font-size:26px;font-weight:750;color:var(--accent);line-height:1.2}
+  .stat .l{font-size:13px;color:var(--muted);margin-top:4px}
+  .muted{color:var(--muted)}
+  .small{font-size:13px}
+  .src{font-size:12.5px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .checklist{list-style:none;padding-left:0}
+  .checklist li{padding-left:28px;position:relative}
+  .checklist li::before{content:"✓";position:absolute;left:0;top:0;color:var(--ok);font-weight:700}
+  .crosslist li::before{content:"×";color:var(--p0)}
+  hr.soft{border:none;border-top:1px solid var(--line);margin:26px 0}
+  footer{color:var(--muted);font-size:12.5px;text-align:center;padding:20px 10px 0;line-height:1.9}
+  @media (max-width:820px){
+    .page{padding:14px 10px 50px}
+    header.hero{padding:26px 22px;border-radius:12px}
+    header.hero h1{font-size:26px}
+    section{padding:22px 18px;border-radius:10px}
+    .grid2,.grid3{grid-template-columns:1fr}
+    table{font-size:13px}
+    th,td{padding:7px 8px}
+  }
+  @media print{
+    body{background:#fff}
+    section,header.hero,nav.toc{box-shadow:none;border:1px solid #ddd;break-inside:avoid}
+    header.hero{background:#1c3263 !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    nav.toc{display:none}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="hero">
+  <div class="kicker">DEVFLOW · 深度评审 / 可执行规划 · 2026-12-07</div>
+  <h1>a7gent：功能完备性评估<br>与下一阶段整体方案</h1>
+  <div class="sub">基于 <code>3079865</code> 基线，综合主线程直读、Reviewer 复现审查、Reviewer 交叉评审、Designer 规划草案与用户提供的第三方审查，给出结论、缺陷清单与 v0.5+ 路线。只读评审，未修改任何业务代码。</div>
+  <div class="meta">
+    <span>仓库 <code>a7gent</code></span>
+    <span>HEAD <code>3079865</code></span>
+    <span>全库 17,501 行 · Rust</span>
+    <span>284 项测试通过（3 项真实模型测试不计入）</span>
+  </div>
+</header>
+
+<nav class="toc">
+  <a href="#s0">0 · 结论摘要</a>
+  <a href="#s1">1 · 评审基线与方法</a>
+  <a href="#s2">2 · 功能完备性：承诺与现实</a>
+  <a href="#s3">3 · 关键缺陷清单</a>
+  <a href="#s4">4 · 实现合理性评估</a>
+  <a href="#s5">5 · 下一阶段整体方案</a>
+  <a href="#s6">6 · 里程碑与验收标准</a>
+  <a href="#s7">7 · 交叉评审与分歧裁决</a>
+  <a href="#s8">8 · 风险、未决项与发布门槛</a>
+  <a href="#s9">9 · 附录：证据与复现入口</a>
+</nav>
+
+<!-- ======================= 0 ======================= -->
+<section id="s0">
+  <h2><span class="no">0</span>结论摘要</h2>
+
+  <div class="callout danger">
+    <p><strong>一句话结论：</strong>a7gent 的状态机、门禁、代际栅栏与故障测试是真实资产，方向正确；但“用户给一个真实目标 → Agent 收到它 → 产出可信证据 → 人工放行后继续 → 拿到结果”这条主链路尚未闭合。当前应<strong>先止血、再收敛执行生命周期</strong>，而不是扩张 Planner、Fleet 或重做前端。</p>
+  </div>
+
+  <div class="grid3">
+    <div class="stat"><div class="n">9</div><div class="l">P0 级缺陷（阻断“可信单机工作台”验收，含两轮独立审查交叉确认的 B-1 / B-2）</div></div>
+    <div class="stat"><div class="n">3</div><div class="l">需要立即修的根因：目标丢失 / 证据不可信 / 放行后无人执行</div></div>
+    <div class="stat"><div class="n">10</div><div class="l">立即补丁项（先写失败用例再修，见 5.1）</div></div>
+  </div>
+
+  <h3>0.1 v0.5 主题推荐</h3>
+  <p><strong>「可信单机闭环」——让一个真实目标在真实工作区里跑得动、看得住、停得下、接得上、验得了。</strong></p>
+  <p>不是“再加几个功能”，而是把已有的编排内核变成可依赖的行为。具体拆成四件事：</p>
+  <ol>
+    <li><strong>目标真正到达 Agent</strong>——修 R1：首任务 prompt 目前不含用户目标。</li>
+    <li><strong>证据真正可信</strong>——修 R6：任意文本都会被复制成要求的产物类型，伪 diff 可通过门禁。</li>
+    <li><strong>人工放行后真的继续</strong>——修 R3/R4：控制面只改数据库，没有执行 owner；租约不构成所有权边界。</li>
+    <li><strong>执行过程可控</strong>——修 R2/R5/R7：stderr 阻塞、HTTP 无授权、mailbox 丢消息。</li>
+  </ol>
+  <p class="small muted">落地顺序经交叉评审调整：<strong>立即补丁 → M12' 单循环收敛 → M13' 所有权最小版 + CLI 续跑 → M14' 常驻 owner + 可信交付 + UI → M15' 开箱发布</strong>。理由见 7.4。</p>
+
+  <h3>0.2 如果只做三件事</h3>
+  <table>
+    <thead><tr><th style="width:34px">#</th><th>动作</th><th>为什么是它</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><strong>把 objective 无条件注入每个任务的 prompt</strong>，两个适配器共用一个 request renderer</td><td>不做这件事，三个内置模板的首任务都在“不知道要干什么”的情况下执行；后面所有门禁与审查都建立在错误的输入上。<span class="badge b-e">E2 亲验</span></td></tr>
+      <tr><td>2</td><td><strong>建立最小 typed artifact / baseline 契约</strong>：diff 必须来自真实 Git 采集，无变更必须显式声明</td><td>否则“有证据”只是“有标签”，Agent 回一句“未做任何实现”也能满足 diff 门禁。<span class="badge b-e">E2 亲验</span></td></tr>
+      <tr><td>3</td><td><strong>引入 RunSupervisor（先最小版）与显式 <code>resume</code></strong>，先取租约再恢复；控制命令只表达意图</td><td>人工门禁与暂停之后没有进程继续推进，UI 上点“放行”只会看到状态变 Running，下游永远 Pending。<span class="badge b-e">E4 交叉复验</span></td></tr>
+    </tbody>
+  </table>
+
+  <h3>0.3 与既有规划的关系</h3>
+  <table>
+    <thead><tr><th>来源</th><th>原主张</th><th>本方案裁决</th></tr></thead>
+    <tbody>
+      <tr><td>Designer 草案</td><td>v0.5 = M12 双循环收敛 → M13 人工在环 → M14 Planner → M15 开箱</td><td><strong>骨架采纳，两处改动</strong>：里程碑边界按“最小可用改进”重划（所有权拆 min / full 两段，可信 diff 提到人工在环之前）；Planner 从 v0.5 主轴降为 <strong>v0.6 首项</strong>（理由见 5.3 与 7.4）。Designer 清单里 R1、R6 两条 P0 完全缺席，已补入补丁批。</td></tr>
+      <tr><td>用户提供的第三方审查</td><td>S0 止血 → S1 所有权 → S2 单循环+续跑 → S3 可信交付 → S4 工作台 → S5 后端扩展</td><td><strong>事实全部采纳，路线改一处</strong>：S1 全量作为 S2 硬前置是唯一的过度串行——把用户最快能感知的改进（“能继续跑”）压到两个大工程之后。定稿拆成 S1-min（随 M13'）与 S1-full（随 v0.6），单循环收敛提到所有权之前。</td></tr>
+      <tr><td>Reviewer 深度审查（第一轮）</td><td>B-1/B-2 返工缺陷（E4）、B-3 恢复入口、B-4 超时、B-5 写保护、双驱动循环为结构性根因</td><td><strong>全部采纳</strong>；B-1/B-2 并入立即补丁，B-3 并入 M13'，B-4/B-5 并入立即补丁。B-1 是另两份规划都漏掉的一条，已进补丁 #7。</td></tr>
+      <tr><td>Reviewer 交叉评审（第二轮）</td><td>四条 P0 独立复验（均 E4 成立）；对本轮结论的三处更正；三处排序冲突的裁决建议</td><td><strong>采纳并落进正文</strong>：测试口径统一为 284（见 1.1）、复验门禁结论改写（见 3.3）、R3 判定精确化（见 3.1）、R4 暴露面限定（见 3.1 与 7.1）。分歧见 7.4。</td></tr>
+      <tr><td>主线程独立盘点</td><td>Planner 是定位与实现的最大缺口；复验闭环为真；engine.rs 规模判断需扣除测试</td><td><strong>部分修正</strong>：Planner 缺口成立，但在 R1/R6 修好前不具备落地前提；复验闭环为真经主线程与 Reviewer 两轮独立核对共同确认（见 3.3）。<strong>没有任何模块建议推倒重写。</strong></td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout warn">
+    <p><strong>成熟度判断（E1）：</strong>“带故障测试的单机编排内核原型”。不建议用完成百分比描述，也不建议继续宣称 M0–M11 全部验收完成——模块存在不等于端到端可用。测试全绿与产品可用必须分开判断。</p>
+  </div>
+</section>
+
+<!-- ======================= 1 ======================= -->
+<section id="s1">
+  <h2><span class="no">1</span>评审基线与方法</h2>
+  <p class="lede">五路输入相互校验；主线程对全部 P0 做了独立代码核对，Reviewer 对四条关键 P0 做了第二轮复现，避免单一来源的结论被直接采信。</p>
+
+  <h3>1.1 代码基线</h3>
+  <table>
+    <tbody>
+      <tr><th style="width:170px">提交</th><td><code>30798658bc24daa763db5c342828268c41360f1b</code>（<em>fix: close cancellation, reproduction-gate and rework gaps</em>）</td></tr>
+      <tr><th>工作区</th><td>评审开始时干净；评审过程只读，未修改业务代码</td></tr>
+      <tr><th>规模</th><td>全库 17,501 行；<code>engine.rs</code> 7,312 行，其中约 4,780 行为内嵌测试，生产代码约 2,530 行（占全库生产代码约 28%）</td></tr>
+      <tr><th>依赖</th><td>仅 <code>rusqlite</code> / <code>serde</code> / <code>uuid</code>；无异步运行时、无 HTTP 框架、无 CLI 框架</td></tr>
+      <tr><th>测试</th><td>238 项 lib（默认跳过 3 项真实模型测试，实际通过 235）+ 33 acceptance + 16 server = <strong>284 通过</strong>；<code>fmt</code> / <code>clippy -D warnings</code> / release 构建均通过。<strong>验收口径固定为 284</strong>：那 3 项是普通 <code>#[test]</code>，缺 CLI 或调用失败时打印 SKIP 后 return（<code>codex_exec.rs:830/843/928/948</code>），它们的“通过”不构成证据（C3，补丁 #1）</td></tr>
+      <tr><th>索引</th><td>CodeGraph <code>READY</code>，解析错误 0；自动同步因历史磁盘满被禁用，定位以当前源码复核为准</td></tr>
+    </tbody>
+  </table>
+
+  <h3>1.2 证据等级</h3>
+  <table>
+    <thead><tr><th style="width:110px">等级</th><th>含义</th><th>使用限制</th></tr></thead>
+    <tbody>
+      <tr><td><span class="badge b-e">E1</span></td><td>设计判断、建议或待验证目标</td><td>不是现有能力的证明；规划章节默认 E1</td></tr>
+      <tr><td><span class="badge b-e">E2</span></td><td>精确源码位置、实际调用关系</td><td>支持定位，不等同于实测</td></tr>
+      <tr><td><span class="badge b-e">E3</span></td><td>逐步走完失败路径，证明某坏情况不可达</td><td>仅“看起来有保护”不算 E3</td></tr>
+      <tr><td><span class="badge b-e">E4</span></td><td>测试或脚本调用当前真实代码，带断言验证行为</td><td>假 CLI 使用真实适配器与进程，不等于真实模型质量验证</td></tr>
+      <tr><td><span class="badge b-e">E5</span></td><td>真实目标应用 / 部署环境复现</td><td>本轮未做真实模型、远程设备、浏览器攻击或长期运行验收</td></tr>
+    </tbody>
+  </table>
+
+  <h3>1.3 五路输入</h3>
+  <table>
+    <thead><tr><th style="width:190px">来源</th><th>内容</th><th>证据等级</th></tr></thead>
+    <tbody>
+      <tr><td>主线程独立盘点</td><td>直读 <code>main.rs</code> / <code>workflow.rs</code> / <code>engine.rs</code> / <code>gate.rs</code> / <code>server.rs</code>，亲跑全量测试与演示模式命令；本轮另对 R1–R7 逐条复核</td><td>E2–E4</td></tr>
+      <tr><td>Reviewer 深度审查</td><td><code>/tmp/a7gent-plan-20261207/reviewer-report.md</code>；B-1/B-2 用 <code>tests/zz_serial_rework_gap.rs</code> 等探针复现，B-3/B-4/B-5 给出代码定位</td><td>E2–E4</td></tr>
+      <tr><td>Designer 规划草案</td><td><code>/tmp/a7gent-plan-20261207/designer-plan.md</code>；五承诺矩阵、M12–M15、优先级矩阵、对 Reviewer 疑问的立场</td><td>E1–E4</td></tr>
+      <tr><td>用户提供的第三方审查</td><td><code>docs/REVIEW-AND-PLAN-2026-12-07.html</code>；P0 R1–R6、P1 R7–R9、S0–S5 路线，探针源在 <code>/tmp/a7gent-review-20261207/</code></td><td>E2–E4</td></tr>
+      <tr><td>Reviewer 交叉评审</td><td><code>/tmp/a7gent-plan-20261207/reviewer-plan-review.md</code>；对 R1/R3/R4/R6 逐条复验（<code>zz_p0_r1_r6.rs</code>、<code>zz_p0_r4.rs</code>、R3 真实 serve + 临时库的 HTTP 全生命周期），并对比两份规划的覆盖与排序</td><td>E2–E4</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout">
+    <p><strong>本轮复核声明：</strong>R1、R2、R4、R5、R6、R7 六条 P0/P1 由主线程直接读当前 HEAD 源码确认机制（E2）；R1、R3、R4、R6 另由 Reviewer 用真实 Engine + 真实适配器 + 假 CLI / 真实 serve 进程复验到 E4（结论见 7.1）。B-1 的复现探针由 Reviewer 编写、主线程独立复跑通过（E4）。<code>runner.rs</code> 的无界等待与复现门禁绕过在 <code>3079865</code> 已关闭，本轮按“已修复”处理而非现行缺陷（见 3.4）。真实模型、浏览器与远程设备场景本轮均未验收，不声称 E5。</p>
+  </div>
+</section>
+
+<!-- ======================= 2 ======================= -->
+<section id="s2">
+  <h2><span class="no">2</span>功能完备性：承诺与现实</h2>
+  <p class="lede">README 的五项承诺——可预览、可干预、可验收、过程人能看懂、可恢复——逐条对照代码与实跑。</p>
+
+  <h3>2.1 五承诺兑现矩阵</h3>
+  <table>
+    <thead><tr><th style="width:110px">承诺</th><th style="width:80px">判定</th><th>已兑现</th><th>缺口</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>可预览</strong></td><td><span class="badge b-p1">部分</span></td>
+        <td>Run 以 Draft 创建（<code>main.rs:240</code>）；Web snapshot 展示任务、角色、证据计数（<code>server.rs:169</code>、<code>web/app.js:62-102</code>）</td>
+        <td>CLI 创建后立即 <code>approve_plan()</code>（<code>main.rs:306</code>），执行前没有计划展示；任务清单在运行结束后才打印（<code>main.rs:371</code>）；无编辑计划的命令或端点；UI 不显示依赖关系</td>
+      </tr>
+      <tr>
+        <td><strong>可干预</strong></td><td><span class="badge b-p1">部分</span></td>
+        <td>控制面具备 cancel / pause / resume / approve / accept / mailbox（<code>control.rs:67-249</code>），不依赖 Engine 实例；UI 有五个控制按钮</td>
+        <td>mailbox 只有 API 入口，无 CLI、无 UI；CLI 运行中无法干预，只能另起 <code>serve</code> 跨进程操作；<strong>人工放行后没有执行 owner，下游不推进（R3）</strong>；无“打回上游”的人工入口</td>
+      </tr>
+      <tr>
+        <td><strong>可验收</strong></td><td><span class="badge b-p0">不成立</span></td>
+        <td>门禁只认当前 attempt 的证据（<code>gate.rs:33-220</code>）；人工放行绑定 attempt；<code>accept</code> 要求全部终态且无失败</td>
+        <td><strong>证据类型可被任意文本满足（R6）</strong>；CLI 的 <code>--approve</code> 自动放行全部人工门禁并自动验收（<code>main.rs:339-357</code>）；UI 只显示证据数量，无产物内容读取端点；内置模板审查任务只挂 <code>HumanApproval</code>，未使用 <code>AgentReview</code></td>
+      </tr>
+      <tr>
+        <td><strong>过程人能看懂</strong></td><td><span class="badge b-ok">基本成立</span></td>
+        <td>事件带人读摘要与机器细节；CLI 逐行打印摘要；UI 时间线默认摘要、原始细节折叠；首屏由 snapshot 的 <code>recent_events</code> 填充</td>
+        <td>无 <code>task_id</code> 的 run 级事件被 UI 丢弃（<code>app.js:192</code>）；活动列表无上限；运行中的活动不即时落库（R9），长时间任务页面看不到进展；CLI 结尾时间线直接打印 JSON payload</td>
+      </tr>
+      <tr>
+        <td><strong>可恢复</strong></td><td><span class="badge b-p0">不成立</span></td>
+        <td>状态与事件经 SQLite 原子迁移落盘；租约为单语句 CAS 并递增 generation；<code>recover_stale</code> 实现正确</td>
+        <td>CLI 每次新建 RunId 再对新 run 调 <code>recover_stale</code>（<code>main.rs:239</code>、<code>:294</code>），恒为空操作；没有 <code>resume</code> 或 <code>--run &lt;id&gt;</code> 入口；崩溃后的旧 run 永久停在 Running；默认不持久化</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>2.2 里程碑实况</h3>
+  <table>
+    <thead><tr><th style="width:150px">领域 / 里程碑</th><th>有效能力</th><th>尚未闭合</th><th style="width:90px">判定</th></tr></thead>
+    <tbody>
+      <tr><td>M0/M1 持久化、迁移、执行栅栏</td><td>状态事件事务、attempt/generation 提交拒绝、损坏数据报错与恢复入口有测试</td><td>恢复不是常驻 owner 生命周期；派发 claim 的租约期限、Run/Task 状态条件不完整（R4）</td><td><span class="badge b-p1">部分</span></td></tr>
+      <tr><td>M2 引擎检查与来源隔离</td><td>EngineOnly 不接受 Agent 自报检查；同命令复验已接入</td><td>检查缺受检代码版本与环境快照；复现命令取首个失败命令，无语义确认（R6）</td><td><span class="badge b-p1">机制有，语义不足</span></td></tr>
+      <tr><td>M3/M4 控制面、取消、并行回收</td><td>控制面不靠新建 Engine；跨进程取消可轮询；进程树回收、迟到结果丢弃有测试</td><td>暂停/人工确认后无常驻执行者（R3）；活动多在任务完成后落库；未确认退出不等于工作区安全</td><td><span class="badge b-p1">部分</span></td></tr>
+      <tr><td>M5 租约</td><td>CAS 获取、代际递增、旧 owner/generation 拒绝</td><td>CLI 不取租约；无生产心跳；过期租约仍可派发/提交；renew/release 无 generation 条件（R4）</td><td><span class="badge b-p0">基础 API</span></td></tr>
+      <tr><td>M6/M7 返工与脚本</td><td>返工预算、后代重置、脚本执行、脚本失败与复验关联有回归测试</td><td>串行返工派发陈旧兄弟快照（B-1）；旧代产物进下游（B-2/R8）；孤儿进程/工作区隔离、脚本并发限额不一致</td><td><span class="badge b-p0">有缺陷</span></td></tr>
+      <tr><td>M8 上下文与 Pausing</td><td>优先级打包、Pausing/Paused 状态与测试</td><td>根任务未传 objective（R1）；失败旧 attempt 产物进入下游（R8）；暂停后无自动续跑 owner</td><td><span class="badge b-p0">有缺陷</span></td></tr>
+      <tr><td>M9 独立审查</td><td>Core 记录 review subject，Gate 可判定不同 execution</td><td>适配器无结构化 verdict；只传角色名，无真实 profile 路由；内置模板改用人工门禁</td><td><span class="badge b-p1">人工兜底</span></td></tr>
+      <tr><td>M10 mailbox</td><td>数据库队列、同进程 registry、派发前输入前缀</td><td>真实适配器不支持热输入；成功时删除运行中未投递消息（R7）</td><td><span class="badge b-p1">接口在，语义不可靠</span></td></tr>
+      <tr><td>M11 Fleet</td><td>设备注册、能力字段、Run 唯一设备绑定</td><td>无远程配对、执行 daemon、断线补传或心跳线程（模块注释自述）</td><td><span class="badge b-gap">资源模型</span></td></tr>
+      <tr><td>Web 工作台 / SSE</td><td>静态 UI、快照、事件流、控制按钮可访问，有 HTTP 测试</td><td>无创建/恢复工作流、证据阅读页、多 Run 选择、可靠热消息；实时活动落库与重连协议未完善</td><td><span class="badge b-p1">原型</span></td></tr>
+      <tr><td>构建与 CI</td><td>固定工具链、locked 构建、fmt/clippy、release smoke</td><td>真实模型测试默认 <code>#[test]</code>，靠 CI skip 列表；失败后打印 SKIP 再 return 可能假绿（C3）</td><td><span class="badge b-p1">分层不足</span></td></tr>
+    </tbody>
+  </table>
+
+  <h3>2.3 功能性缺口（不是 bug，是能力缺失）</h3>
+  <table>
+    <thead><tr><th style="width:120px">领域</th><th>现状</th><th>影响</th></tr></thead>
+    <tbody>
+      <tr><td><strong>规划器</strong></td><td>三个固定模板，objective 只进 <code>Plan.objective</code>；<code>workflow.rs:3</code> 注释写“由 Planner 在运行期填充”，但代码里没有 Planner；<code>feature</code> 模板写死 <code>cargo test</code>（<code>workflow.rs:110</code>、<code>:116</code>）</td><td>只能处理三类预设任务；非 Rust 项目使用 feature 模板必然失败；“由目标生成任务图”的产品承诺未实现</td></tr>
+      <tr><td><strong>Team 层</strong></td><td>只有字符串 <code>TaskSpec.role</code>（<code>plan.rs:96</code>）；<code>ExecutorFactory::create()</code> 不接收任务或角色，所有角色拿到同一执行器（<code>main.rs:85</code>）</td><td>审查任务与被审任务同一 CLI、同一模型；“独立性”只保证不是同一次执行；无角色→profile 路由</td></tr>
+      <tr><td><strong>Fleet</strong></td><td>只有数据模型：注册、列表、更新时间、Run 与设备唯一绑定（<code>fleet.rs:41-79</code>）；模块头自述不做网络配对/远程执行/心跳</td><td>所有任务都在本机 <code>--cwd</code> 下运行；无设备端进程、配对撤销、失联判定、结果回传</td></tr>
+      <tr><td><strong>ACP</strong></td><td>Codex / Claude 各一套专用 parser（2 个）；PLAN-v1 定下的触发条件是出现第 4 个专用解析器</td><td>接入第 3 个 CLI 需要再写一套 parser；当前不构成用户可见价值缺口</td></tr>
+      <tr><td><strong>CLI / 结果交付</strong></td><td>只有 <code>run</code> 与 <code>serve</code>；无 <code>resume</code> / <code>show</code> / <code>list</code> / <code>--version</code> / <code>--help</code>；未知参数被静默忽略（<code>main.rs:162-259</code>）</td><td>崩溃后无法继续；产物只以引用存在证据 JSON 里，无导出或查看入口；拼错参数不报错</td></tr>
+      <tr><td><strong>UI</strong></td><td>启动只取列表最后一个 run（<code>app.js:250</code>），不能切换；无产物查看、无 mailbox 输入框</td><td>多 run 场景不可用；人工审查看不到 diff 或报告，无法做有依据的决定</td></tr>
+      <tr><td><strong>文档治理</strong></td><td><code>docs/</code> 下六份文档并存；PLAN-v1 第八节的改名与 ADR 目录未执行</td><td>规划入口分散，能力状态（结构/API/真实验收）无法一眼区分</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ======================= 3 ======================= -->
+<section id="s3">
+  <h2><span class="no">3</span>关键缺陷清单</h2>
+  <p class="lede">合并四份输入（主线程、两轮 Reviewer、Designer、第三方）的发现，只保留经代码复核或复现的条目；P0 定义为“阻断可信单机工作台验收”，不是漏洞评分。<strong>编号说明：</strong>本章 R 系列沿用第三方审查编号，B- / C / S- 系列沿用第一轮 Reviewer 编号，3.4 另有复现批编号——三套互不对应，引用时须带来源。</p>
+
+  <h3>3.1 P0：必须先修</h3>
+  <table>
+    <thead><tr><th style="width:56px">编号</th><th style="width:190px">缺陷</th><th>触发与后果</th><th style="width:300px">证据</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>R1</strong></td>
+        <td>根任务 prompt 不含用户目标</td>
+        <td>两个适配器只在 <code>!upstream.is_empty()</code> 分支使用 <code>task.objective</code>；无上游的首任务（三个模板都有）只收到“任务标题 + 角色 + 权限 + 交付要求”。模型不知道要解决什么问题，后续门禁全部建立在错误输入上。目标<strong>没有第二条到达模型的路径</strong>：argv 不含目标、无 <code>.env()</code>、不向工作区写目标文件。<strong>影响面精确到“无上游产物且无 mailbox 消息”的 Agent 任务</strong>——三个模板的首任务全部命中，其中「复现问题」最依赖目标。</td>
+        <td><span class="badge b-e">E2 主线程亲验</span> <code>codex_exec.rs:119-149</code>、<code>claude_exec.rs:62-91</code>；argv <code>codex_exec.rs:268-282</code>；Engine 注入点 <code>engine.rs:140-143</code><br><span class="badge b-e">E4 交叉复验</span> 假 CLI 捕获 stdin：根任务不含目标；bug-fix 前两轮 <code>[复现问题] 含 objective=false</code></td>
+      </tr>
+      <tr>
+        <td><strong>R6</strong></td>
+        <td>证据只验类型，不验内容</td>
+        <td>适配器把任意 <code>final_message</code> 复制成任务要求的全部 <code>ArtifactRequired</code> 类型（<code>reference</code> 直接是那段文本）；门禁只检查 <code>kind</code> + <code>attempt</code>，不看内容、不看来源。Agent 回复“No implementation was performed.”、工作区零修改，仍可满足要求 <code>diff</code> 的任务并落 <code>Succeeded</code>。“有证据”退化为“有标签”。<strong>副作用：R1 与 R6 互相掩盖</strong>——非首任务“碰巧”能拿到目标，正是因为上游的自述被登记成了 <code>report</code> 工件使 upstream 非空。</td>
+        <td><span class="badge b-e">E2 主线程亲验</span> <code>codex_exec.rs:375-393</code>、<code>:474-484</code>、<code>claude_exec.rs:299-322</code>、<code>gate.rs:43-49</code><br><span class="badge b-e">E4 交叉复验</span> 工作区文件数 0、终态 Succeeded、证据 <code>kind="diff" reference="No implementation was performed."</code></td>
+      </tr>
+      <tr>
+        <td><strong>R3</strong></td>
+        <td>人工放行 / 暂停后没有执行 owner</td>
+        <td>CLI 在人工门禁或 Paused 时返回并退出；HTTP 侧 <code>serve</code> 全文只有“每连接一线程”一处 <code>thread::spawn</code>，没有任何 drive / Engine 调用，approve / accept 只写数据库。精确规则是：<strong><code>approve</code> 只对 <code>AwaitingInput</code> 的任务有效</strong>——放行后 run 变 Running，但下游永远 Pending。因此 <code>investigation</code>（人工门禁即末节点）经 UI 能走完，<strong><code>bug-fix</code> 与 <code>feature</code>（门禁在中间）必然卡死</strong>；对未派发的 Pending 任务 approve 直接报“非法状态迁移”，<code>accept</code> 报“Run 不在待验收状态”。</td>
+        <td><span class="badge b-e">E2 主线程亲验</span> <code>main.rs:239</code>、<code>:294</code>、<code>:339-369</code>；<code>server.rs:77</code>；<code>control.rs:150-249</code><br><span class="badge b-e">E4 交叉复验</span> 真实 serve + 临时库全生命周期：approve=200/Running，独立审查 succeeded、用户验收停在 pending 无人推进</td>
+      </tr>
+      <tr>
+        <td><strong>R2</strong></td>
+        <td>进程监督不完整：stderr 阻塞、后代持管道</td>
+        <td>适配器把 stderr 设为 piped 但执行循环只读 stdout，且全文没有 <code>stderr.take()</code>；子进程写满 stderr 管道即阻塞。<code>runner.rs</code> 已在取消/超时路径改用有界回收（见 3.4），但<strong>正常退出仍 join 两个读线程</strong>，后台后代持有管道时可无限等待；实测 timeout=1s 仍约 2s 后返回 passed=true。进程生命周期分散在 Runner 与两个 adapter，一个修复容易只覆盖一条路径。</td>
+        <td><span class="badge b-e">E2 主线程亲验</span> <code>codex_exec.rs:285</code>、<code>:307</code>；<code>claude_exec.rs:208/228</code>；<code>runner.rs:102/119/155-156</code><br><span class="badge b-e">E4 报告</span> 1 MiB stderr 阻塞至取消（交叉评审未自跑该项，采信第三方 E4 + E2 代码核对）</td>
+      </tr>
+      <tr>
+        <td><strong>R4</strong></td>
+        <td>租约没有形成生产所有权边界</td>
+        <td><code>begin_execution_for</code> 只在传入 expected 时校验 owner+generation，<strong>不校验 <code>expires_at</code>、不校验 Run 可派发与 Task 待派发</strong>，随后无条件 <code>attempts = attempts + 1</code>；renew / release 的 WHERE 只有 <code>lease_owner</code>，同 owner 的新代租约会被旧持有者清掉、也能被改写得更早。<strong>暴露面要限定清楚：CLI 路径全文没有 <code>acquire_lease</code> 调用，Engine 以 <code>lease: None</code> 运行，<code>renew_lease</code> 没有生产调用方</strong>——所以“过期租约仍被派发”这一具体触发在已发布 CLI 上不可达，<strong>真正的现状是生产路径根本没有所有权</strong>。它不是今日止血的假双写，而是 M13'（续跑 / 常驻 owner / 多进程）的硬前置：一旦开放 resume，多进程接管同一 run 立刻可达。</td>
+        <td><span class="badge b-e">E2 主线程亲验</span> <code>store.rs:998-1015</code>、<code>:1237-1282</code>；<code>main.rs</code>（无 lease 调用）、<code>engine.rs:218-262</code>；<code>lease.rs:98-122</code><br><span class="badge b-e">E4 交叉复验</span> 过期租约仍派发/提交；同名 owner 重获后旧持有者 <code>release_lease</code> 返回 true 并清掉新租约</td>
+      </tr>
+      <tr>
+        <td><strong>R5</strong></td>
+        <td>回环监听不等于控制接口授权</td>
+        <td>所有响应带 <code>Access-Control-Allow-Origin: *</code>；不校验 Origin / Host，无 token；写端点接受 <code>text/plain</code> 中的 JSON。<code>--allow-remote-writes</code> 直接开放非回环写入。能向服务发请求的一方即可读 Run、approve、cancel，进而驱动真实 Agent 执行命令。</td>
+        <td><span class="badge b-e">E2 主线程亲验</span> <code>server.rs:240</code>、<code>:557</code>、<code>:671</code>；<code>:250-400</code> 写端点<br><span class="badge b-e">E4 报告</span> 外源 Origin 无 token 可读可写（浏览器可利用性未验收）</td>
+      </tr>
+      <tr>
+        <td><strong>R7</strong></td>
+        <td>运行中未送达的消息被删除</td>
+        <td>任务成功时 <code>clear_mailbox_for_task</code> 按 run+task 删除全部消息，不看 delivered，包括派发后新入队、从未投递的消息（并行路径 <code>engine.rs:986</code>、串行路径 <code>:1466</code> 各调一次）。用户以为补充要求已排队，实际既未执行也没有剩余待处理项。<strong>这条必须早于任何 mailbox 输入 UI 修复</strong>，否则 UI 会把丢消息做成一个显眼的功能。</td>
+        <td><span class="badge b-e">E2 主线程亲验</span> <code>engine.rs:986</code>、<code>:1466</code>；<code>store.rs:224-230</code><br><span class="badge b-e">E4 报告</span> 执行中入队，成功后队列变空</td>
+      </tr>
+      <tr>
+        <td><strong>B-1</strong></td>
+        <td>串行返工后仍派发本轮陈旧快照</td>
+        <td>串行驱动在某一任务触发返工后只 <code>continue</code>，本轮已构建的 ready 快照继续派发：兄弟任务用返工前的上游产物执行并落账，之后上游才重跑。</td>
+        <td><span class="badge b-e">E4 Reviewer 复现</span> <code>engine.rs:1522</code>；探针 <code>/tmp/a7gent-plan-20261207/work/tests/zz_serial_rework_gap.rs</code>（主线程独立复跑，通过=缺陷成立）</td>
+      </tr>
+      <tr>
+        <td><strong>B-2<br>R8</strong></td>
+        <td>返工 / 重试不作废旧证据，旧产物进下游</td>
+        <td><code>upstream_inputs</code> 直接取全部 artifact，不按有效 execution / attempt 过滤，并转成无身份的 kind/reference 二元组。下游同时收到失败旧 attempt 与成功新 attempt 的产物，无法区分已过期结论；上下文预算还可能先装入旧内容。</td>
+        <td><span class="badge b-e">E4 Reviewer 复现</span> <code>engine.rs:1961-1985</code>；<code>executor.rs:39</code>；<code>domain.rs:372</code><br><span class="badge b-e">E4 报告</span> producer 失败→重试成功，consumer 收到两份产物</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>3.2 P1：v0.5 内解决</h3>
+  <table>
+    <thead><tr><th style="width:56px">编号</th><th style="width:190px">缺陷</th><th>后果 / 证据</th></tr></thead>
+    <tbody>
+      <tr><td><strong>R9</strong><br><span class="badge b-p1">交叉评审下调 P2</span></td><td>运行中的活动不即时落库；SSE 全量轮询</td><td>串行适配器可即时通知 CLI sink，但 Engine 等 outcome 返回后才追加 <code>task.activity</code>；HTTP SSE 只看数据库，长任务页面无活动，崩溃丢活动。SSE 每 500ms 读全量历史再过滤，不读 <code>Last-Event-ID</code>。<strong>定级下调理由：</strong>CLI 用户不受影响（sink 实时打印），只影响 Web；缺 Last-Event-ID 的后果是重复回放（前端可去重），不是丢事件。落 M15'（见 7.5）。<span class="badge b-e">E2+E4</span> <code>engine.rs:771/1430</code>；<code>server.rs:175/567</code></td></tr>
+      <tr><td><strong>B-4</strong></td><td>Agent 无每任务超时；串行无整体 deadline；mailbox 确认无超时</td><td>静默或阻塞进程可一直等待；只有并行路径有波次级 600 秒期限。小改动，收益高。<span class="badge b-e">E2</span></td></tr>
+      <tr><td><strong>C1</strong></td><td>Script 与 Agent 并发限额不统一；无跨 Run 工作区隔离</td><td>Script 分支直接 spawn 后 <code>continue</code>，不获取 Agent 使用的 permits（许可等待循环在 Agent 分支内）；Scheduler 只防同一 Run 的第二个 writer，不排斥 reader 与 writer 同时访问，也不隔离不同 Run 的同目录写入。<span class="badge b-e">E2</span> <code>engine.rs:670-680</code>、<code>:704-742</code>、<code>:757-768</code>；<code>scheduler.rs:38</code></td></tr>
+      <tr><td><strong>C3</strong></td><td>真实模型测试默认运行；SKIP 可能假绿</td><td>3 个真实模型测试仍是普通 <code>#[test]</code>，CLI 存在即可能调用；部分执行失败打印 SKIP 后 return，CI 黑名单不改变本地默认行为。<span class="badge b-e">E2</span> <code>claude_exec.rs:682</code>；<code>codex_exec.rs:826</code>；<code>ci.yml:46</code></td></tr>
+      <tr><td><strong>C4</strong></td><td>HTTP 资源边界缺失</td><td>请求头无上限，<code>Content-Length</code> 直接分配，连接逐个 spawn 线程，读写无 deadline；慢请求/大 body 可占资源。<span class="badge b-e">E2</span> <code>server.rs:74/189/218</code></td></tr>
+      <tr><td><strong>S-6<br>S-11<br>S-7</strong></td><td>脚本输出流式无上限；终态 run 仍可返工；请求体无上限</td><td>长输出可拖垮内存/磁盘；已验收或失败的 run 仍可能被 rework 改写；POST body 无大小限制。均为小改动。<span class="badge b-e">E2</span></td></tr>
+      <tr><td><strong>A-1</strong><br><span class="badge b-gap">交叉评审新增</span></td><td>控制命令返回 accepted 被当作 applied</td><td>R3 的直接推论：UI 显示 run=running 但没有任何进程在执行该意图，用户无法区分“已接受”“已生效”“被拒绝”。修法与常驻 owner 同批（M14'）：控制命令持久化 command ID 与 accepted / applied / rejected 三态，UI 显示 owner 是否在线而不只显示状态字段。<span class="badge b-e">E1（R3 的推论）</span></td></tr>
+    </tbody>
+  </table>
+
+  <h3>3.3 查过并排除 / 不应重复报告</h3>
+  <table>
+    <thead><tr><th style="width:220px">曾被怀疑</th><th>结论</th><th style="width:230px">证据</th></tr></thead>
+    <tbody>
+      <tr><td>复验门禁是“摆设”，<code>script("true")</code> 让复验失效</td><td><strong>不成立（本项由交叉评审下调原判定）。</strong><code>workflow.rs</code> 里的 <code>script("true")</code> 只是 bug-fix 模板的占位脚本体；真正的复验是 Engine 重跑已保存的复现命令：<code>reproduction_source</code> 存在时，引擎把复现阶段保存的失败命令作为 EngineOnly 检查重新执行，<code>ReproductionChanged</code> 只认这次重跑的 After 与 Core 建立的 Before 链接。<strong>需要区分两件事：</strong>“复验机制形同虚设”不成立；但复验门禁<strong>曾经</strong>存在真实绕过（脚本 verify 合成 After、Agent 自报 After 过门禁），那部分已在 <code>3079865</code> 关闭（见 3.4）。残留问题只剩一个——基线选择语义取 <code>failed.first()</code>，一次无关失败即可成为“业务缺陷基线”，进补丁与 M14'。</td><td><span class="badge b-e">E2</span> <code>engine.rs:417-464</code>；<code>gate.rs:103-171</code>；<code>engine.rs:reproduction_baseline</code></td></tr>
+      <tr><td><code>server.rs</code> 回环判定用前缀截取，<code>[::1]</code> 会被误判</td><td><strong>撤回。</strong>交叉评审按当前源码核对：<code>server.rs:56-57</code> 用 <code>rsplit_once(':')</code> 取 host 后与 <code>"127.0.0.1" | "localhost" | "::1" | "[::1]"</code> 比较，<code>[::1]</code> 已在白名单内。第一轮审查的该说法作废；R5 成立的部分是<strong>没有 Origin / Host 校验、无令牌、通配 CORS</strong>，与回环判定无关。</td><td><span class="badge b-e">E2 交叉复验</span> <code>server.rs:56-58</code></td></tr>
+      <tr><td>“现有 287 个测试全部通过”可作为验收基线</td><td><strong>口径校正。</strong>287 = 238 lib + 33 acceptance + 16 server，其中 3 项是真实模型测试，缺 CLI 或调用失败时打印 SKIP 后 return，它们的“通过”不构成证据。<strong>可验收口径是 284</strong>，且补丁 #1 之后默认测试不得再访问模型。两个数字不矛盾，但只有 284 能用于验收。</td><td><span class="badge b-e">E2</span> <code>codex_exec.rs:830/843/928/948</code>；<code>claude_exec.rs:686/699</code></td></tr>
+      <tr><td><code>engine.rs</code> 7,312 行是“超大模块”信号</td><td><strong>需校正。</strong>约 4,780 行是内嵌测试，生产代码约 2,530 行（全库生产代码约 28%）。文件大主要是测试同文件，不是业务复杂度失控；但双驱动循环的重复仍是结构问题。</td><td><span class="badge b-e">E2</span> 测试模块起于 <code>engine.rs:2532</code></td></tr>
+      <tr><td>旧代执行覆盖新状态、EngineOnly 下 Agent 冒充检查、取消后静默子进程存活</td><td><strong>已有行为测试覆盖，本轮通过。</strong>保留这些测试作为后续重构的安全网；它们不证明失租、跨 Run 工作区隔离等不同问题也已解决。</td><td><span class="badge b-e">E4</span> 现有回归测试</td></tr>
+    </tbody>
+  </table>
+
+  <h3>3.4 旧评审复核：复现批 R1–R10 在 3079865 的状态</h3>
+  <p class="small muted">仓库里另有 <code>docs/repro-2026-12-07/</code>（REPRO-R1-R10.html / FIX-PLAN.html）。它是<strong>修复前的快照证据</strong>，基线为 223 lib + 32 acceptance + 16 server 外加 13 个复现测试；当前 HEAD 为 238 lib + 33 acceptance + 16 server，复现已改名为断言<strong>修复后</strong>行为的回归测试（<code>repro_*</code> 共 14 项测试，本轮实跑全部通过，见本节末 callout）。<strong>不要把它们当作现行缺陷重复立项</strong>，也不要与本报告编号混用——下表“复现批”一列是第三套编号，与 3.1 的 R 系列（第三方审查）不同义。</p>
+  <table>
+    <thead><tr><th style="width:96px">复现批</th><th style="width:250px">问题</th><th>HEAD 状态</th><th style="width:250px">证据</th></tr></thead>
+    <tbody>
+      <tr><td><strong>R1</strong></td><td>脚本 verify 合成 After，覆盖 Engine 重跑结论</td><td><span class="badge b-ok">已关闭</span> <code>gate.rs:103-171</code> 只接受 <code>source == Engine</code> 的 After，任一 Engine After 失败即不通过，仅有 Agent 自报时判 <code>agent_only</code> 失败</td><td><span class="badge b-e">E4</span> <code>repro_r1_serial_script_verify_bypasses_rerun</code>、<code>repro_r1_parallel_…</code>（engine.rs:3166/3218）</td></tr>
+      <tr><td><strong>R2</strong></td><td><code>worker.abandoned</code> 假阳性</td><td><span class="badge b-ok">已关闭</span></td><td><span class="badge b-e">E4</span> <code>repro_r2_reaped_cooperative_worker_is_not_abandoned</code>（:3354）</td></tr>
+      <tr><td><strong>R3a/b/c</strong></td><td>并行返工时兄弟任务失败、卡死、预算耗尽留下 Running</td><td><span class="badge b-ok">已关闭</span> 返工重置 pending 兄弟（engine.rs:1141-1153），已到达的失败结果中止本步</td><td><span class="badge b-e">E4</span> <code>repro_r3b_…</code>、<code>repro_r3c_…</code>（:3992/4040）</td></tr>
+      <tr><td><strong>R4a–e</strong></td><td>取消未贯穿脚本 / Engine 检查 / 跨进程仅改库 / 检查期间取消误触发返工</td><td><span class="badge b-ok">已关闭</span></td><td><span class="badge b-e">E4</span> <code>repro_r4a…r4e</code>（:3554-3823）</td></tr>
+      <tr><td><strong>R5a</strong></td><td>CLI 演示并行回退串行，并行路径平时跑不到</td><td><span class="badge b-p1">仍在，属已知限制</span> <code>main.rs:256-259</code> 回落串行。它正是双循环风险的来源，M12' 收敛后消除</td><td><span class="badge b-e">E2</span> <code>main.rs:256-259</code></td></tr>
+      <tr><td><strong>R5b</strong></td><td><code>drive_parallel</code> 单轮返回、不推进到终态</td><td><span class="badge b-ok">已关闭</span> 循环推进至终态或等待输入</td><td><span class="badge b-e">E2</span> <code>engine.rs:2511-2530</code></td></tr>
+      <tr><td><strong>R6</strong></td><td>祖父任务的 <code>reproduction_source</code> 未被校验</td><td><span class="badge b-ok">已关闭</span> <code>validate()</code> 拒绝</td><td><span class="badge b-e">E4</span> <code>repro_r6_grandparent_reproduction_source_is_rejected_by_validate</code>（:4115）</td></tr>
+      <tr><td><strong>R7</strong></td><td>Agent 自报 After 通过复验门禁</td><td><span class="badge b-ok">已关闭</span> 同上 Engine-only</td><td><span class="badge b-e">E4</span> <code>repro_r7_self_reported_after_cannot_pass_reproduction_gate</code>（:4142）</td></tr>
+      <tr><td><strong>R8</strong></td><td>SIGKILL / 不退出进程导致无界等待，读线程 join 阻塞</td><td><span class="badge b-p1">大部分关闭</span> Runner 在取消与超时路径改用 <code>wait_child_bounded</code>（2 秒上限）+ 杀进程组；未确认回收时<strong>丢弃 JoinHandle 不 join</strong>并判失败。残留：正常退出路径仍 join 两个读线程（此时进程已确认回收，风险低），以及 adapter 完全不排空 stderr——那是本报告的 R2，独立成项</td><td><span class="badge b-e">E2</span> <code>executor.rs:486-501</code>；<code>runner.rs:90-153</code></td></tr>
+      <tr><td><strong>R9</strong></td><td><code>HumanApproval</code> 门禁没有测试驱动</td><td><span class="badge b-gap">产品决定，非缺陷</span> 人工门禁保留为明确模式（不冒充独立审查）；测试缺口在 6.5 的“CLI / API / UI 生命周期”层补齐</td><td><span class="badge b-e">E1</span></td></tr>
+      <tr><td><strong>R10</strong></td><td>串行 step 中途取消返回 <code>Err</code></td><td><span class="badge b-ok">已关闭</span> 现返回 <code>Ok</code></td><td><span class="badge b-e">E4</span> <code>repro_r10_serial_step_cancelled_midway_returns_ok</code>（:4208）</td></tr>
+    </tbody>
+  </table>
+  <div class="callout ok">
+    <p><strong>结论：</strong>复现批的三轮修复是有效的，复现已固化为回归测试——本轮 <code>cargo test --lib repro_</code> 实跑 <strong>14 项全部通过</strong>（E4）。它对本方案的影响只有两点——① 复验门禁与取消贯穿<strong>不再是待办</strong>，规划里不应重复计工；② 这批缺陷的成因（串行/并行两条路径各修一遍、脚本与 Agent 结果合并语义不清）正是 4.2 的结构性判断，也支撑把 M12' 单循环收敛放在所有权之前（见 7.4 冲突②）。</p>
+  </div>
+</section>
+
+<!-- ======================= 4 ======================= -->
+<section id="s4">
+  <h2><span class="no">4</span>实现合理性评估</h2>
+  <p class="lede">结论：内核值得保留，问题集中在“执行生命周期”这一层；不建议重写，也不建议按行数做专项重构。</p>
+
+  <h3>4.1 应当保留的设计</h3>
+  <ul class="checklist">
+    <li><strong>Core 决定成功，Agent 只提交结果。</strong>人工批准不进 <code>AgentEvidence</code>，可信检查来源由 Core 决定，执行代提交栅栏值得继续维护。<span class="src">domain.rs:367；回归测试</span></li>
+    <li><strong>单 Cargo package + SQLite。</strong>符合当前单机单用户规模，无需消息中间件、分布式数据库或微服务。</li>
+    <li><strong>纯计划 / 门禁 / 调度逻辑与执行分离。</strong>便于确定性测试；应补齐执行资源约束，而不是把规则移进 prompt。</li>
+    <li><strong>真实 CLI fixture 与假进程契约测试。</strong>比只 mock <code>TaskOutcome</code> 更能发现入口问题（R1/R2 正是这样发现的），应扩大这层覆盖。</li>
+    <li><strong>attempt + generation 双栅栏、EngineOnly 信任模型、复现基线链接。</strong>这些是产品最难被复制的部分，也是后续所有功能的地基。</li>
+  </ul>
+
+  <h3>4.2 结构性问题</h3>
+  <table>
+    <thead><tr><th style="width:200px">问题</th><th>表现</th><th style="width:210px">后果</th></tr></thead>
+    <tbody>
+      <tr><td><strong>双驱动循环复制</strong></td><td>串行 <code>step_with_sink</code>（<code>engine.rs:1205-1543</code>）与并行 <code>step_parallel_until</code>（<code>:571-1203</code>）各有一份 claim、收证据、门禁、重试、rework、commit 路径，已有 Script limiter / event sink 等差异</td><td>复现批的 R3a/b/c、R4a–e、R5a、以及本轮的 B-1，全是“一条路径改了、另一条路径漏了”的同一形态（编号属 3.4 的复现批，非 3.1 的 R 系列）；规划器会放大两条路径语义不一致的影响面</td></tr>
+      <tr><td><strong>控制面无执行 owner</strong></td><td>控制面直接改数据库，执行面只存在于当前进程的 drive 循环；“写状态”与“会继续”之间没有持久化责任主体</td><td>人工门禁、暂停、HTTP 放行之后无人推进（R3）；靠前端刷新补不上</td></tr>
+      <tr><td><strong>证据是松散字符串</strong></td><td>artifact 只有 <code>kind/reference/attempt</code>；身份、版本、内容引用混在 JSON 里；类型存在不等于证据真实</td><td>伪 diff、旧代产物、审查对象漂移都无法在门禁层识别（R6/R8）</td></tr>
+      <tr><td><strong>进程生命周期散落</strong></td><td>进程、输出、取消、timeout、后台回收分散在 Runner 与两个 adapter 中，各写一份</td><td>一个修复很容易只覆盖一条路径（R2）</td></tr>
+      <tr><td><strong>租约不等于工作区所有权</strong></td><td>租约只阻止迟到提交，不阻止文件写入；没有 WorkspaceClaim / quarantine</td><td>失租、未回收 worker、跨 Run 同目录写入仍可能破坏工作区</td></tr>
+    </tbody>
+  </table>
+
+  <h3>4.3 技术债判断</h3>
+  <div class="grid2">
+    <div class="callout ok">
+      <p><strong>判断一：不安排以“文件太大”为由的专项重构。</strong></p>
+      <p>生产代码约 2,530 行，占全库生产代码约 28%，不是“占 42% 的超大模块”。把内嵌测试移到独立文件即可解决阅读负担，不需要为行数重写。</p>
+    </div>
+    <div class="callout warn">
+      <p><strong>判断二：双驱动循环必须在 v0.5 收敛。</strong></p>
+      <p>理由不是行数，而是重复代码在持续产生缺陷：R3、R4、R5、B-1 同形态。它应在规划器之前完成，因为规划器会生成更多分支与返工。</p>
+    </div>
+  </div>
+  <p><strong>判断三：其余结构问题随功能演进解决，采用“改到哪一块就把那一块拆出来”。</strong></p>
+  <ul>
+    <li>S-10（run 状态收敛合并）与 S-12（<code>commit_task</code> 三层重复）随 M12' 收敛一并做——它们本来就是同一次改动。</li>
+    <li>S-14 随 M14'：改 <code>ExecutorFactory</code> 做角色路由时，把 <code>executor.rs</code> 的上下文渲染拆为独立模块（纯移动）。</li>
+    <li>设置硬约束：<code>engine.rs</code> 的生产代码行数不增加；新增功能写入对应领域模块；每次拆分前先跑全量测试。</li>
+  </ul>
+
+  <h3>4.4 目标架构（E1，方向而非现状）</h3>
+<pre><code>CLI / Web UI
+    │ 创建 / 批准 / 暂停 / 恢复 / 取消 / 发送消息
+    ▼
+Control API ── 授权、幂等、原子控制意图 ──► SQLite
+    │ 唤醒（唤醒丢失也可从持久化意图恢复）       ▲
+    ▼                                         │ 原子 claim / commit / event
+Local RunSupervisor（持续存活的执行 owner）──────┤
+    ├─ LeaseSession：独立心跳、失租停派与取消     │
+    ├─ WorkspaceClaim：目录 / 工作树资源保护      │
+    └─ Scheduler → Dispatch → WorkerEvents → Reducer
+                         │                │
+                         ▼                ├─ Check / Gate / Retry / Rework
+               ProcessSupervisor          └─ 唯一结果应用路径
+                ├─ Agent adapter（Codex / Claude）
+                └─ Script / Engine Check
+                         │
+                         ▼
+                 ArtifactStore（本地文件 + hash 元数据）
+
+SQLite 游标查询 → SSE → UI（状态、当前 owner、证据、待处理动作）</code></pre>
+  <p class="small muted">关键安全事实：generation 只阻止迟到提交，不能阻止文件写入；进程退出确认、工作区资源保护、数据库代际栅栏三者分别负责不同风险。对于不可取消 worker，标记 abandoned 只能隔离结果，必须同时隔离工作区，不能继续安排新 writer。串并行只改变资源许可数与 worker 数，不改变 reducer 的业务语义；第一版保留同步 Rust + 线程/channel，不强制迁移 async runtime。</p>
+</section>
+
+<!-- ======================= 5 ======================= -->
+<section id="s5">
+  <h2><span class="no">5</span>下一阶段整体方案</h2>
+  <p class="lede">先止血、再收敛执行循环、再建所有权最小版并开放续跑、然后常驻 owner 与可信交付、最后开箱发布。每一阶段都以“用户可观察的行为”验收，不以“代码存在”验收。</p>
+
+  <h3>5.1 立即补丁：S0 止血（建议 1–2 周，小 PR 分批）</h3>
+  <p>原则：不夹带大重构；每项先写失败用例，再把探针反转为期望行为；保持现有 284 项测试断言不变。</p>
+  <table>
+    <thead><tr><th style="width:52px">顺序</th><th style="width:170px">补丁</th><th>内容</th><th style="width:250px">验收（可观察）</th><th style="width:110px">对应缺陷</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>#1</strong></td><td>测试分层与口径</td>
+        <td>3 项真实模型测试改 <code>#[ignore]</code> + 显式 opt-in；opt-in 后缺依赖或调用失败必须<strong>失败</strong>，不得打印 SKIP 后 return。顺手修正 README 中与本轮结论冲突的两处描述（<code>--approve</code> 是演示语义、测试计数口径）。</td>
+        <td>默认 <code>cargo test</code> 不访问任何模型；口径固定 284；opt-in 且 CLI 缺失时测试红。<strong>先做这一项</strong>——否则后面每一条“全绿”都不可信。</td>
+        <td>C3</td>
+      </tr>
+      <tr>
+        <td><strong>#2</strong></td><td>目标无条件注入</td>
+        <td>objective、任务指令、权限、产物契约作为<strong>无条件必需段</strong>，上游内容只是附加段；Codex / Claude 共用一个 request renderer；首任务、空上游、超长上游分别做入口契约测试。</td>
+        <td>假 CLI 捕获的 stdin 在<strong>所有任务</strong>（含无上游首任务）都包含唯一目标标记；把 <code>zz_p0_r1_r6.rs</code> 的断言反转。</td>
+        <td>R1</td>
+      </tr>
+      <tr>
+        <td><strong>#3</strong></td><td>最低 diff 真实性</td>
+        <td><code>diff</code> 工件由 Core 自己采集（<code>git status --porcelain</code> + <code>git diff</code>）；<code>final_message</code> 只登记为 <code>report</code>；写类任务零变更不得满足 <code>diff</code> 门禁。完整 typed artifact / baseline 冻结留给 M14'，此处只堵“自述即证据”。</td>
+        <td>“未做任何实现”的纯文本回复 + 零修改<strong>判失败</strong>；<code>zz_p0_r1_r6.rs</code> 的 R6 断言反转。</td>
+        <td>R6-min</td>
+      </tr>
+      <tr>
+        <td><strong>#4</strong></td><td>ProcessSupervisor 最小版</td>
+        <td>stdout / stderr 同时有界排空；每任务整体 deadline；进程退出后的排空也有 deadline；mailbox 确认超时一并处理。两个 adapter 与 Runner 共用同一套进程生命周期，不再各写一份。</td>
+        <td>1 MiB stderr 的假 CLI 正常成功；<code>sleep 2 &amp;</code> + timeout=1s 在有界时间内返回且<strong>不报 passed</strong>；取消后无残留进程组。</td>
+        <td>R2、B-4、S-16</td>
+      </tr>
+      <tr>
+        <td><strong>#5</strong></td><td>HTTP 授权与资源边界</td>
+        <td>严格校验 Origin / Host；取消通配 CORS；写接口要求 JSON 内容类型与会话令牌；请求头 / body 上限、读写超时、连接数上限；远程写入在认证与传输安全完成前保持关闭。</td>
+        <td>外源 Origin、<code>text/plain</code>、空 body 的写请求全部被拒；超限请求被拒；本地 UI 不受影响。（浏览器可利用性仍需在 M15' 用真实浏览器验收）</td>
+        <td>R5、C4、S-7、B-5</td>
+      </tr>
+      <tr>
+        <td><strong>#6</strong></td><td>mailbox 不再误删</td>
+        <td>只清理<strong>已确认投递</strong>的消息；未投递的保留并标注“下一轮使用”。完整状态机（queued / delivered / acknowledged / rejected / expired + 幂等 ID + 绑定 execution）留到 M14'。</td>
+        <td>执行中入队、从未投递的消息在任务成功后<strong>仍然存在</strong>（队列 1 条）。<strong>必须早于 mailbox UI。</strong></td>
+        <td>R7</td>
+      </tr>
+      <tr>
+        <td><strong>#7</strong></td><td>串行返工结束本轮</td>
+        <td>串行驱动在任务触发返工后<strong>结束本轮派发</strong>（<code>engine.rs:1522</code> 的 <code>continue</code> 改为 break/重算），不再消费本轮已构建的旧 ready 快照。</td>
+        <td><code>zz_serial_rework_gap.rs</code> 断言反转：兄弟任务必须晚于上游重跑，且看到新代上游。该用例同时作为 M12' 差分测试的种子。</td>
+        <td>B-1（两份规划都漏）</td>
+      </tr>
+      <tr>
+        <td><strong>#8</strong></td><td>下游只取有效代产物</td>
+        <td><code>upstream_inputs</code> 按有效 execution / attempt 过滤，并保留来源身份（不再是无身份的 kind + reference 二元组）；上下文里加一行“上游曾返工，旧结论已作废”；历史证据仍完整保留供审计。</td>
+        <td>失败 attempt 的产物不进入下游 prompt；<code>show</code> 仍能查到历史证据。</td>
+        <td>B-2 = R8（两轮交叉确认）</td>
+      </tr>
+      <tr>
+        <td><strong>#9</strong></td><td>边界收口</td>
+        <td>终态 run（Accepted / Failed）拒绝再返工；脚本输出流式读取设上限并在超限处截断标注。</td>
+        <td>终态 run 返工报错并给出原因；超长输出被截断且明确标注，不拖垮内存。</td>
+        <td>S-11、S-6（两份规划都漏）</td>
+      </tr>
+      <tr>
+        <td><strong>#10</strong></td><td>统一并发许可</td>
+        <td>Script 分支与 Agent 分支共用同一 limiter（脚本线程 spawn 前先取许可），去掉“脚本不受并发上限约束”的特例。</td>
+        <td>脚本 + Agent 混合计划的并发数不超过计划的并发上限（<code>Plan.max_parallel</code> → Engine 的 <code>max_threads</code>）。<strong>不做</strong>跨 Run 目录隔离（那属 M13'/v0.6 的 WorkspaceClaim）。</td>
+        <td>C1-min（Designer 漏）</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="callout">
+    <p><strong>与两份草案的差异：</strong>新增 #1（Designer 未列、第三方列为 S0）、#7、#9、#10；把 Designer 的“最小证据契约”“mailbox 状态机”两项<strong>砍到最小可止血形态</strong>（完整版分别进 M14'），避免止血批夹带大重构；#4 与 #5 各由两到三个来源的同类项合并而成。<strong>原则不变：</strong>每项先写失败用例再修，284 项既有测试的断言不改，不夹带重构。</p>
+  </div>
+
+  <div class="callout">
+    <p><strong>版本号：</strong>若 0.1.0 尚未发布，补丁批（S0）与当前主干合并为首个 0.1.0；若已发布，则补丁批为 0.1.1。</p>
+  </div>
+
+  <h3>5.2 v0.5 里程碑总览（交叉评审后的定稿顺序）</h3>
+  <p>里程碑编号沿用 Designer 的 M12–M15，但<strong>内容边界与顺序按定稿调整</strong>（记作 M12'–M15'，理由见 7.4）：所有权拆成 min / full 两段，可信交付的最小版提到人工在环之前，常驻 owner 与 UI 闭环同批。</p>
+  <table>
+    <thead><tr><th style="width:88px">里程碑</th><th style="width:220px">主题</th><th>核心内容</th><th style="width:130px">依赖</th></tr></thead>
+    <tbody>
+      <tr><td><strong>M12'</strong></td><td>单一执行循环收敛</td><td>串并行合并为一条 reducer（串行 = 并发度 1）；统一每任务超时，去掉波次级 600 秒特例；<code>commit_task</code> 三层重复收为一个实现；内嵌测试外移，生产行数不增。<strong>纯等价重构，不改所有权语义</strong>，用差分测试兜底</td><td>补丁批</td></tr>
+      <tr><td><strong>M13'</strong></td><td>所有权最小版 + CLI 续跑与人工在环</td><td>S1-min：claim 事务内校验 Run/Task/expiry、renew/release 带 generation、持久化 workspace / runtime 配置、resume 先取 lease、同目录单 writer 文件锁；<code>RunSupervisor</code> 抽象在此引入（暂时只有 CLI 使用）；两阶段 <code>run</code> + <code>--yes</code>、<code>run --plan &lt;file&gt;</code>、<code>--approve</code> 拆分、<code>resume</code>、<code>show</code></td><td>M12'</td></tr>
+      <tr><td><strong>M14'</strong></td><td>常驻 owner + 可信交付最小版 + UI 闭环</td><td><code>serve --worker</code> 常驻 owner（与 resume 共用 supervisor）；控制意图持久化（accepted / applied / rejected）；活动即时入库；ArtifactStore-min、有效代证据视图、baseline 显式选定并冻结；项目检查配置；role→profile 路由；UI 产物 / diff 阅读与 owner 在线状态</td><td>M13'</td></tr>
+      <tr><td><strong>M15'</strong></td><td>开箱与发布准备</td><td>CLI 基本功（<code>--help</code> / <code>--version</code> / 未知参数报错 / 启动前 Agent CLI 检查）；README 重写与文档治理；CHANGELOG 与版本编号统一；示例计划（含非 Rust）；SSE 游标 + Last-Event-ID + 保留水位</td><td>M13'、M14'</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">相对 Designer 的三点变化：① M12 从“双循环收敛”扩为“收敛 + 差分测试护栏”，并被<strong>提前</strong>到所有权之前；② Designer 的 M13（人工在环）拆成 M13' 的 CLI 部分与 M14' 的 UI 部分，中间插入所有权最小版；③ Designer 的 M14（Planner）移出 v0.5（见 5.3）。</p>
+
+  <h3>5.3 为什么 Planner 不在 v0.5 主轴</h3>
+  <div class="callout warn">
+    <p>Designer 草案把 Planner 放在 v0.5（它的 M14），第三方审查把它塞进 S5「可选目标规划器」，与 ACP / Fleet 同批。<strong>定稿取中间：移出 v0.5，作为 v0.6 的第一项</strong>——它确实是产品定义的一环，不该和“触发条件未到”的扩展并列；但在当前管道上先做它，只会放大缺陷。三条已证实的事实：</p>
+    <ol>
+      <li><strong>输入契约与输出契约同时是坏的。</strong>模板首任务拿不到目标（R1，补丁 #2），任意自述可满足产物门禁（R6，补丁 #3）。让模型生成更多任务图，只是把更多运行送进坏管道。Designer 草案自己在论证部分已经指出这点，结论却仍把 Planner 留在同一版——这是它的内在矛盾。</li>
+      <li><strong>脚本来自模型输出这一路，当前没有防线。</strong>Reviewer 第一轮排除命令注入风险的前提是“脚本来自 plan 定义，不是 Agent 输出”；一旦引入 Planner，这个前提消失。必须先有<strong>计划显式批准 + 命令白名单 + 可信 diff</strong>三件套，而那正是 M13' / M14' 的产出。</li>
+      <li><strong>用户最痛的“非 Rust 项目跑不了”不需要 LLM。</strong><code>feature</code> 模板写死 <code>cargo test</code> 的问题由<strong>项目检查配置</strong>解决，已提到 M14'，与 Planner 解耦。</li>
+    </ol>
+    <p>因此顺序是：<strong>先修执行链 → 再让人能审计划 → 然后让系统生成计划</strong>。内置模板在 v0.5 保留，作为示例与回退。</p>
+  </div>
+
+  <h3>5.4 v0.6 与 v0.7</h3>
+  <table>
+    <thead><tr><th style="width:80px">版本</th><th style="width:180px">主题</th><th>内容</th><th style="width:230px">进入条件</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>v0.6</strong></td><td>规划与执行后端补全</td>
+        <td><strong>首项 · Planner v1</strong>：只读、带超时的 Agent 产出计划 JSON（工作流、任务、角色、依赖、门禁、按仓库工具链生成的检查命令）；必须过 <code>validate()</code> 与附加约束（人工验收结尾、任务数上限、写任务上限），失败反馈重试有上限；未批准不执行。<strong>结构化 <code>AgentReview</code> verdict</strong>：审查任务产出可判定结论而非散文，取代“人工门禁冒充独立审查”。<strong>所有权完整版（S1-full）</strong>：独立心跳线程、失租即停派并取消 / 隔离进程、ProcessSupervisor 完整版、WorkspaceClaim 与 quarantine。<strong>角色路由完整版</strong>。<strong>存储与传输</strong>：开启 WAL，SSE 按序号下推（S-8/S-9）。<strong>Provider 生命周期</strong>：安装、更新、卸载、登录，区分托管与用户自装。</td>
+        <td>M12'–M14' 验收通过；计划批准与可信证据契约稳定；至少一个真实仓库的纵向验收（E5）</td>
+      </tr>
+      <tr>
+        <td><strong>v0.7</strong></td><td>广度与表达力</td>
+        <td><strong>Fleet 远程执行</strong>：设备身份、配对与撤销、设备端进程、心跳与失联判定、远程工作区、结果回传（PLAN-v1 P3-1）；到这一步再拆 crate。<strong>ACP 通用路径</strong>：触发条件是出现接入第 3 个 Agent CLI 的明确需求，或需要统一处理 Agent 运行中的权限请求。<strong>条件路由与 join 规则</strong>：等静态任务图经过真实使用再设计。<strong>前端框架化</strong>：仅在信息架构验证通过后评估。</td>
+        <td>v0.6 稳定；出现真实多机 / 多 CLI 需求；Fleet 单独立项，不与正确性修复混做</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="small muted">两处顺序取舍：<strong>其一</strong>，quarantine / WorkspaceClaim 完整版放在 Fleet 之前而不是常驻 owner 之前——单机单用户下，M13' 的“同目录单 writer 文件锁 + 进程组回收”已覆盖主要风险，完整隔离的价值在远程与多 worktree 才兑现。<strong>其二</strong>，关于 Fleet：Designer 放 v0.6，第三方建议“单独立项、S1–S4 验收后再做”，两者不矛盾——确有第二台设备的真实需求可在 v0.6 末提前，否则默认 v0.7。远程失联会放大当前未回收 / 失租的缺口，必须先有所有权与工作区隔离。</p>
+
+  <h3>5.5 v0.5 非目标</h3>
+  <table>
+    <thead><tr><th style="width:250px">不做</th><th>原因</th></tr></thead>
+    <tbody>
+      <tr><td>通用 ACP 适配</td><td>触发条件未到；需要异步运行时与 JSON-RPC 依赖，打破零依赖同步设计；不改变用户可见价值</td></tr>
+      <tr><td>设备端进程、配对、远程执行</td><td>网络工程，规模大；会放大未回收 / 失租缺口；放 v0.7（或 v0.6 末按真实需求提前）</td></tr>
+      <tr><td>Provider 安装 / 更新 / 卸载</td><td>放 v0.6；v0.5 只做 Agent CLI 可用性检查</td></tr>
+      <tr><td>完整 WorkspaceClaim 与 quarantine</td><td>单机单用户下“同目录单 writer 文件锁 + 进程组回收”已覆盖主要风险；完整隔离的价值在远程与多 worktree 才兑现，放 v0.6 与 Fleet 前置同批</td></tr>
+      <tr><td>结构化 <code>AgentReview</code> verdict</td><td>v0.5 的人工审查是<strong>明确模式</strong>，不冒充独立审查；机器可判定的审查结论与 Planner 同批（契约稳定后才有意义）</td></tr>
+      <tr><td>条件路由与 join 规则</td><td>规划器 v1 只生成静态任务图；等真实使用后再设计</td></tr>
+      <tr><td>更换前端框架、自研 diff 渲染</td><td>信息架构尚未经过真实使用验证；产物先以文本展示</td></tr>
+      <tr><td>自动接管并重跑被中断的任务</td><td>有副作用的任务结果未知时不应自动重跑；交给人决定重试或打回</td></tr>
+      <tr><td>账号、鉴权体系、TLS、多租户</td><td>本地单用户工具；写端点的来源校验在 S0 加强，信任模型写入文档</td></tr>
+      <tr><td>拆分为多个 crate</td><td>单二进制、零依赖是部署优势；等 v0.7 需要设备端程序时再拆</td></tr>
+    </tbody>
+  </table>
+
+  <h3>5.6 优先级矩阵</h3>
+  <p class="small muted">价值与成本为相对评级：高 / 中 / 低；小 / 中 / 大。</p>
+  <table>
+    <thead><tr><th style="width:46px">排序</th><th>工作</th><th style="width:90px">用户价值</th><th style="width:80px">成本</th><th style="width:110px">去向</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>补丁 #1 测试分层与验收口径</td><td>中</td><td>小</td><td>立即</td></tr>
+      <tr><td>2</td><td>补丁 #2 目标无条件注入</td><td>高</td><td>小</td><td>立即</td></tr>
+      <tr><td>3</td><td>补丁 #3 最低 diff 真实性</td><td>高</td><td>小</td><td>立即</td></tr>
+      <tr><td>4</td><td>补丁 #4 ProcessSupervisor 最小版（含超时）</td><td>高</td><td>中</td><td>立即</td></tr>
+      <tr><td>5</td><td>补丁 #5 HTTP 授权与资源边界</td><td>高</td><td>中</td><td>立即</td></tr>
+      <tr><td>6</td><td>补丁 #6 mailbox 不误删</td><td>中</td><td>小</td><td>立即</td></tr>
+      <tr><td>7</td><td>补丁 #7 串行返工结束本轮（B-1）</td><td>高</td><td>小</td><td>立即</td></tr>
+      <tr><td>8</td><td>补丁 #8 下游只取有效代产物（B-2/R8）</td><td>高</td><td>小</td><td>立即</td></tr>
+      <tr><td>9</td><td>补丁 #9 终态返工拒绝 + 脚本输出限长</td><td>中</td><td>小</td><td>立即</td></tr>
+      <tr><td>10</td><td>补丁 #10 Script / Agent 共用 limiter</td><td>中</td><td>小</td><td>立即</td></tr>
+      <tr><td>11</td><td>M12' 单一执行循环收敛</td><td>中（间接高）</td><td>中</td><td>v0.5</td></tr>
+      <tr><td>12</td><td>M13' 所有权 min + CLI 续跑 + 人工在环</td><td>高</td><td>大</td><td>v0.5</td></tr>
+      <tr><td>13</td><td>M14' 常驻 owner + 可信交付 min + UI 闭环</td><td>高</td><td>大</td><td>v0.5</td></tr>
+      <tr><td>14</td><td>M15' 开箱与发布准备</td><td>高</td><td>中</td><td>v0.5</td></tr>
+      <tr><td>15</td><td>S-10 / S-12 / S-14 结构整理</td><td>低</td><td>小</td><td>随 M12' / M13'</td></tr>
+      <tr><td>16</td><td>Planner v1 + 结构化 AgentReview</td><td>高</td><td>大</td><td>v0.6 首项</td></tr>
+      <tr><td>17</td><td>所有权完整版（心跳 / 失租停派 / WorkspaceClaim / quarantine）</td><td>中</td><td>大</td><td>v0.6</td></tr>
+      <tr><td>18</td><td>Provider 生命周期</td><td>中</td><td>中</td><td>v0.6</td></tr>
+      <tr><td>19</td><td>WAL 与 SSE 查询下推</td><td>中</td><td>小</td><td>v0.6</td></tr>
+      <tr><td>20</td><td>Fleet 远程执行</td><td>高（长期）</td><td>大</td><td>v0.7</td></tr>
+      <tr><td>21</td><td>ACP 通用路径</td><td>中</td><td>大</td><td>v0.7</td></tr>
+      <tr><td>22</td><td>条件路由与 join 规则 / 前端框架化</td><td>中 / 低</td><td>大 / 中到大</td><td>v0.7</td></tr>
+    </tbody>
+  </table>
+
+  <h3>5.7 目标用户操作入口</h3>
+  <table>
+    <thead><tr><th style="width:180px">入口</th><th>行为</th></tr></thead>
+    <tbody>
+      <tr><td><code>a7gent plan "&lt;目标&gt;"</code></td><td>根据模板 / 项目配置产生可预览 Plan；缺检查配置时先澄清，不默认为 Rust 项目（v0.6 起可由 Planner 生成）</td></tr>
+      <tr><td><code>a7gent run &lt;plan&gt; --yes</code></td><td>只给目标时先打印计划，确认后执行；<code>run --plan &lt;file&gt;</code> 直接运行一份可编辑计划，重新过 <code>validate()</code></td></tr>
+      <tr><td><code>a7gent resume &lt;run_id&gt;</code></td><td>恢复指定 Run：先取租约，再核对 workspace 与历史执行；与 <code>serve --worker</code> 共用同一 RunSupervisor</td></tr>
+      <tr><td><code>a7gent show &lt;run_id&gt;</code></td><td>按人读格式输出任务状态、门禁结论、返工历史、产物位置</td></tr>
+      <tr><td><code>a7gent serve [--worker]</code></td><td>快照 / SSE / 控制命令；worker 模式下作为常驻执行 owner；UI 显示 owner 是否在线，而不只显示状态字段</td></tr>
+    </tbody>
+  </table>
+  <p>三个工作流各有清晰终点：<strong>investigation</strong> 交付可读结论；<strong>bug-fix</strong> 有可信 before/after 与 diff；<strong>feature</strong> 有项目化检查、审查与显式验收。</p>
+</section>
+
+<!-- ======================= 6 ======================= -->
+<section id="s6">
+  <h2><span class="no">6</span>里程碑与验收标准</h2>
+  <p class="lede">每个里程碑以“退出标准”定义完成；不按“再做几个模块”计完成。</p>
+
+  <h3>6.1 M12' · 单一执行循环收敛</h3>
+  <table>
+    <tbody>
+      <tr><th style="width:110px">内容</th><td>
+        <ul>
+          <li><strong>收敛双驱动循环</strong>：串行 <code>step_with_sink</code> 与并行 <code>step_parallel_until</code> 合并为一条 reducer，串行即并发度 1；claim、收证据、门禁、重试、返工、commit 的顺序<strong>只存在一处</strong>，直接采用补丁批定稿的语义，不再分两条路径各写一遍。</li>
+          <li><strong>统一资源许可与超时</strong>：Script 与 Agent 共用同一 limiter（补丁 #10 已落地，这里保证收敛后不退化）；统一每任务超时，去掉只存在于并行路径的波次级 600 秒特例。</li>
+          <li><strong>去重</strong>：<code>commit_task</code> 三层重复收为一个实现（S-12）；run 状态收敛逻辑合并为同一函数（S-10）。</li>
+          <li><strong>硬约束</strong>：把 <code>engine.rs</code> 的内嵌测试移到独立文件；生产代码行数不增加。</li>
+          <li><strong>明确不做</strong>：本里程碑不引入 lease 强制、不改所有权语义。两件事混在一次改动里，差分测试就失去判别力。</li>
+        </ul>
+      </td></tr>
+      <tr><th>退出标准</th><td>
+        <ol>
+          <li>差分测试：同一份计划分别以并发度 1 与 4 运行，任务终态与门禁结论一致；覆盖三个内置模板，以及返工、取消、检查期间取消三个场景。<strong>任何不一致都按缺陷处理，不允许“新路径更正确”的例外。</strong><span class="badge b-e">E4</span></li>
+          <li>284 项测试不改断言全部通过；补丁 #7 的串行兄弟任务用例在收敛后的循环上继续通过（作为差分测试的种子用例）。<span class="badge b-e">E4</span></li>
+          <li>代码里只剩一条驱动路径：旧串行入口被删除或退化为并发度 1 的别名。</li>
+          <li><code>engine.rs</code> 生产代码行数不增加，内嵌测试外移完成。</li>
+        </ol>
+      </td></tr>
+      <tr><th>风险与缓解</th><td>刚修完的取消、Script 节点、检查期间取消路径可能回归——保留全部 <code>repro_*</code> 用例作护栏，按场景逐个切换，不一次性删除旧路径。这是内部等价重构，风险由差分测试兜底；把它压在大工程后面没有收益（见 7.4 冲突②）。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>6.2 M13' · 执行所有权最小版 + CLI 续跑与人工在环</h3>
+  <table>
+    <tbody>
+      <tr><th style="width:110px">内容</th><td>
+        <ul>
+          <li><strong>LeaseToken / claim</strong>：claim 在同一事务内校验 Run 可派发、Task 待派发、owner、generation、<strong>以及 <code>expires_at</code></strong>，并产生执行身份与派发事件；renew / release 必须比较 owner + generation，旧 token 不得自动刷新为新 token，也不得清掉新持有者的租约。</li>
+          <li><strong>持久化执行配置（RunSpec / ExecutionRequest）</strong>：objective、冻结 Plan、workspace 规范化路径、runtime / profile 快照、check specs、输入 artifact IDs、execution ID、deadline。持久化模式<strong>禁止依赖进程 cwd 推断工作区</strong>。</li>
+          <li><strong>RunSupervisor 抽象</strong>：这一步就引入，即使暂时只有 CLI 使用——否则 M14' 必然出现第二套续跑逻辑。<code>resume</code> 先取 lease 再恢复；结果未知的任务判失败，不自动重跑（Q-5）。</li>
+          <li><strong>同目录单 writer 文件锁</strong>：同一实际目录只允许一个写 Run。完整 WorkspaceClaim / quarantine 留在 v0.6（理由见 5.5 与 7.5）。</li>
+          <li><strong>CLI 人工在环</strong>（采纳 Designer 的形态）：两阶段 <code>run</code>——默认只生成并打印计划，<code>--yes</code> 才执行；<code>run --plan &lt;file&gt;</code> 运行用户编辑过的计划并重新过 <code>validate()</code>；<code>--approve</code> 拆成“放行人工门禁”与“最终验收”；<code>resume &lt;run_id&gt;</code>；<code>show &lt;run_id&gt;</code>。</li>
+        </ul>
+      </td></tr>
+      <tr><th>退出标准</th><td>
+        <ol>
+          <li>真实运行停在人工门禁 → 进程退出 → <code>resume</code> 接着跑到待验收。<span class="badge b-e">E4</span></li>
+          <li>没有显式验收，Run 不会进入 Accepted；<code>--approve</code> 不再兼任自动验收。<span class="badge b-e">E4</span></li>
+          <li>被改坏的非法计划文件被拒绝并指出具体原因。<span class="badge b-e">E4</span></li>
+          <li><strong>双进程同时 <code>resume</code> 同一 run，只发生一次派发</strong>——两个真实操作系统进程，不是两个内存对象。<span class="badge b-e">E4</span></li>
+          <li>过期租约不得派发、不得提交；旧持有者无法续租也无法释放新租约（R4 探针反转）。<span class="badge b-e">E4</span></li>
+          <li>同一目录启动第二个写 Run 被拒。<span class="badge b-e">E4</span></li>
+          <li>旧库升级测试通过；缺 workspace / runtime 信息的旧 Run 标记“需要补配置”，禁止猜 cwd 自动续跑。</li>
+        </ol>
+      </td></tr>
+      <tr><th>风险与缓解</th><td>租约与现有 attempt / generation 栅栏职责重叠——先加字段、再切行为，保留双写过渡。<strong>开放 resume 之前 R4 缺口必须关闭</strong>：resume 一旦可用，多进程接管同一 run 立刻可达，届时“过期租约仍能派发”就从 API 层缺陷变成生产事实。迁移前备份并做旧库升级测试。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>6.3 M14' · 常驻 owner + 可信交付最小版 + UI 闭环</h3>
+  <table>
+    <tbody>
+      <tr><th style="width:110px">内容</th><td>
+        <ul>
+          <li><strong>常驻执行 owner</strong>：<code>serve --worker</code> 与 <code>resume</code> 共用同一 RunSupervisor，服务重启不新建替代 Run。</li>
+          <li><strong>控制命令持久化</strong>：command ID、目标 execution、类型、payload、accepted / applied / rejected；服务返回“已接受”不冒充“已执行”（A-1）；pause 被接受后，后续 claim 必须看到该状态。</li>
+          <li><strong>活动即时入库</strong>：worker 事件 channel → 单一提交路径，不再等 outcome 返回才补 <code>task.activity</code>。</li>
+          <li><strong>ArtifactStore-min</strong>：artifact ID、kind、producer execution、content ref、size / hash、tree / check spec hash；文本报告与 Git diff 分型；文件引用必须在受管目录内，防越界与符号链接；缺失或 hash 不符失败关闭。</li>
+          <li><strong>有效代视图与版本绑定</strong>：历史追加不重写；下游与门禁按当前有效 execution 解析；旧记录标 <code>legacy-unverified</code>，不得自动升级；改变受检树或检查规格后旧批准失效。</li>
+          <li><strong>baseline 显式选定</strong>：不再取 <code>failed.first()</code>；由契约或人工指定，并冻结命令、cwd、环境白名单、before 结果与错误签名；危险命令需批准。</li>
+          <li><strong>项目检查配置</strong>：测试 / lint / build 命令由项目配置提供，无配置先询问，<strong>不默认 Cargo</strong>。这条解决“非 Rust 项目跑不了”，不需要 LLM。</li>
+          <li><strong>role → profile 最小路由</strong>：<code>ExecutorFactory::create()</code> 接收任务，审查任务与被审任务可用不同 runtime / profile；结构化 <code>AgentReview</code> verdict 留 v0.6（v0.5 的人工审查是明确模式，不冒充独立审查）。</li>
+          <li><strong>UI 闭环</strong>：Run 选择与详情、产物 / diff 阅读端点、mailbox 投递回执、owner 在线状态（而不只显示状态字段）、run 级事件不再被丢弃、活动列表上限、控制命令三态显示。</li>
+        </ul>
+      </td></tr>
+      <tr><th>退出标准</th><td>
+        <ol>
+          <li>CLI 创建 → 浏览器放行<strong>中间</strong>人工门禁 → 原 Run 自动继续到待验收；<code>bug-fix</code> 与 <code>feature</code> 各一条（正是 R3 里必然卡死的两条）。<span class="badge b-e">E4</span></li>
+          <li>重启服务不新建替代 Run；控制命令的 accepted 与 applied 在 UI 上可区分。<span class="badge b-e">E4</span></li>
+          <li>“没有修改”的回复不能满足 diff；无变更必须显式声明并由契约判断。<span class="badge b-e">E4</span></li>
+          <li>无关命令失败不能被选为业务复现基线。<span class="badge b-e">E4</span></li>
+          <li>运行中从第二个连接能读到已落库活动；失败 attempt 的产物不进入下游，历史证据仍可审计。<span class="badge b-e">E4</span></li>
+          <li>三个内置模板各完成至少一条真实模型的纵向验收（investigation / bug-fix / feature，含一次返工）。<span class="badge b-e">E5</span>（显式 opt-in）</li>
+        </ol>
+      </td></tr>
+      <tr><th>风险与缓解</th><td>模型输出不稳定、检查命令写错误判失败——错误信息必须带命令与原始输出；证据契约迁移需兼容旧记录，不得把未验证记录标成新契约已通过；常驻 owner 与 resume 若各写一套逻辑会立刻分叉，必须共用 supervisor；人工在环依赖可信 diff，因此补丁 #3 是本页验收标准成立的前提。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>6.4 M15' · 开箱与发布准备</h3>
+  <table>
+    <tbody>
+      <tr><th style="width:110px">内容</th><td>
+        <ul>
+          <li>CLI 基本功：启动前检查 Agent CLI 是否可用；<code>--help</code> / <code>--version</code>；未知参数报错而非静默忽略。</li>
+          <li>传输与存储：SSE 游标分页 + <code>Last-Event-ID</code> 重连、慢订阅者不拖住执行、日志保留水位与事件细节超限落盘并保存引用（R9 下调后进这里；WAL 留 v0.6）。</li>
+          <li>交付：README 按新接口重写；文档治理（一份 HTML 总纲 + ADR 目录 + 能力状态矩阵）；CHANGELOG 与版本编号统一；示例目录（含非 Rust 项目）；截图或动图；预编译二进制 / 安装包（可选）。</li>
+        </ul>
+      </td></tr>
+      <tr><th>退出标准</th><td>
+        <ol>
+          <li>干净机器按 README 从安装到跑完一次真实运行，中途不需要查阅源码。<span class="badge b-e">E5</span></li>
+          <li>拼错参数得到明确报错；<code>--version</code> 与 <code>/health</code> 版本一致。</li>
+          <li>断线重连不丢语义、不重复回放全量历史。<span class="badge b-e">E4</span></li>
+          <li>浏览器自动化覆盖完整生命周期——含 R5 的跨站来源用例，<strong>用真实浏览器而不是只用 curl</strong>。<span class="badge b-e">E4</span></li>
+          <li>文档中的能力状态与实际一致：结构 / API / 真实验收三档可区分。</li>
+        </ol>
+      </td></tr>
+      <tr><th>风险与缓解</th><td>低。文档与发布工作容易被推迟，建议与 M13' / M14' 同步进行，不堆到最后。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>6.5 测试分层要求</h3>
+  <table>
+    <thead><tr><th style="width:190px">测试层</th><th>必须覆盖</th><th style="width:270px">通过意味着什么</th></tr></thead>
+    <tbody>
+      <tr><td>纯函数 / Store</td><td>DAG、状态迁移、门禁来源 / attempt、claim CAS、renew / release token、迁移、证据有效视图</td><td>确定性不变式成立；不代表 CLI 接线正确</td></tr>
+      <tr><td>Adapter contract</td><td>真实 Engine + 两种假 CLI：根任务目标、上游、权限参数、双管道日志、无输出 / 大输出、失败协议、结构化产物</td><td>输入输出协议与进程边界实际连通；不代表真实模型完成任务</td></tr>
+      <tr><td>执行器故障注入</td><td>父退出孙进程持管道、TERM 不响应、worker panic、不合作 worker、取消注册窗口、检查阶段取消、失租期间写入</td><td>截止时间有界、状态不被迟到结果污染、未回收资源不可复用</td></tr>
+      <tr><td>真实双进程</td><td>同 Run 竞争、长任务续租、owner 崩溃与接管、同目录跨 Run 写冲突、重复控制命令</td><td>互斥与恢复不是“两个内存对象顺序调用”的假象</td></tr>
+      <tr><td>CLI / API / UI 生命周期</td><td>创建 → 预览 → 批准 → 执行 → 暂停 → 恢复 → 中间人工门禁 → 继续 → 验收；服务重启；消息排队与确认</td><td>真实用户不需要手改 SQLite 或重建 Run 才能继续</td></tr>
+      <tr><td>安全 / 资源边界</td><td>异源请求、缺 token、Host 不符、简单 POST、oversize / 慢请求、artifact 越界路径、日志限额、慢 SSE 订阅者</td><td>默认本地模式的安全边界明确；浏览器用例单独测，不用 curl 替代浏览器结论</td></tr>
+      <tr><td>显式真实模型 E2E</td><td>investigation / bug-fix / feature 三条纵向路径，含一次返工；每个 runtime 明确支持范围</td><td>结果结构、实际文件、真实命令、受检版本与人工干预闭合；缺依赖 / 调用失败必须明确失败</td></tr>
+    </tbody>
+  </table>
+  <div class="callout">
+    <p><strong>两条口径规则：</strong>① 验收计数固定为 <strong>284</strong>，默认测试不得访问模型；打印 SKIP 后 return 的“通过”不算通过（补丁 #1）。② 本轮所有探针（<code>zz_p0_r1_r6.rs</code>、<code>zz_p0_r4.rs</code>、<code>zz_serial_rework_gap.rs</code>、R3 的 HTTP 生命周期脚本）在对应补丁合入时<strong>转成仓库内正式回归测试并把断言反转为期望行为</strong>，不长期依赖 <code>/tmp</code> 里的临时文件。</p>
+  </div>
+</section>
+
+<!-- ======================= 7 ======================= -->
+<section id="s7">
+  <h2><span class="no">7</span>交叉评审与分歧裁决</h2>
+  <p class="lede">把 Designer 草案、第三方审查与本报告一并交给 Reviewer 做第二轮独立复验与对比裁决。结果：<strong>三份输入在事实层没有冲突，冲突全部集中在排序与取舍</strong>；四条关键 P0 全部复验成立（E4）。</p>
+
+  <h3>7.1 四条关键 P0 的第二轮复验</h3>
+  <table>
+    <thead><tr><th style="width:52px">条目</th><th style="width:270px">复验手段</th><th style="width:88px">结论</th><th>对本报告的影响</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>R1</strong></td>
+        <td>真 Engine + 真 <code>CodexExecExecutor</code> + PATH 上的假 codex 落盘 stdin（<code>zz_p0_r1_r6.rs</code>）；另核对 argv、<code>.env()</code>、工作区文件三处</td>
+        <td><span class="badge b-ok">成立 E4</span></td>
+        <td>措辞收紧：<strong>目标没有第二条到达模型的路径</strong>，影响面精确到“无上游产物且无 mailbox 消息”的任务。新增事实——<strong>R1 与 R6 互相掩盖</strong>：非首任务能拿到目标，恰因自述被登记成 <code>report</code> 工件。→ 补丁 #2、#3 必须一起修，只修 #2 会让“首任务有目标、后续靠自述”这种假象继续存在。</td>
+      </tr>
+      <tr>
+        <td><strong>R3</strong></td>
+        <td>源码副本构建的真实二进制 + 临时 SQLite + 真实 <code>serve</code> 绑 127.0.0.1:17797，跑完创建 → approve → 观察 → accept 全周期</td>
+        <td><span class="badge b-ok">成立 E4</span></td>
+        <td>判定精确化（见 3.1 R3 行）：<code>approve</code> <strong>只对 AwaitingInput 有效</strong>；<code>investigation</code>（门禁即末节点）经 UI 能走完，<code>bug-fix</code> 与 <code>feature</code>（门禁在中间）<strong>必然卡死</strong>。这条直接决定 M14' 的验收用例必须取后两个模板，而不是随便挑一条。</td>
+      </tr>
+      <tr>
+        <td><strong>R4</strong></td>
+        <td><code>acquire_lease_at("owner-A", 1, 1_000)</code> 构造相对真实时钟已过期约 1.8e12 ms 的租约，再 <code>step_with_sink</code>（<code>zz_p0_r4.rs</code>）；另核对 CLI 调用面</td>
+        <td><span class="badge b-ok">成立（API 层）E4 + E2</span></td>
+        <td><strong>暴露面被限定</strong>：<code>main.rs</code> 全文无 <code>acquire_lease</code>，Engine 以 <code>lease: None</code> 运行，<code>renew_lease</code> 无生产调用方——“过期租约仍派发”这一具体触发在已发布 CLI 上不可达，现状是<strong>生产路径根本没有所有权</strong>。因此 R4 从“今日止血”改判为 <strong>M13' 的硬前置</strong>；Designer 一句“依赖现有租约与代际栅栏”属实质性低估。</td>
+      </tr>
+      <tr>
+        <td><strong>R6</strong></td>
+        <td>假 CLI 只回一句 <code>No implementation was performed.</code>，观察工作区与终态</td>
+        <td><span class="badge b-ok">成立 E4</span></td>
+        <td>实测：工作区文件数 0、终态 <code>Succeeded</code>、证据 <code>kind="diff" reference="No implementation was performed."</code>。这是 <strong>Designer 草案最大的漏项</strong>——v0.5 主题写的是“可信执行”，而唯一破坏“可信”的产物契约缺陷不在其清单内。→ 最小版进补丁 #3，完整版进 M14'。</td>
+      </tr>
+    </tbody>
+  </table>
+<pre><code>R3 的 HTTP 生命周期复验（真实 serve 进程 + 临时库）
+  a7gent run bug-fix "probe objective"        → 退出码 3，停在「独立审查 awaiting_input」
+  POST /runs/{id}/approve                     → {"ok":true,"state":"running"}
+  4 秒后快照                                  → run=running；独立审查=succeeded；用户验收=pending（无人推进）
+  对 Pending 的「用户验收」再 approve          → {"error":"非法状态迁移: Pending -> Succeeded"}
+  POST /runs/{id}/accept                      → {"error":"Run 不在待验收状态（当前 Running）"}</code></pre>
+  <p class="small muted">复验范围与未做项见 7.6 与 9.3。交叉评审全程只读：Reviewer 在写报告前后各跑一次 <code>git status --porcelain</code>，差异只有会话开始前就存在的未跟踪文档，HEAD 仍为 <code>3079865</code>。</p>
+
+  <h3>7.2 交叉评审对既有结论的四处更正</h3>
+  <table>
+    <thead><tr><th style="width:250px">原结论</th><th style="width:100px">处理</th><th>依据</th></tr></thead>
+    <tbody>
+      <tr><td>第一轮 Reviewer：<code>server.rs</code> 回环判定前缀截取，<code>[::1]</code> 会被误判</td><td><span class="badge b-p0">撤回</span></td><td><code>server.rs:56-57</code> 白名单已含 <code>[::1]</code>（E2）。R5 成立的部分与回环判定无关。<span class="src">已写入 3.3</span></td></tr>
+      <tr><td>Designer：“现有 287 个测试全部通过”作为验收基线</td><td><span class="badge b-p1">口径校正</span></td><td>其中 3 项真实模型测试缺 CLI 时打印 SKIP 后 return，其“通过”不构成证据。可用口径是 <strong>284</strong>；两个数字不矛盾但不能混用。<span class="src">已写入 1.1、3.3、补丁 #1</span></td></tr>
+      <tr><td>第一轮 Reviewer S-15：复验门禁形同虚设</td><td><span class="badge b-p1">高估，降级</span></td><td><code>script("true")</code> 只是模板占位 body，真正的复验是 Engine 重跑已保存的复现命令，闭环成立（E2）。残留问题不是“没复验”，而是 <code>failed.first()</code> 的基线选择语义。<span class="src">已写入 3.3、M14'</span></td></tr>
+      <tr><td>本报告初稿：<code>docs/repro-2026-12-07/</code> 的 R1–R10 记为现行缺陷</td><td><span class="badge b-p0">误读，已改</span></td><td>主线程按基线测试数（223+32+16 对 238+33+16）与 <code>gate.rs:103-171</code>、<code>executor.rs:486-501</code> 逐条核对：那是 <code>3079865</code> <strong>修复前</strong>的快照证据，13 条复现已固化为断言修复后行为的回归测试。<span class="src">已写入 3.4</span></td></tr>
+    </tbody>
+  </table>
+
+  <h3>7.3 覆盖对照：每份输入漏掉了什么</h3>
+  <div class="grid2">
+    <div>
+      <h4>Designer 草案漏掉 / 低估（7 条）</h4>
+      <ul class="checklist crosslist">
+        <li><strong>R1 根目标缺失</strong>——完全没有，已进补丁 #2</li>
+        <li><strong>R6 产物真实性</strong>——完全没有；其 M13 只要求“UI 能打开产物内容”，而打开的会是一句自述。拆成补丁 #3（最低）+ M14'（完整）</li>
+        <li><strong>R2 的 stderr 面</strong>——只有“每任务超时”，没提 stderr 不排空。并入补丁 #4</li>
+        <li><strong>R7 mailbox 误删</strong>——不仅没列，还计划在其上加 UI 输入框。补丁 #6 必须早于 UI</li>
+        <li><strong>R4</strong>——一句“依赖现有租约与代际栅栏”带过，实质性低估</li>
+        <li><strong>C1 Script 不占并发许可</strong>——没有。补丁 #10</li>
+        <li><strong>C3 真实模型测试假绿</strong>——反而把它计入验收基线。补丁 #1 提前到首位</li>
+      </ul>
+    </div>
+    <div>
+      <h4>第三方审查漏掉 / 低估（5 条）</h4>
+      <ul class="checklist crosslist">
+        <li><strong>B-1 串行返工陈旧快照</strong>——全文没有“陈旧 / ready 快照 / 兄弟任务”相关内容（已 grep 确认）。补丁 #7</li>
+        <li><strong>S-6 脚本输出无界、S-11 终态 run 返工</strong>——未列。补丁 #9</li>
+        <li><strong>CLI 基本功与发布物</strong>——S4 只写“安装包与 HTML 文档入口”，缺 <code>--help</code> / <code>--version</code> / 未知参数报错 / 启动前 CLI 检查。保留 Designer 的 M15' 清单</li>
+        <li><strong>UI 丢弃 run 级事件、活动列表无上限</strong>——未列。并入 M14'</li>
+        <li><strong>S1 全量作为 S2 硬前置</strong>——唯一的<strong>过度串行</strong>，把用户最快能感知的改进推后一整个里程碑。拆 min / full</li>
+      </ul>
+    </div>
+  </div>
+  <p><strong>编号映射（避免重复立项）：</strong>第一轮 Reviewer 的 B-2 = 第三方 R8；B-5 ⊂ R5；B-3 ⊂ R3；B-4 ⊂ R2；S-7 = C4。其中<strong>返工证据</strong>与 <strong>HTTP 授权</strong>两条由两轮独立审查分别得出同一结论，按“已交叉确认”处理（本报告 3.1 的 B-2/R8 行与 R5 行即此）。另注：3.4 的复现批编号 R1–R10 与第三方 R1–R9 同名不同义，引用必须带来源。</p>
+
+  <h3>7.4 三处排序冲突与裁决</h3>
+
+  <h4>冲突① Planner 放在哪</h4>
+  <p>Designer 放在 v0.5 的 M14（第 6 优先级）；第三方塞进 S5「可选目标规划器」，与 ACP / Fleet 同批，并明确“LLM Planner 放在契约稳定以后”。</p>
+  <div class="callout">
+    <p><strong>裁决：移出 v0.5，作为 v0.6 第一项</strong>（既不是 v0.5 主轴，也不是 S5 末尾的可选件）。理由：(a) R1 / R6 说明<strong>输入契约与输出契约都是坏的</strong>，让模型生成更多任务图只是把更多运行送进坏管道——Designer 自己论证过这点，结论却留在同一版；(b) 用户最痛的“非 Rust 项目跑不了”由<strong>项目检查配置</strong>就能解决，已提到 M14'，不需要 LLM；(c) Planner 生成的脚本来自模型输出，必须先有“计划显式批准 + 命令白名单 + 可信 diff”三件套，那正是 M13' / M14' 的产出。它与 ACP / Fleet 的区别在于它是产品定义的一环，所以放首项而非末尾。</p>
+  </div>
+
+  <h4>冲突② 单循环收敛与所有权谁先（本方案在此推翻自己的初稿）</h4>
+  <p>Designer 的 M12 是纯 reducer 收敛、无所有权前置；第三方的 S2 以 S1 全量（LeaseToken + 心跳 + ProcessSupervisor + WorkspaceClaim / quarantine）为硬前置。<strong>本报告初稿采纳了第三方顺序</strong>（M12 = 所有权与进程监督，M13 = 单循环）。交叉评审后改为相反顺序。</p>
+  <div class="callout warn">
+    <p><strong>裁决：把 S1 拆成 S1-min 与 S1-full；M12' 纯 reducer 收敛先做，只依赖补丁批；S1-min 与 CLI 续跑同批（M13'）；S1-full 与常驻 owner / Fleet 同批（v0.6）。</strong></p>
+    <p>三条理由：① <strong>所有权强制必须落在一处。</strong>今天有两条派发路径，先修 lease 就要在两条路径各写一遍——本轮已定位的 B-1、C1、以及复现批 R5b 全是“一条改了另一条漏了”的同一形态（见 4.2、3.4）。② <strong>reducer 收敛是内部等价重构</strong>，不改所有权语义，风险由“同一计划并发度 1 vs 4 差分测试”兜底，把它压在大工程后面没有收益。③ <strong>续跑才是所有权的需求来源。</strong>CLI 路径现在根本不取租约（7.1 R4），一旦 M13' 开放 <code>resume</code>，多进程接管同一 run 立刻可达——所以 S1-min 必须与 resume 同批，而不是与单循环抢位置。</p>
+    <p class="small muted">代价：M12' 是用户看不见的一版。可感知的改进（“能继续跑”）推迟到 M13' 交付；如果 resume 需求迫在眉睫，可让 M12' 与 M13' 的 lease 部分并行，代价就是所有权改动在两条路径各落一次——这是最可能被业务推翻的一处裁决。</p>
+  </div>
+
+  <h4>冲突③ 可信证据与人工在环谁先</h4>
+  <p>Designer 让人工在环（其 M13）先于一切证据工作；第三方把完整证据契约放 S3（S2 之后），但把“最低 diff 真实性”放进 S0。</p>
+  <div class="callout">
+    <p><strong>裁决：采纳第三方的拆法。</strong>最低 diff 契约进补丁批（它是人工审批的前提），完整 ArtifactStore / baseline / review 契约与常驻 owner 同批（M14'）。Designer 把 UI 人工在环放在可信 diff 之前，验收标准“人能审”会是假的——人去审一份内容是 <code>No implementation was performed.</code> 的“diff”，审了等于没审。最低契约很小：diff 由 Core 自己采集（<code>git status --porcelain</code> + <code>git diff</code>），<code>final_message</code> 只登记为 <code>report</code>，写类任务零变更不得满足 <code>diff</code> 门禁。</p>
+  </div>
+
+  <h3>7.5 严重度的高估与低估</h3>
+  <table>
+    <thead><tr><th style="width:250px">条目</th><th style="width:96px">调整</th><th>理由</th></tr></thead>
+    <tbody>
+      <tr><td>R9 活动不实时落库 / SSE 无 Last-Event-ID</td><td><span class="badge b-p1">P1 → P2</span></td><td>CLI 用户不受影响（sink 实时打印），只影响 Web；缺 Last-Event-ID 的后果是重复回放（前端可去重），不是丢事件。落 M15'。</td></tr>
+      <tr><td>C1 的跨 Run 目录隔离 + 冻结快照；S1 的 quarantine 全量</td><td><span class="badge b-p1">后置 v0.6</span></td><td>单用户单机同时跑两个 run 是少数场景，且 CLI 每次 run 的 workspace 由用户给定。定稿只在 M13' 做“同目录单 writer 文件锁”，完整隔离与 Fleet 同批——它的价值在远程与多 worktree 才兑现。</td></tr>
+      <tr><td>把 S1 全量作为 S2 硬前置</td><td><span class="badge b-p0">过度串行</span></td><td>第三方路线里唯一一处过度串行；拆 min / full 后，第一个用户可见改进提前一整个里程碑（见 7.4 冲突②）。</td></tr>
+      <tr><td>Designer 对 R1 / R6 / R2-stderr / R7 / R4 / C3</td><td><span class="badge b-gap">低估</span></td><td>两条 P0 完全缺席、一条只覆盖一半、一条被当作可加 UI 的中性项、一条一句带过、一条被计入验收基线。</td></tr>
+      <tr><td>第三方对 B-1 / CLI 基本功 / S-6 / S-11 / UI 事件</td><td><span class="badge b-gap">低估</span></td><td>已在 7.3 左列逐项补入补丁与 M15'。</td></tr>
+      <tr><td>R4 的定级分歧</td><td><span class="badge b-ok">非事实分歧</span></td><td>第三方自己也限定了“单 CLI 不一定立即出问题”。定稿按 <strong>M13' 硬前置</strong>处理，两份草案在这一点上都需要改写措辞——不是谁算错，是谁的描述会误导排期。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>7.6 哪些是事实，哪些是取舍</h3>
+  <p><strong>定稿合并顺序（一行）：</strong>补丁批 #1–#10 → M12' 单循环 → M13' 所有权 min + CLI 续跑 / 人工在环 → M14' 常驻 owner + 可信交付 min + UI 闭环 → M15' 开箱与发布 →（v0.6）Planner v1 + 结构化 AgentReview + 所有权 full → Fleet / Provider / WAL →（v0.7）ACP / 条件路由 / 前端框架化。</p>
+  <ul>
+    <li><strong>事实层无冲突。</strong>三份输入对“代码现在是什么样”的判断一致（差异只是覆盖不全），四条关键 P0 均有 E4 复现。因此本报告的缺陷清单（第 3 章）可以直接采信。</li>
+    <li><strong>取舍层是判断（E1），可以被推翻。</strong>7.4 的三处排序与 7.5 的严重度调整属于取舍，不是事实；它们的前提是“当前形态为单机单用户、优先可信而非扩张”。若业务要求先有多机或先有规划器，排序需重排，但<strong>补丁批与 M12' 不可跳过</strong>——它们是所有后续路线的共同前置。</li>
+    <li><strong>三件本轮没有证据、不能引用本报告结论代替的事：</strong>① 双进程真实争抢（M13' 退出标准 4，本轮只有单进程内的内存对象顺序调用与 API 层探针）；② 浏览器跨站可利用性（M15'，R5 只用 curl 证到“服务不设防”）；③ 真实模型纵向验收（M14'，本轮 E5 一条都没做）。stderr 1 MiB 阻塞一项 Reviewer 未自跑，采信第三方 E4 + 本轮 E2 代码核对。</li>
+  </ul>
+</section>
+
+<!-- ======================= 8 ======================= -->
+<section id="s8">
+  <h2><span class="no">8</span>风险、未决项与发布门槛</h2>
+
+  <h3>8.1 对 Reviewer 疑问的立场</h3>
+  <table>
+    <thead><tr><th style="width:70px">编号</th><th style="width:220px">问题</th><th>结论</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Q-1</strong></td><td>“Core 是状态唯一写入者”如何定义</td><td>口径改为：状态的写入只经由 Store 层提供的原子迁移与白名单校验，调用方是 Engine（执行推进）与 Control（用户操作）两个入口，执行器只能提交证据。<strong>唯一的是写入规则，不是调用入口。</strong>为此需要把两处各自实现的 run 状态收敛合并为一个函数（S-10），并同步修改 README 与 PLAN。</td></tr>
+      <tr><td><strong>Q-2</strong></td><td>证据是否跨代累积</td><td>保留累积用于审计；下游上下文只使用上游当前这一代的产物，与门禁采用同一规则。上下文中加一行“上游曾返工，旧结论已作废”。不建议把新旧证据一起交给模型自行分辨——被否定的结论一旦进入 prompt，门禁无法发现。</td></tr>
+      <tr><td><strong>Q-3</strong></td><td><code>--allow-remote-writes</code> 的威胁模型</td><td>定义为“可信的私有网络”（SSH 隧道、容器端口转发、局域网），不面向公网。无论是否设置该参数，写端点都应校验来源：要求 JSON 内容类型、拒绝跨站来源；监听非回环地址时再要求启动时生成的令牌。本版不做账号体系与 TLS，并在文档中明确写出。</td></tr>
+      <tr><td><strong>Q-4</strong></td><td>events 表的保留策略</td><td>不删除单个 run 内的事件——它是审计记录与时间线数据源。控制成本的方式：SSE 按序号下推并限制条数；事件细节设上限，超限部分落盘并保存引用；时间线按需分页；历史 run 清理做成显式命令，默认保留。</td></tr>
+      <tr><td><strong>Q-5</strong></td><td>恢复策略</td><td>保持“结果未知即判失败，不自动重跑”。<code>resume</code> 的含义是从剩余待执行任务继续；被中断的任务由用户决定重试或打回。该选择写入文档。</td></tr>
+      <tr><td><strong>Q-6</strong></td><td>双路径一致性测试</td><td>做，并作为 <strong>M12'</strong> 的核心验收标准（见 6.1）：同一份计划在并发度 1 与 4 下得到一致的任务终态与门禁结论，任何不一致按缺陷处理，不允许“新路径更正确”的例外。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>8.2 业务待确认事项</h3>
+  <table>
+    <thead><tr><th style="width:220px">事项</th><th>影响</th><th style="width:200px">是否阻塞 S0</th></tr></thead>
+    <tbody>
+      <tr><td>第一批真实纵向验收项目</td><td>决定 M14' 的 E5 验收样板；建议调查与 bug-fix 各选一个小仓库</td><td>不阻塞</td></tr>
+      <tr><td><strong>resume 是否迫在眉睫</strong></td><td>决定 M12' 与 M13' 是否并行。可以并行，但代价是所有权改动要在串并行两条路径各落一次——那正是本轮缺陷的成因形态（见 7.4 冲突②）</td><td><strong>影响排期</strong></td></tr>
+      <tr><td>是否存在必须热输入的 runtime</td><td>决定 mailbox 是做“运行中投递”还是“下一轮使用”</td><td>不阻塞</td></tr>
+      <tr><td>是否允许无人值守自动审批</td><td>决定 <code>--approve</code> 的保留方式与默认策略</td><td>不阻塞</td></tr>
+      <tr><td>是否确有多机需求</td><td>决定 Fleet 是 v0.6 末还是 v0.7</td><td>不阻塞</td></tr>
+    </tbody>
+  </table>
+
+  <h3>8.3 主要风险</h3>
+  <table>
+    <thead><tr><th style="width:200px">风险</th><th>缓解</th></tr></thead>
+    <tbody>
+      <tr><td>补丁批变成大重构</td><td>每个补丁独立小 PR；不改公共接口；先写失败用例；284 项测试断言不变；证据契约与 mailbox 状态机只做最小版（完整版明确留给 M14'）</td></tr>
+      <tr><td>M12' 收敛引入取消 / 返工回归</td><td>差分测试 + 全部 <code>repro_*</code> 用例；按场景逐个切换，不一次性删除旧路径；收敛阶段不夹带所有权改动</td></tr>
+      <tr><td>M13' 租约与现有栅栏重复或冲突</td><td>先加字段、再切行为；保留双写过渡；旧库升级测试；租约失效即 fail closed；<strong>resume 开放前必须先关闭 R4 缺口</strong></td></tr>
+      <tr><td>M14' 证据契约迁移破坏旧 Run</td><td>版本化迁移；旧证据标 <code>legacy-unverified</code>；新旧可同时读取，但不混用判定</td></tr>
+      <tr><td>常驻 owner 与 resume 各写一套续跑逻辑</td><td>M13' 就引入 RunSupervisor 抽象（即使只有 CLI 使用），M14' 的 <code>serve --worker</code> 复用它</td></tr>
+      <tr><td>Planner 生成错误检查命令</td><td>放 v0.6；必须有计划审阅与显式批准；错误信息带命令与输出；任务数与写任务数上限</td></tr>
+      <tr><td>范围膨胀（UI / Fleet / ACP 同时开工）</td><td>严格执行非目标；Fleet 单独立项；UI 只做闭环所需，不换框架</td></tr>
+    </tbody>
+  </table>
+
+  <h3>8.4 发布门槛</h3>
+  <ul class="checklist">
+    <li>全部 P0 关闭，且各有 E4 证据（探针转为正式回归测试，不长期依赖 <code>/tmp</code>）。</li>
+    <li>宣称支持的用户流程达到真实应用级验收：三个模板各一条 E5 纵向路径。</li>
+    <li>测试分层生效：默认测试不访问模型，验收口径 284；缺依赖或调用失败必须失败，不再假绿。</li>
+    <li>所有权三项硬用例进仓库：双进程争抢同一 Run、过期租约不可派发 / 提交、同目录第二个写 Run 被拒。</li>
+    <li>未关闭的 P1 / P2 限制直接显示在 UI 与文档，不以“测试全绿”掩盖。</li>
+    <li><strong>未验收的维度必须写进发布说明</strong>：本轮双进程真实争抢、浏览器跨站可利用性、真实模型纵向验收三项均无 E4/E5 证据，不能用本报告结论代替（见 7.6）。</li>
+    <li>安全边界明确：默认本地模式可用；远程写入在认证、传输安全与部署文档完成前保持关闭。</li>
+  </ul>
+</section>
+
+<!-- ======================= 9 ======================= -->
+<section id="s9">
+  <h2><span class="no">9</span>附录：证据与复现入口</h2>
+
+  <h3>9.1 评审产物</h3>
+  <table>
+    <thead><tr><th style="width:330px">路径</th><th>内容</th></tr></thead>
+    <tbody>
+      <tr><td><code>/tmp/a7gent-plan-20261207/main-agent-notes.md</code></td><td>主线程独立盘点底稿（写于收到其他 agent 结果之前）</td></tr>
+      <tr><td><code>/tmp/a7gent-plan-20261207/reviewer-report.md</code></td><td>Reviewer 第一轮深度审查：B-1–B-5、S-1–S-16、Q-1–Q-6（其中 S-15 与回环判定两项已在第二轮更正，见 7.2）</td></tr>
+      <tr><td><code>/tmp/a7gent-plan-20261207/reviewer-plan-review.md</code></td><td>Reviewer 交叉评审：四条 P0 复验结论、对第一轮报告的三处更正、两份规划对比与定稿建议</td></tr>
+      <tr><td><code>/tmp/a7gent-plan-20261207/designer-plan.md</code></td><td>Designer 规划草案：五承诺矩阵、M12–M15、优先级矩阵</td></tr>
+      <tr><td><code>/tmp/a7gent-plan-20261207/work/tests/zz_p0_r1_r6.rs</code></td><td>R1 + R6 探针：真 Engine + 真 adapter + 假 CLI 落盘 stdin（<code>work/</code> 为源码副本，排除 target / .git / .remember）</td></tr>
+      <tr><td><code>/tmp/a7gent-plan-20261207/work/tests/zz_p0_r4.rs</code></td><td>R4 探针：过期租约仍派发 / 提交、同名 owner 释放与续租</td></tr>
+      <tr><td><code>/tmp/a7gent-plan-20261207/work/tests/zz_serial_rework_gap.rs</code></td><td>B-1 串行返工陈旧快照的复现探针（断言缺陷侧行为；通过 = 缺陷成立）</td></tr>
+      <tr><td><code>/tmp/a7gent-plan-20261207/r3/</code></td><td>R3 的 HTTP 全生命周期复验：副本二进制 + 临时库 + 真实 serve（127.0.0.1:17797，已结束）</td></tr>
+      <tr><td><code>docs/REVIEW-AND-PLAN-2026-12-07.html</code></td><td>用户提供的第三方审查：R1–R9、S0–S5、探针与实测记录</td></tr>
+      <tr><td><code>docs/repro-2026-12-07/REPRO-R1-R10.html</code>、<code>FIX-PLAN.html</code></td><td><strong>修复前</strong>的复现证据与三轮修复计划（另一批 agent 的产物，非本评审所写）；对应状态见 3.4</td></tr>
+      <tr><td><code>/tmp/a7gent-review-20261207/probe/src/main.rs</code></td><td>第三方审查的 Rust 行为探针（根目标、伪 diff、stderr、lease、runner、上下文、mailbox、事件）</td></tr>
+      <tr><td><code>/tmp/a7gent-review-20261207/http_probe.py</code></td><td>第三方审查的 HTTP 生命周期与安全探针</td></tr>
+    </tbody>
+  </table>
+
+  <h3>9.2 本轮验证命令</h3>
+<pre><code>export PATH="$HOME/.cargo/bin:$PATH"
+
+cargo fmt --all --check
+cargo clippy --offline --locked --all-targets -- -D warnings
+cargo test --offline --locked --all-targets -- \
+  --skip e2e_runs_real_claude \
+  --skip e2e_runs_real_codex_and_reports_process_events \
+  --skip real_executor_receives_upstream_and_emits_events
+cargo test --offline --locked --test server
+cargo build --release --offline --locked</code></pre>
+  <p class="small muted">探针在源码副本 <code>/tmp/a7gent-plan-20261207/work/</code> 上运行（副本排除了 target / .git / .remember，不影响本仓库）：</p>
+<pre><code># R1 + R6（真 Engine + 真 adapter + 假 CLI 捕获 stdin）
+cargo test --offline --test zz_p0_r1_r6 -- --nocapture
+# R4（过期租约派发 / 提交、旧持有者释放与续租）
+cargo test --offline --test zz_p0_r4 -- --nocapture
+# B-1（串行返工陈旧 ready 快照；测试通过 = 缺陷成立）
+cargo test --offline --test zz_serial_rework_gap -- --nocapture
+# R3（真实 serve 进程 + 临时库，随后 kill）
+cargo build --release --offline
+./target/release/a7gent run bug-fix "probe objective" --cwd … --db /tmp/a7gent-plan-20261207/r3/probe.db   # 停在人工门禁，退出码 3
+./target/release/a7gent serve --db /tmp/a7gent-plan-20261207/r3/probe.db --bind 127.0.0.1:17797 &amp;
+curl -sX POST localhost:17797/runs/&lt;id&gt;/approve; curl -s localhost:17797/runs/&lt;id&gt;</code></pre>
+  <p class="small muted">参数名按 <code>main.rs:148</code> 与 <code>:165-179</code> 核对：只支持 <code>run &lt;template&gt; &lt;objective&gt; [--cwd] [--db] [--approve]</code> 与 <code>serve [--bind] [--db] [--allow-remote-writes]</code>；未知参数被静默忽略（M15' 待修）。</p>
+
+  <h3>9.3 证据范围与局限</h3>
+  <ul>
+    <li>R1、R2、R4、R5、R6、R7 的机制由主线程直接读当前 HEAD 源码确认（E2）；其中 <strong>R1、R3、R4、R6 另由 Reviewer 复验到 E4</strong>（真实 Engine / 真实 adapter / 假 CLI、真实 serve 进程，见 7.1）。</li>
+    <li>B-1 的复现探针由 Reviewer 编写，主线程独立复跑通过（E4）；探针断言的是“缺陷可复现”，修复时需反转为期望行为（补丁 #7）。</li>
+    <li>stderr 1 MiB 阻塞一项：Reviewer 未自跑，采信第三方审查的 E4 结论加本轮 E2 代码核对；<code>runner.rs</code> 的无界等待部分已在 <code>3079865</code> 修复（见 3.4 R8）。</li>
+    <li><strong>本轮没有做的：</strong>真实模型调用（0 条 E5）、双进程真实争抢、浏览器跨站可利用性、负载与性能数值（一律不给数字）。这三项分别是 M14'、M13'、M15' 的验收项。</li>
+    <li>未核对版本标签与发布历史；<code>Cargo.toml</code> 为 0.1.0，路线图中的 v0.3 / v0.4 与 semver 不是同一套编号，需统一（M15'）。</li>
+    <li>仓库状态：本轮只读，<code>HEAD</code> 仍为 <code>3079865</code>，跟踪文件零改动；未跟踪项只有三份文档产物。</li>
+  </ul>
+</section>
+
+<footer>
+  <p>a7gent 深度评审与下一阶段整体方案 · 2026-12-07（Asia/Shanghai）</p>
+  <p>所有源码行号对应 <code>3079865</code> 基线 · 方案不是已实现承诺 · 未做真实模型 / 浏览器 / 远程设备的 E5 验收</p>
+</footer>
+
+</div>
+</body>
+</html>

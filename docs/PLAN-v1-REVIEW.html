@@ -1,0 +1,749 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PLAN-v1 评审记录</title>
+<style>
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:#f5f6f8;color:#1d2433;font-size:15px;line-height:1.75;
+       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
+  .page{max-width:1080px;margin:0 auto;padding:28px 22px 80px}
+  header{background:#fff;border:1px solid #e3e6eb;border-radius:14px;padding:28px 34px;margin-bottom:22px}
+  header h1{font-size:30px;margin:0 0 10px}
+  header .note{color:#5b6472;font-size:13.5px;margin:0}
+  nav.toc{background:#fff;border:1px solid #e3e6eb;border-radius:12px;padding:18px 26px;margin-bottom:22px}
+  nav.toc .title{font-weight:700;font-size:14px;margin-bottom:6px}
+  nav.toc ul{margin:0;padding-left:20px;columns:2;column-gap:36px;list-style:none}
+  nav.toc ul ul{columns:1;padding-left:16px}
+  nav.toc li{margin:3px 0;break-inside:avoid}
+  nav.toc a{color:#1d2433;text-decoration:none;font-size:14px}
+  nav.toc a:hover{color:#2457d6}
+  main{background:#fff;border:1px solid #e3e6eb;border-radius:14px;padding:30px 34px}
+  h1{font-size:26px;margin:0 0 16px}
+  h2{font-size:22px;margin:38px 0 12px;padding-top:10px;border-top:1px solid #e3e6eb}
+  h2:first-child{margin-top:0;padding-top:0;border-top:0}
+  h3{font-size:17.5px;margin:28px 0 10px}
+  h4,h5,h6{font-size:15.5px;margin:22px 0 8px}
+  p{margin:10px 0}
+  ul,ol{margin:10px 0;padding-left:26px}
+  li{margin:6px 0}
+  li>p{margin:4px 0}
+  li>pre,li>table-wrap{margin:10px 0}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+       background:#f3f4f6;padding:1px 5px;border-radius:4px;font-size:.9em}
+  pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:16px 18px;overflow-x:auto;font-size:13px;line-height:1.6}
+  pre code{background:none;color:inherit;padding:0;font-size:inherit}
+  blockquote{margin:14px 0;padding:10px 18px;border-left:4px solid #2457d6;background:#eef3ff;border-radius:0 10px 10px 0}
+  blockquote>:first-child{margin-top:0}
+  blockquote>:last-child{margin-bottom:0}
+  hr{border:0;border-top:1px solid #e3e6eb;margin:30px 0}
+  a{color:#2457d6}
+  .table-wrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}
+  th,td{border:1px solid #e3e6eb;padding:8px 11px;vertical-align:top;text-align:left}
+  th{background:#f2f4f7;font-weight:600;color:#344054}
+  tbody tr:nth-child(even){background:#fbfcfd}
+</style>
+</head>
+<body>
+<div class="page">
+<header>
+<h1 id="PLAN-v1-评审记录">PLAN-v1 评审记录</h1>
+<p class="note">开发阶段文档 · 2026-12-07 由 Markdown 转为 HTML，正文内容未改动</p>
+</header>
+<nav class="toc"><div class="title">目录</div>
+<ul>
+<li><a href="#一-被证伪的方案内容-必须改">一、被证伪的方案内容（必须改）</a></li>
+<ul>
+<li><a href="#F1.-状态与事件同事务-不是全局不变式-我写错了">F1. "状态与事件同事务"不是全局不变式 —— 我写错了</a></li>
+<li><a href="#F2.-P0-1-的-成功可跨-attempt-是错误设计-两位评审一致否决">F2. P0-1 的"成功可跨 attempt"是错误设计 —— 两位评审一致否决</a></li>
+<li><a href="#F3.-栅栏只护状态-不护证据-两人都指出-这是漏项">F3. 栅栏只护状态、不护证据 —— 两人都指出，这是漏项</a></li>
+<li><a href="#F4.-G2-只加-来源-不够-要加-归属">F4. G2 只加"来源"不够，要加"归属"</a></li>
+<li><a href="#F5.-G2-的-EngineOnly-当前无生产链路-端到端根本跑不通">F5. G2 的 EngineOnly 当前无生产链路 —— 端到端根本跑不通</a></li>
+<li><a href="#F6.-P0-3-的租约设计不成立">F6. P0-3 的租约设计不成立</a></li>
+<li><a href="#F7.-rework-的两个致命细节">F7. rework 的两个致命细节</a></li>
+<li><a href="#F8.-Script-与模板门禁不匹配">F8. Script 与模板门禁不匹配</a></li>
+<li><a href="#F9.-暂停-追加指令需要重设计控制面">F9. 暂停+追加指令需要重设计控制面</a></li>
+</ul>
+<li><a href="#二-非阻塞但应采纳的改进">二、非阻塞但应采纳的改进</a></li>
+<li><a href="#三-被两位评审确认成立的方案内容">三、被两位评审确认成立的方案内容</a></li>
+<li><a href="#四-对方案的第二轮修订要点">四、对方案的第二轮修订要点</a></li>
+<li><a href="#五-第二轮复审-v2">五、第二轮复审（v2）</a></li>
+<ul>
+<li><a href="#逐项判定">逐项判定</a></li>
+<li><a href="#第二轮阻塞项-3-条">第二轮阻塞项（3 条）</a></li>
+<li><a href="#第二轮最有价值的一条">第二轮最有价值的一条</a></li>
+</ul>
+<li><a href="#六-评审质量评价">六、评审质量评价</a></li>
+<li><a href="#七-v2-修订清单">七、v2 修订清单</a></li>
+<li><a href="#七点五-Designer-复审-未完成-但暴露了关键矛盾">七点五、Designer 复审（未完成，但暴露了关键矛盾）</a></li>
+<ul>
+<li><a href="#关键矛盾-step_parallel-的-rework-取消时序不成立">关键矛盾：step_parallel 的 rework 取消时序不成立</a></li>
+<li><a href="#其他已核对成立的发现">其他已核对成立的发现</a></li>
+</ul>
+<li><a href="#七点六-第二轮判定项的补齐记录">七点六、第二轮判定项的补齐记录</a></li>
+<li><a href="#八-第三轮待解决">八、第三轮待解决</a></li>
+</ul>
+</nav>
+<main>
+<blockquote>
+<p>
+评审方：Designer（方案合理性）、Reviewer（漏洞与风险），均只读。<br>
+说明：本机 <code>claude</code> provider 不可用（正在修复），评审降级到 <code>codex</code> 执行。<br>
+这是<strong>降级</strong>，不是原计划的 Designer/Reviewer profile；后续 claude 修好后应复审一次。
+</p>
+</blockquote>
+<hr>
+<h2 id="一-被证伪的方案内容-必须改">一、被证伪的方案内容（必须改）</h2>
+<h3 id="F1.-状态与事件同事务-不是全局不变式-我写错了">F1. "状态与事件同事务"不是全局不变式 —— 我写错了</h3>
+<p>
+方案第二章把这条列为三条不可让渡不变式之一。<strong>Reviewer 用代码证伪（证据 3）</strong>：
+</p>
+<pre><code>src/store.rs:275    set_task_state_raw —— 裸 UPDATE，无事务、无事件
+src/engine.rs:90    生产路径：崩溃恢复把任务标 Failed，走裸写，不写事件
+src/engine.rs:869   生产路径：重试把任务回 Pending，走裸写，不写事件</code></pre>
+<p>
+现有测试 <code>every_state_change_has_a_matching_event</code> 只断言"事件数 ≥ 任务数"，<br>
+<strong>发现不了这个问题</strong>——这是我自己写的弱断言。
+</p>
+<p>
+<strong>修正</strong>：不变式改为"经 <code>transition_*_atomic</code> 的迁移才有事件保证"；<br>
+并把 <code>set_task_state_raw</code> 在生产路径上的两处调用改成原子版本。<br>
+这条从"不变式"降级为"待修复缺口"，编号 G8。
+</p>
+<h3 id="F2.-P0-1-的-成功可跨-attempt-是错误设计-两位评审一致否决">F2. P0-1 的"成功可跨 attempt"是错误设计 —— 两位评审一致否决</h3>
+<p>
+我在方案里写"成功允许跨 attempt，理由是 LoopForge 说<br>
+'a live agent that passed gates is not dropped for an attempt mismatch'"。
+</p>
+<p>
+<strong>两位评审都判定这是误用</strong>：
+</p>
+<ul>
+<li><p>
+Designer（证据 2）：<code>approve</code> 已允许 <code>AwaitingInput → Succeeded</code>，<br>
+旧 attempt 的成功同样能推翻 rework、人工等待或新执行结果。
+</p></li>
+<li><p>
+Reviewer（证据 2）：旧 attempt 的产物/评审<strong>先追加到历史证据</strong>，再对合并后的<br>
+全量证据过门禁；过期成功仍可把新一轮标成 <code>Succeeded</code>。
+</p></li>
+</ul>
+<p>
+<strong>我误读的地方</strong>：LoopForge 那句话的前提是"租约仍归我、节点仍是 running"，<br>
+它防的是"重试计数变了但这次执行本身仍然有效"。而我们的 <code>attempt</code> 是<strong>唯一执行代标识</strong>，<br>
+语义不同。直接照搬结论而不看前提，是我的错误。
+</p>
+<p>
+<strong>修正</strong>：<code>(run_id, task_id, generation, attempt)</code> <strong>全匹配</strong>才允许提交，<br>
+成功不允许跨 attempt。
+</p>
+<h3 id="F3.-栅栏只护状态-不护证据-两人都指出-这是漏项">F3. 栅栏只护状态、不护证据 —— 两人都指出，这是漏项</h3>
+<ul>
+<li><p>
+现在 <code>engine.rs:388</code> 先把结果<strong>合并进证据</strong>，再求门禁、再改状态。
+</p></li>
+<li><p>
+迟到结果即使状态被拒，<strong>证据已经污染</strong>；活动事件也会串到新一轮。
+</p></li>
+</ul>
+<p>
+<strong>修正</strong>：栅栏必须覆盖"证据 + 状态 + 门禁判定 + 事件"，且在同一事务内。<br>
+<code>attempt</code> 改为<strong>派发时分配</strong>（而非失败后递增），作为执行令牌随结果返回。
+</p>
+<h3 id="F4.-G2-只加-来源-不够-要加-归属">F4. G2 只加"来源"不够，要加"归属"</h3>
+<p>
+Designer（证据 2）：门禁跨 attempt 取历史记录，人工批准也永久保留；<br>
+旧成功可让重做后的任务通过。
+</p>
+<p>
+<strong>修正</strong>：<code>CheckResult</code> / <code>Artifact</code> / <code>Review</code> / <code>human_approved</code> <strong>全部绑定 attempt</strong>；<br>
+返工时按 attempt 隔离，不再读旧代的证据。
+</p>
+<h3 id="F5.-G2-的-EngineOnly-当前无生产链路-端到端根本跑不通">F5. G2 的 EngineOnly 当前无生产链路 —— 端到端根本跑不通</h3>
+<p>
+两人都独立指出（证据 2）：
+</p>
+<pre><code>src/runtime/codex_exec.rs:152  check_id = 完整命令文本
+src/workflow.rs:54             模板期望 check_id = "tests" / "repro"</code></pre>
+<p>
+两者<strong>永远匹配不上</strong>。所以"只改来源标签"不可能让端到端通过。
+</p>
+<p>
+<strong>修正</strong>：<code>{check_id, phase, command}</code> 作为 Core 侧门禁执行规范，<br>
+由统一命令运行器执行并落证；Agent parser 不再承担验证职责。
+</p>
+<h3 id="F6.-P0-3-的租约设计不成立">F6. P0-3 的租约设计不成立</h3>
+<ul>
+<li><p>
+Reviewer（证据 2）：只在同步 <code>step</code> 入口续租，覆盖不了长任务。
+</p></li>
+<li><p>
+两人都指出：<code>Engine::new</code> <strong>无条件</strong>把所有 <code>Running</code> 标失败（<code>src/engine.rs:82</code>），<br>
+而每次 HTTP 写操作都会 new 一个 Engine（<code>src/server.rs:268</code>）——<br>
+<strong>健康任务会被误杀</strong>，且与"过期接管"直接冲突。
+</p></li>
+</ul>
+<p>
+<strong>修正</strong>：租约改为 ①原子 CAS 获取 ②独立心跳线程续租 ③先拿到租约再恢复过期 Running<br>
+④所有写路径校验 owner/generation。
+</p>
+<p>
+<strong>并且新增一条独立缺陷（G9）</strong>：<code>Engine::new</code> 的恢复逻辑本身不安全，需要先修，<br>
+否则 P0-3 无法落地。
+</p>
+<h3 id="F7.-rework-的两个致命细节">F7. rework 的两个致命细节</h3>
+<ul>
+<li><p>
+终态冻结（<code>src/domain.rs:95</code>）禁止 <code>Succeeded → Pending</code>，方案只说"增加合法迁移"，<br>
+没定义<strong>级联事务、失败回滚、幂等</strong>——可能重置一半永久卡死。
+</p></li>
+<li><p>
+<strong>正在运行的下游没有失效机制</strong>：<code>step_parallel</code> 会整批等所有线程结束（<code>src/engine.rs:188</code>），<br>
+同 generation 的迟到成功仍被接受。
+</p></li>
+</ul>
+<p>
+<strong>修正</strong>：
+</p>
+<ol>
+<li><p>
+<code>reject_to</code> 必须是<strong>祖先</strong>（<code>plan.validate</code> 目前只查 DAG，需加约束）；
+</p></li>
+<li><p>
+级联重置放在<strong>单事务</strong>内，幂等；
+</p></li>
+<li><p>
+Executor 需要<strong>取消/失效协议</strong>（现在没有，<code>src/executor.rs:147</code>）；
+</p></li>
+<li><p>
+每次重置也递增代际标识。
+</p></li>
+</ol>
+<h3 id="F8.-Script-与模板门禁不匹配">F8. Script 与模板门禁不匹配</h3>
+<p>
+<code>feature</code> 的验证任务只有 <code>ArtifactRequired</code>（<code>src/workflow.rs:116</code>），<br>
+而 Script 方案只承诺产 <code>CheckResult</code>；<code>bug-fix</code> 又要求 verification 产物。
+</p>
+<p>
+<strong>修正</strong>：定义退出码→检查的映射、必需日志产物、结构化 outputs 的生成规则。<br>
+另：Designer 指出"在 workspace 内执行"<strong>不构成沙箱</strong>，要明确这是权限边界还是仅默认 cwd。
+</p>
+<h3 id="F9.-暂停-追加指令需要重设计控制面">F9. 暂停+追加指令需要重设计控制面</h3>
+<p>
+两人一致（证据 2）：<code>execute_task</code> 同步返回（<code>src/executor.rs:169</code>），<br>
+stdin 写完即关闭（<code>src/runtime/codex_exec.rs:231</code>），并行 step 收齐所有结果才返回。
+</p>
+<p>
+<strong>修正</strong>：引入运行器 event loop，分离"调度"与"任务完成事件"；<br>
+<strong>先只做 Pausing（停止派发），mailbox/steering 单独立项</strong>，不与暂停捆绑。
+</p>
+<hr>
+<h2 id="二-非阻塞但应采纳的改进">二、非阻塞但应采纳的改进</h2>
+<div class="table-wrap"><table>
+<thead><tr>
+<th>#</th>
+<th>发现</th>
+<th>采纳方式</th>
+</tr></thead><tbody>
+<tr>
+<td>N1</td>
+<td><code>AgentReview</code> 只匹配角色字符串，<strong>证明不了"独立审查"</strong>（<code>src/gate.rs:94</code>）</td>
+<td>记录 reviewer 的执行身份 + 被审 attempt，新增 G10</td>
+</tr>
+<tr>
+<td>N2</td>
+<td>P2-1 套用了不存在的"对话轮次"模型；当前上游只有直接依赖的产物</td>
+<td>改为"目标锚点 / 依赖优先级 / 必需产物 / 省略索引"四段</td>
+</tr>
+<tr>
+<td>N3</td>
+<td>迁移步骤不可执行：只有 schema 版本校验，没有 <code>ALTER TABLE</code> 流程（<code>src/store.rs:130</code>）</td>
+<td>P0 增加"版本迁移 + 升级测试"前置步骤</td>
+</tr>
+<tr>
+<td>N4</td>
+<td>文档治理自相矛盾：正文说 <code>PLAN-v1.md</code> 是唯一总纲，第八章又要求改名为 <code>PLAN.md</code></td>
+<td>统一为 <code>docs/PLAN.md</code>，草案期用 <code>PLAN-v1.md</code> 并在结论时改名</td>
+</tr>
+<tr>
+<td>N5</td>
+<td>M1 的探针直接裸写 Store，修完栅栏仍可能只验证旁路</td>
+<td>改为驱动真实入口（<code>step_with_sink</code> / <code>step_parallel</code> / <code>approve</code>）</td>
+</tr>
+<tr>
+<td>N6</td>
+<td>Script 同时引入 Shell+Python+沙箱+超时+输出，工作量被低估</td>
+<td>先只做 Shell，Python 后移</td>
+</tr>
+<tr>
+<td>N7</td>
+<td><code>MAX(sequence)+1</code> 在多连接下无原子保护（<code>src/store.rs:417</code>）</td>
+<td>随 P0-3 一起做事务化序列</td>
+</tr>
+</tbody></table></div>
+<hr>
+<h2 id="三-被两位评审确认成立的方案内容">三、被两位评审确认成立的方案内容</h2>
+<p>
+Reviewer 实际核对了方案对现状的断言，全部成立（证据 4）：
+</p>
+<div class="table-wrap"><table>
+<thead><tr>
+<th>断言</th>
+<th>结论</th>
+</tr></thead><tbody>
+<tr>
+<td><code>AgentEvidence</code> 不含 <code>human_approved</code></td>
+<td>✅ <code>src/domain.rs:224</code></td>
+</tr>
+<tr>
+<td>成功入口都先 <code>gate::evaluate</code></td>
+<td>✅ 三处：<code>src/engine.rs:290</code> / <code>:418</code> / <code>:659</code></td>
+</tr>
+<tr>
+<td>测试数量</td>
+<td>✅ 静态 130 个；实跑 <strong>129 passed + 1 ignored</strong></td>
+</tr>
+<tr>
+<td><code>cargo clippy --all-targets</code></td>
+<td>✅ 通过</td>
+</tr>
+<tr>
+<td>P0-1 缺陷真实存在</td>
+<td>✅ 原探针实跑确认 <code>Succeeded → Failed</code></td>
+</tr>
+</tbody></table></div>
+<p>
+Designer 也确认：<strong>"站到工作流/门禁一侧"的定位成立</strong>，P0→P3 的大方向合理。
+</p>
+<hr>
+<h2 id="四-对方案的第二轮修订要点">四、对方案的第二轮修订要点</h2>
+<p>
+基于以上，v2 修订如下（不改代码，只改文档）：
+</p>
+<ol>
+<li><p>
+<strong>不变式从 3 条改为 2 条</strong>，把"状态与事件同事务"降级为 G8 待修复项。
+</p></li>
+<li><p>
+<strong>P0-1 重写</strong>：取消"成功跨 attempt"；引入派发时分配的 <code>execution_id</code>；<br>
+栅栏覆盖证据+状态+事件+门禁判定，单事务。
+</p></li>
+<li><p>
+<strong>G2 扩为"证据归属"</strong>：所有证据绑定 attempt，返工按代隔离。
+</p></li>
+<li><p>
+<strong>P0 增加两个前置项</strong>：
+</p>
+<ul>
+<li><p>
+修复 <code>Engine::new</code> 恢复逻辑（G9）
+</p></li>
+<li><p>
+schema 版本迁移流程（N3）
+</p></li>
+</ul></li>
+<li><p>
+<strong>P0-3 租约重写</strong>：CAS 获取 + 独立心跳 + 先持租约再恢复。
+</p></li>
+<li><p>
+<strong>P1-2 rework 重写</strong>：祖先约束 + 单事务级联 + Executor 取消协议 + 代际递增。
+</p></li>
+<li><p>
+<strong>P1-1 Script 收窄</strong>：先只做 Shell，明确门禁映射与"不是沙箱"。
+</p></li>
+<li><p>
+<strong>P2-2 拆开</strong>：Pausing 单独交付；mailbox/steering 单独立项。
+</p></li>
+<li><p>
+<strong>新增 G10</strong>：评审独立性（reviewer 身份 + 被审 attempt）。
+</p></li>
+<li><p>
+<strong>M1 探针改为真实入口</strong>。
+</p></li>
+</ol>
+<hr>
+<h2 id="五-第二轮复审-v2">五、第二轮复审（v2）</h2>
+<p>
+Reviewer 实跑基线：<strong>129 passed / 1 ignored</strong>（证据 4）。
+</p>
+<h3 id="逐项判定">逐项判定</h3>
+<div class="table-wrap"><table>
+<thead><tr>
+<th>项</th>
+<th>判定</th>
+<th>依据</th>
+</tr></thead><tbody>
+<tr>
+<td>A / F1 不变式降级</td>
+<td><strong>部分修</strong></td>
+<td>已降为 G8、设 M4，但 P0-1 先改裸写、M4 排在 M1 后 → <strong>顺序矛盾</strong></td>
+</tr>
+<tr>
+<td>B / F2 成功跨 attempt</td>
+<td><strong>已修</strong></td>
+<td>全匹配校验，无豁免残留</td>
+</tr>
+<tr>
+<td>C / F3 栅栏护证据</td>
+<td><strong>已修</strong></td>
+<td>证据/状态/事件/门禁判定纳入同一提交路径</td>
+</tr>
+<tr>
+<td>D / F4 证据归属</td>
+<td><strong>部分修</strong></td>
+<td>四类均声明绑定，但 <code>human_approved: bool</code> <strong>如何携带 attempt 未定义</strong></td>
+</tr>
+<tr>
+<td>E / F5 CheckSpec</td>
+<td><strong>部分修</strong></td>
+<td>稳定 id 闭合，但 <code>repro</code> 的 Before/After 两次执行未定义；<strong>且会打破现有测试</strong>，方案没列迁移</td>
+</tr>
+<tr>
+<td>F / F6 租约</td>
+<td><strong>部分修</strong></td>
+<td>CAS/心跳/顺序齐全，但"自己且已过期"条件与 HTTP 写操作争抢租约未解决</td>
+</tr>
+<tr>
+<td>G / F7 rework</td>
+<td><strong>部分修</strong></td>
+<td>只重置祖先路径会<strong>遗漏已运行/成功的旁支下游</strong>；<code>AwaitingReason</code> 放行后如何绕过未通过的门禁未定义</td>
+</tr>
+<tr>
+<td>H / F9 暂停拆分</td>
+<td><strong>已修</strong></td>
+<td>2a/2b 拆分合理，工作量不再低估</td>
+</tr>
+<tr>
+<td>I / N3 迁移</td>
+<td><strong>已修</strong></td>
+<td>目录+顺序执行+升级测试足够启动</td>
+</tr>
+<tr>
+<td>J / N5 真实入口</td>
+<td><strong>部分修</strong></td>
+<td>M1 明示了，但"如何真实制造迟到提交"与 <code>approve</code> 的测法未给</td>
+</tr>
+</tbody></table></div>
+<h3 id="第二轮阻塞项-3-条">第二轮阻塞项（3 条）</h3>
+<ol>
+<li><p>
+<strong>里程碑排序矛盾</strong>（M0 依赖 M3 的租约，M1 依赖 M4 的 G8）——依赖倒置。
+</p></li>
+<li><p>
+<strong>rework 范围与人工放行语义</strong>仍可产生错误成功。
+</p></li>
+<li><p>
+<strong>现有测试的具体迁移未纳入验收</strong>——方案只说"不回归"。
+</p></li>
+</ol>
+<h3 id="第二轮最有价值的一条">第二轮最有价值的一条</h3>
+<blockquote>
+<p>
+"最易踩坑：租约与 <code>Engine::new</code> 生命周期。HTTP 操作与执行引擎<strong>争抢同一互斥租约</strong>，<br>
+心跳线程还需跨 <code>&amp;mut Store</code> 安全续租，容易导致控制端全 409 或后台误恢复。"
+</p>
+</blockquote>
+<p>
+这条指出了一个我们都没正面处理的架构问题：<strong>控制面与执行面共用一把锁</strong>。<br>
+<code>server.rs:268</code> 每次写操作都构造 Engine，而 Engine 需要租约——<br>
+这意味着"点一下暂停"要和"正在跑的任务"抢锁。
+</p>
+<p>
+<strong>这不是实现细节，是分层问题</strong>：控制操作（pause/cancel/approve）本不该需要执行租约，<br>
+它们应该走一条"控制命令"通道，由持有租约的执行者消费。
+</p>
+<p>
+我已在 v2 里记录此问题，但<strong>没有给出设计</strong>——这需要第三轮讨论。
+</p>
+<h2 id="六-评审质量评价">六、评审质量评价</h2>
+<p>
+两份报告都做到了 brief 要求：
+</p>
+<ul>
+<li><p>
+全部给到 <code>file:line</code>；
+</p></li>
+<li><p>
+明确指出我的设计错误（F2、F3、F4、F6 都是两人独立发现）；
+</p></li>
+<li><p>
+Reviewer 主动实跑了测试与探针（<code>129 passed / 1 ignored</code>），并<strong>核对我对现状的断言</strong>，<br>
+抓出 F1 这条我自己写错的"不变式"；
+</p></li>
+<li><p>
+没有停留在"建议多加测试"，而是指出<strong>哪个场景没测会漏掉什么</strong>。
+</p></li>
+</ul>
+<p>
+<strong>结论：第一轮评审有效，方案已修订为 v2。</strong>
+</p>
+<h2 id="七-v2-修订清单">七、v2 修订清单</h2>
+<div class="table-wrap"><table>
+<thead><tr>
+<th>评审项</th>
+<th>v2 的处理</th>
+<th>位置</th>
+</tr></thead><tbody>
+<tr>
+<td>F1</td>
+<td>不变式从 3 条降为 2 条；新增 G8；并入 M0</td>
+<td>§2.2、§2.3、§10</td>
+</tr>
+<tr>
+<td>F2</td>
+<td>取消"成功跨 attempt"；引入 <code>ExecutionId</code> 全匹配</td>
+<td>§P0-1</td>
+</tr>
+<tr>
+<td>F3</td>
+<td><code>commit_execution</code> 单事务覆盖证据+状态+事件</td>
+<td>§P0-1</td>
+</tr>
+<tr>
+<td>F4</td>
+<td>三类证据加 <code>attempt</code>；<code>human_approved</code> 改为 <code>HumanApproval</code> 结构体</td>
+<td>§P0-1</td>
+</tr>
+<tr>
+<td>F5</td>
+<td>引入 <code>CheckSpec</code>，<code>check_id</code> 变稳定标识；引擎统一跑验证</td>
+<td>§P0-2</td>
+</tr>
+<tr>
+<td>F6</td>
+<td>CAS 获取 + 独立心跳 + 先持租约再恢复</td>
+<td>§P0-3</td>
+</tr>
+<tr>
+<td>F7</td>
+<td>祖先约束 + 单事务级联 + <code>cancel_task</code> 协议 + 代际递增</td>
+<td>§P1-2</td>
+</tr>
+<tr>
+<td>F8</td>
+<td>Script 只做 Shell；明确"不是沙箱"；定义门禁映射</td>
+<td>§P1-1</td>
+</tr>
+<tr>
+<td>F9</td>
+<td>拆成 P2-2a（Pausing）/ P2-2b（控制面改造）</td>
+<td>§P2-2</td>
+</tr>
+<tr>
+<td>N1/G10</td>
+<td>新增缺口与独立里程碑 M7</td>
+<td>§2.3、§10</td>
+</tr>
+<tr>
+<td>N2</td>
+<td>上下文四段式改为贴合真实模型</td>
+<td>§P2-1</td>
+</tr>
+<tr>
+<td>N3</td>
+<td>迁移流程列为 M0 的一部分</td>
+<td>§P0-0(b)</td>
+</tr>
+<tr>
+<td>N4</td>
+<td>统一文档命名规则</td>
+<td>§8</td>
+</tr>
+<tr>
+<td>N5</td>
+<td>M1 验收要求驱动真实入口</td>
+<td>§10</td>
+</tr>
+<tr>
+<td>N6</td>
+<td>Script 收窄为 Shell，Python 后移到 P3</td>
+<td>§P1-1</td>
+</tr>
+<tr>
+<td>N7</td>
+<td><code>MAX(sequence)+1</code> 纳入 P0-3 事务化</td>
+<td>§P0-3</td>
+</tr>
+</tbody></table></div>
+<h2 id="七点五-Designer-复审-未完成-但暴露了关键矛盾">七点五、Designer 复审（未完成，但暴露了关键矛盾）</h2>
+<p>
+Designer 在探索阶段发现了 v2 的<strong>结构性矛盾</strong>，但未能产出最终报告（卡在反复跑测试，<br>
+已归档）。它指出的问题我已独立验证：
+</p>
+<h3 id="关键矛盾-step_parallel-的-rework-取消时序不成立">关键矛盾：<code>step_parallel</code> 的 rework 取消时序不成立</h3>
+<p>
+<strong>Designer 的判断（证据 2）</strong>：rework 判定发生在 <code>attempt_or_fail</code>，<br>
+而 <code>attempt_or_fail</code> 只在<strong>结果回收阶段</strong>被调用；但 <code>step_parallel</code> 的<br>
+<strong>结果回收在全部线程 join 之后</strong>：
+</p>
+<pre><code class="language-rust">// src/engine.rs:207   spawn 所有任务
+for (id, task, upstream) in jobs { ... spawn ... }
+drop(tx);
+// src/engine.rs:240+  然后才回收
+for (id, payload) in rx { ... }</code></pre>
+<p>
+<strong>推论（我已核对代码，证据 3）</strong>：等领域到 rework 判定时，<br>
+"正在跑的下游"已经全部跑完——<strong>没有可取消的对象</strong>。<br>
+所以 v2 写的"由 <code>step_parallel</code> 在 rework 时调用 <code>cancel_task</code>"<strong>在现有时序下无法实现</strong>。
+</p>
+<p>
+<strong>这不是加个 <code>cancel_task</code> 方法能解决的</strong>，需要把结果回收改为<strong>流式</strong>：<br>
+一边收结果一边判定，才能对未完成的任务发起取消。这与 P2-2b 的"控制面改造"<br>
+是同一件事——两者应合并设计。
+</p>
+<h3 id="其他已核对成立的发现">其他已核对成立的发现</h3>
+<div class="table-wrap"><table>
+<thead><tr>
+<th>发现</th>
+<th>核对结果</th>
+</tr></thead><tbody>
+<tr>
+<td><code>CheckSpec</code> 改造会<strong>编译失败</strong>现有测试（显式构造 <code>CheckResult</code> 缺字段）</td>
+<td>✅ 成立，迁移清单已列</td>
+</tr>
+<tr>
+<td><code>Engine::new</code> 在测试中有 41 处调用，租约生命周期未定义</td>
+<td>✅ 已确认：生产 2 处（<code>main.rs:253</code>、<code>server.rs:268</code>），测试 41 处</td>
+</tr>
+<tr>
+<td><code>gate::evaluate</code> 未纳入提交事务</td>
+<td>✅ 成立：v2 说"前置门禁判定纳入"，但 <code>gate::evaluate</code> 仍在事务外调用</td>
+</tr>
+<tr>
+<td><code>repro</code> 的 Before/After 与 attempt 模型未对齐</td>
+<td>✅ 成立，v2 未定义</td>
+</tr>
+<tr>
+<td>无人值守 E2E 会打印 SKIP 后通过</td>
+<td>✅ 成立（<code>codex_exec.rs:417</code>），作为验收会假绿</td>
+</tr>
+</tbody></table></div>
+<h2 id="七点六-第二轮判定项的补齐记录">七点六、第二轮判定项的补齐记录</h2>
+<p>
+第二轮 Reviewer 逐项判定的结果与实际处理：
+</p>
+<div class="table-wrap"><table>
+<thead><tr>
+<th>项</th>
+<th>第二轮判定</th>
+<th>v3 的实际处理</th>
+<th>位置</th>
+</tr></thead><tbody>
+<tr>
+<td>A / F1</td>
+<td>部分修</td>
+<td>里程碑重排三次，G8 并入 M0，不再倒置</td>
+<td>§10</td>
+</tr>
+<tr>
+<td>B / F2</td>
+<td>已修</td>
+<td>无残留</td>
+<td>§P0-1</td>
+</tr>
+<tr>
+<td>C / F3</td>
+<td>已修</td>
+<td>—</td>
+<td>§P0-1</td>
+</tr>
+<tr>
+<td>D / F4</td>
+<td>部分修</td>
+<td>补 <code>HumanApproval{attempt, at, by, reason}</code>，只认当代</td>
+<td>§P0-1</td>
+</tr>
+<tr>
+<td>E / F5</td>
+<td>部分修</td>
+<td>补 <code>ReproductionLink</code>（Before/After 跨代引用的显式例外）</td>
+<td>§P0-2</td>
+</tr>
+<tr>
+<td>F / F6</td>
+<td>部分修</td>
+<td>新增 P0-4 控制面分离；租约降级到 M5</td>
+<td>§P0-4、§10</td>
+</tr>
+<tr>
+<td>G / F7</td>
+<td>部分修</td>
+<td>改为"全后代重置"（含旁支下游）</td>
+<td>§P1-2</td>
+</tr>
+<tr>
+<td>H / F9</td>
+<td>已修</td>
+<td>—</td>
+<td>§P2-2</td>
+</tr>
+<tr>
+<td>I / N3</td>
+<td>已修</td>
+<td>—</td>
+<td>§P0-0</td>
+</tr>
+<tr>
+<td>J / N5</td>
+<td>部分修</td>
+<td>补 <code>GateControlledExecutor</code>，给出制造迟到提交的具体时序</td>
+<td>§P0-1</td>
+</tr>
+<tr>
+<td>K 里程碑</td>
+<td>—</td>
+<td>重排三次，M0–M11</td>
+<td>§10</td>
+</tr>
+<tr>
+<td>L 最易踩坑</td>
+<td>—</td>
+<td>已作为 P0-4 独立设计</td>
+<td>§P0-4</td>
+</tr>
+</tbody></table></div>
+<p>
+<strong>结论：第二轮的全部 10 项判定 + 2 个新增问题，v3 已逐项处理。</strong>
+</p>
+<h2 id="八-第三轮待解决">八、第三轮待解决</h2>
+<p>
+<strong>尚未解决、需要继续讨论的</strong>：
+</p>
+<ol>
+<li><p>
+<strong>控制面与执行面的锁分离</strong>（第二轮 Reviewer 指出的最易踩坑项）。<br>
+需要设计"控制命令通道"，让 pause/cancel/approve 不需要执行租约。
+</p></li>
+<li><p>
+<strong>rework 的旁支下游处理</strong>：只重置祖先路径会遗漏"已成功但依赖上游产物"的旁支。
+</p></li>
+<li><p>
+<strong><code>repro</code> 的 Before/After 两次执行</strong>如何与 <code>attempt</code> 模型对齐<br>
+（同一次执行内两个 phase，还是两次执行？）。
+</p></li>
+<li><p>
+<strong>对现有测试的影响面</strong>：<code>CheckSpec</code> 改造会让一批构造 <code>CheckResult</code> 的测试编译失败，<br>
+迁移清单已列，但需要在 M2 实际执行时逐项确认。
+</p></li>
+<li><p>
+<strong><code>step_parallel</code> 的结果回收必须改为流式</strong>（Designer 发现）：<br>
+否则 rework 的取消协议没有实现基础，P2-2b 也无法落地。<br>
+这三件事（流式回收 / cancel_task / mailbox）应作为<strong>同一个控制面改造</strong>统一设计。
+</p></li>
+<li><p>
+<strong>租约的所有权模型</strong>：<code>Engine::new</code> 每次调用都要租约，但 HTTP 每次写操作都 new 一个 Engine。<br>
+需要明确"控制命令"与"执行"是否共用租约——目前方案默认共用，会导致<br>
+控制端在任务运行期间全部 409。
+</p></li>
+<li><p>
+<strong>E2E 测试的 SKIP 不等于通过</strong>：<code>codex_exec.rs:417</code> 在依赖缺失时打印 SKIP 就返回成功。<br>
+作为验收标准，需要改成"环境不可用即 fail"或显式标记"未验证"。
+</p></li>
+</ol>
+</main>
+</div>
+</body>
+</html>

@@ -24,6 +24,7 @@
   - [真实模式](#真实模式)
   - [Web 服务](#web-服务)
 - [架构](#架构)
+- [已知限制](#已知限制)
 - [开发](#开发)
 - [许可证](#许可证)
 
@@ -38,13 +39,14 @@ a7gent 是一个流程驱动的多 Agent 工作台：用户给出目标，系统
 **Core 是状态唯一写入者。** Agent 只能提交证据，任务是否成功由门禁求值决定 ——
 这意味着执行器崩溃、伪造、重试都不会污染状态。
 
-当前已实现：可恢复编排内核、取消/暂停、真实并行、受控上下文、
-双 Agent 运行时（Codex / Claude Code）、可订阅事件流（SSE）、设备 Fleet 绑定。
+当前已实现：编排内核、取消/暂停、真实并行、受控上下文、Script 节点、
+双 Agent 运行时（Codex / Claude Code）、运行中补充输入（mailbox）、可订阅事件流（SSE）、Web 页面。
+设备注册与绑定目前只有数据结构，尚未接入调度。
 
 ## 核心特性
 
-- **门禁化工作流** —— 复现门禁要求"前失败后通过"，缺证据不算成功，人工门禁不可自动放行
-- **可恢复编排** —— 状态与事件同事务持久化，进程崩溃重启后不重复派发，Running 自动回收
+- **门禁化工作流** —— 复现门禁要求"前失败后通过"，缺证据不算成功，人工门禁只能由控制面放行
+- **状态持久化** —— 状态与事件同事务写入 SQLite，`run --db` 与 `serve --db` 读同一份数据；目前没有续跑命令
 - **真实并行** —— 只读任务并行、写入任务串行，并发下事件顺序确定
 - **双 Agent 运行时** —— Codex 与 Claude Code 的协议差异全部收敛在 parser 内，事件形状统一
 - **过程可视化** —— 事件来自真实运行录制的 fixture（不是从文档猜的），`summary` 给人看、`detail` 给机器看
@@ -84,6 +86,9 @@ cargo install --path . --locked
 cargo run -- run bug-fix "修复滚动抖动" --approve
 ```
 
+`--approve` 会自动放行所有人工门禁并直接验收。去掉它，运行会停在第一道人工门禁，
+以退出码 3 结束并打印等待确认的任务；目前没有续跑命令，这样的运行不能接着执行。
+
 ### 真实模式
 
 驱动真实 Agent 执行，实时打印它正在做什么：
@@ -120,13 +125,22 @@ cargo run -- serve --bind 127.0.0.1:7777 --db ./a7gent.db
 
 | 接口 | 说明 |
 | --- | --- |
+| `GET /` | Web 页面 |
 | `GET /health` | 健康检查 |
 | `GET /runs` | Run 列表 |
 | `GET /runs/{id}/snapshot` | 状态快照 |
-| `GET /runs/{id}/events?after=<seq>` | 事件流（SSE），支持断线续传 |
+| `GET /runs/{id}/events?after=<seq>` | 事件流（SSE），从指定序号之后开始推送 |
+| `GET /runs/{id}/device` | Run 绑定的设备 |
 | `GET /devices` | 设备列表 |
+| `POST /runs/{id}/{action}` | 控制操作：`approve`、`accept`、`cancel`、`pause`、`resume`、`mailbox` |
 
 用 `--db` 让 `run` 持久化，`serve` 才能读到同一份数据。
+
+写接口没有鉴权。服务绑定在回环地址时才接受写操作；绑定其他地址时需要 `--allow-remote-writes`
+才开放写接口，此时同一网络内的任何客户端都能操作 Run，不要暴露到不可信网络。
+
+`serve` 只提供读取与控制接口，本身不执行任务。`run` 进程结束后再经 HTTP 放行人工门禁，
+后续任务不会继续执行（见[已知限制](#已知限制)）。
 
 ## 架构
 
@@ -160,6 +174,23 @@ ProcessEvent { seq, activity, summary, detail }
 - `activity`：由确定性规则分类（`Reading` / `RunningCommand` / `Editing` / `Responding` …）
 - 未知事件保留原文，不丢弃
 
+## 已知限制
+
+以下是目前仍存在的问题；已修复的缺陷与后续路线见
+[`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html)。
+
+- **中间人工门禁放行后运行无法继续** —— `run` 进程退出后经 Web 放行，后续任务一直停在 Pending；
+  `bug-fix` 与 `feature` 模板必然如此，只有 `investigation` 模板能经 Web 走完
+- **没有执行所有权** —— `run` 不获取租约，不要用两个进程同时操作同一个数据库里的同一个 Run
+- **未知参数被静默忽略** —— 例如把 `--parallel` 拼错，命令照常以串行执行
+- **`--approve` 是演示语义** —— 它自动放行全部人工门禁并直接验收，不是人工在环
+
+以下问题已在 S0 补丁批修复：用户目标现在无条件注入每个任务的 prompt；`diff` 工件由 Core
+从真实 Git 采集，Agent 自述只登记为 `report`；Agent 进程的 stderr 持续排空，每任务有整体
+超时；写端点校验来源与内容类型，请求有大小上限；未投递的 mailbox 消息不再被误删；
+串行返工后不再派发本轮过期快照；下游只取上游当前有效代的产物；终态 Run 拒绝返工；
+Script 与 Agent 共用并发上限。
+
 ## 开发
 
 ```bash
@@ -168,14 +199,27 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-完整方案见 [`docs/PLAN.md`](docs/PLAN.md)，下一步规划见 [`docs/ROADMAP-v0.4.md`](docs/ROADMAP-v0.4.md)。
+`cargo test` 默认不访问任何模型。3 项真实模型测试标了 `#[ignore]`，
+需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
+
+### 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html) | 当前代码深度评审与后续路线：缺陷清单、补丁批、里程碑 |
+| [`docs/PLAN-v1.html`](docs/PLAN-v1.html) | 架构总纲（v1 草案） |
+| [`docs/PLAN-v1-REVIEW.html`](docs/PLAN-v1-REVIEW.html) | 总纲的评审记录 |
+| [`docs/ANALYSIS-loopforge-codexhost.html`](docs/ANALYSIS-loopforge-codexhost.html) | 外部项目分析与取舍依据 |
+
+README 是仓库里唯一的 Markdown 文档，其余文档一律用 HTML。`PLAN-v1`、评审记录与深度评审方案属于开发阶段文档，
+产品正式发布时删除，只保留 README。
 
 ### Roadmap
 
-1. 通用 ACP 适配，减少每种 CLI 单独写 parser
-2. 前端 UI：直接消费 `snapshot` + `events`
-3. 设备（Fleet）与 Provider 生命周期管理
-4. Workflow 规划器：由目标生成 Plan，而不是只从固定模板取
+先打一批补丁修复上面的已知缺陷，然后依次收敛为单一执行循环、补上执行所有权与续跑命令、
+做常驻执行与可信交付、完成开箱与发布。规划器、设备 Fleet、通用 Agent 适配层排在其后。
+里程碑内容与验收标准见 [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html)。
+
 ## 许可证
 
 本项目采用 [MIT 许可证](LICENSE)。

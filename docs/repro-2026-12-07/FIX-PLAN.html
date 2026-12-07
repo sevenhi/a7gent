@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>a7gent 问题确认与修复方案（2026-12-07）</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --card: #ffffff;
+    --ink: #1f2328;
+    --muted: #59636e;
+    --line: #d7dce2;
+    --red: #b42318;
+    --red-bg: #fef3f2;
+    --amber: #92400e;
+    --amber-bg: #fffaeb;
+    --green: #166534;
+    --green-bg: #f0fdf4;
+    --blue: #1d4ed8;
+    --blue-bg: #eff6ff;
+    --gray-bg: #f3f4f6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 20px 64px;
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.7 -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  main { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: .3px; }
+  h2 { font-size: 20px; margin: 40px 0 12px; padding-bottom: 6px; border-bottom: 2px solid var(--line); }
+  h3 { font-size: 16px; margin: 24px 0 8px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 18px 20px; margin: 14px 0; box-shadow: 0 1px 2px rgba(16,24,40,.04);
+  }
+  .summary { border-left: 5px solid var(--blue); }
+  .warn { border-left: 5px solid var(--amber); }
+  .ok { border-left: 5px solid var(--green); }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 14px; background: var(--card); }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--gray-bg); font-weight: 600; white-space: nowrap; }
+  td code, p code, li code, th code { background: var(--gray-bg); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+  .center { text-align: center; }
+  .tag {
+    display: inline-block; padding: 1px 8px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; white-space: nowrap;
+  }
+  .t-red { background: var(--red-bg); color: var(--red); }
+  .t-amber { background: var(--amber-bg); color: var(--amber); }
+  .t-green { background: var(--green-bg); color: var(--green); }
+  .t-blue { background: var(--blue-bg); color: var(--blue); }
+  ul, ol { margin: 8px 0; padding-left: 22px; }
+  li { margin: 4px 0; }
+  pre {
+    background: #0f172a; color: #e2e8f0; padding: 12px 14px; border-radius: 8px;
+    overflow-x: auto; font-size: 12.5px; line-height: 1.55;
+  }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 14px; font-size: 14px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .num { font-variant-numeric: tabular-nums; }
+  .round { border-left: 5px solid var(--green); }
+  .muted { color: var(--muted); }
+  footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>a7gent 问题确认与修复方案</h1>
+<div class="sub">
+  2026-12-07 · 仓库 <code>a7gent</code>（main，未提交工作树）·
+  流程：devflow / investigation（只读确认，不修改真实工作树）· 证据等级 1–5 按 devflow 证据阶梯标注
+</div>
+
+<div class="card summary">
+  <h3 style="margin-top:0">结论摘要</h3>
+  <ul>
+    <li><b>上一轮复审列出的问题已从"读代码推断"升级为运行期证据。</b>在 /tmp 快照中新增 13 个 <code>repro_*</code> 用例（engine 12 + acceptance 1），其中 10 个断言"正确行为"的用例如期失败（证据 4），2 个特征化用例通过（R6、R7，证据 4），1 个 CLI 用例如期失败（R5，证据 4）。</li>
+    <li><b>原有测试无回归</b>：lib <span class="num">225</span> 通过 / <span class="num">10</span> 失败（失败恰为 10 个 <code>repro_*</code>）；acceptance <span class="num">32</span> 通过 / <span class="num">1</span> 失败（R5）；server <span class="num">16</span> 通过。快照相对原始副本只新增测试代码（engine.rs 纯新增约 950 行、0 删除；acceptance.rs 新增 29 行），其余文件逐字节一致。</li>
+    <li><b>真实工作树未被改动</b>：确认前后 <code>git diff</code> 与 <code>git status --short</code> 的 sha256 完全一致（证据 4）。</li>
+    <li><b>新发现</b>：R3 有两种此前未列出的失败形态（R3b：返工后到达的兄弟结果使 step 以 <code>非法状态迁移 Pending -&gt; Succeeded</code> 报错；R3c：返工预算耗尽后 Run 与兄弟任务双双卡在 Running）；清单外发现 R5b（CLI <code>--parallel</code> 每次调用只推进一个波次，证据 2）。</li>
+    <li><b>处理建议</b>：分 3 轮最小修复（R1+R7+R6+R8 → R2+R3 → R4+R10），R5、R9 单独决策。本轮未改任何代码，修复需用户拍板后转 feature/bugfix 流程。</li>
+  </ul>
+</div>
+
+<h2>一、目标与约束（复述）</h2>
+<div class="card">
+  <div class="kv">
+    <div>目标</div><div>把上一轮只读复审提出的问题（R1–R10）逐项确认为运行期事实，并给出处理方案。</div>
+    <div>约束</div><div>只读；不修改真实工作树；不直接采信 Coder 自报（所有结论均已亲自重跑核对）；不自加检查、门禁、签收或评审轮次。</div>
+    <div>方法</div><div>原始副本 → 快照中只追加"断言正确行为"的复现用例 → 在快照内运行 → 断言失败即确认问题存在；特征化用例（R6/R7）断言"当前行为"并记录现状。</div>
+    <div>证据等级</div><div>1 判断 / 2 file:line / 3 可构造证明 / 4 跑过 / 5 真实环境复现。本轮确认以等级 4 为主，R8 未做故障注入（等级 2/3）。</div>
+  </div>
+</div>
+
+<h2>二、确认结果总表</h2>
+<table>
+  <thead>
+    <tr>
+      <th>编号</th><th>严重度</th><th>问题</th><th>实测表现</th><th>用例</th><th>等级</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>R1</b></td><td><span class="tag t-red">P1 正确性</span></td>
+      <td>Script 复验节点合成的 After 顶替了引擎对链接复现命令的重跑结果，失败命令复验仍可通过门禁</td>
+      <td>链接命令 <code>false</code> 重跑失败，但脚本 <code>true</code> 合成的 After 排在最后，门禁取最后一条 → verify Succeeded、Run 进入 Reviewing。串行与并行均复现。实测证据：<code>After=[(false, Some(1)), (true, Some(0))]</code></td>
+      <td><code>repro_r1_serial_script_verify_bypasses_rerun</code><br><code>repro_r1_parallel_script_verify_bypasses_rerun</code></td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R2</b></td><td><span class="tag t-amber">P2</span></td>
+      <td>已回收退出的协作 worker 仍被记为 <code>worker.abandoned</code></td>
+      <td>收尾时先 <code>threads.drain(..)</code> 再比较 <code>reaped.len() &lt; threads.len()</code>，后者恒为 0；已退出的 worker 仍写入 abandoned 事件（实测 left: 1, right: 0）</td>
+      <td><code>repro_r2_reaped_cooperative_worker_is_not_abandoned</code></td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R3a</b></td><td><span class="tag t-amber">P2</span></td>
+      <td>并行返工后，无关分支的兄弟任务永久卡在 Running</td>
+      <td>返工决定后 <code>continue</code> 进入下一轮 <code>'stream</code>，在途结果被丢弃，任务再无人提交，B 停在 <code>Some(Running)</code></td>
+      <td><code>repro_r3_parallel_rework_leaves_unrelated_sibling_stuck</code></td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R3b</b></td><td><span class="tag t-red">P1 新发现</span></td>
+      <td>返工已把兄弟任务重置为 Pending 后，其已到达的结果仍被提交，step 直接报错</td>
+      <td>step 返回 <code>Err(Store("非法状态迁移 …: Pending -&gt; Succeeded"))</code></td>
+      <td><code>repro_r3b_rework_then_arrived_sibling_result_aborts_step</code></td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R3c</b></td><td><span class="tag t-amber">P2 新发现</span></td>
+      <td>返工预算耗尽后，Run 与兄弟任务一起卡死</td>
+      <td>最后一轮无任何进展：<code>Run=Some(Running)</code>、<code>B=Some(Running)</code>，<code>rework.budget_exhausted</code> 事件 1 条</td>
+      <td><code>repro_r3c_rework_budget_exhausted_leaves_sibling_running</code></td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R4a/b/c</b></td><td><span class="tag t-amber">P2</span></td>
+      <td>取消对串行脚本、并行脚本（跨进程）、引擎检查命令均不生效，必须等命令自然结束</td>
+      <td>取消后 step 分别耗时 6.13s / 6.21s / 6.16s 才返回；返回时 Run 已是 Cancelled，日志出现"执行结果落在终态 Cancelled 上，已丢弃"</td>
+      <td><code>repro_r4a_serial_script_is_cancellable</code><br><code>repro_r4b_parallel_script_is_cancellable_across_process</code><br><code>repro_r4c_engine_check_is_cancellable</code></td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R5a</b></td><td><span class="tag t-amber">P2</span></td>
+      <td>演示模式下 <code>--parallel &gt; 1</code> 无法跑到验收</td>
+      <td>退出码 1，<code>验收失败: 存储错误: Run 不在待验收状态（当前 Running）</code>；查库确认首个任务因空 ScriptedExecutor 失败、后续任务 skipped/pending，Run 停在 running；串行演示对照退出码 0、输出"结果: 已验收"</td>
+      <td><code>repro_r5_cli_parallel_demo_mode_reaches_accepted</code>（acceptance）</td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R5b</b></td><td><span class="tag t-blue">P3 清单外</span></td>
+      <td>CLI <code>--parallel</code> 模式每次调用只推进一个波次就跳出循环</td>
+      <td>读代码：并行分支每轮只调用一次 <code>engine.step_parallel</code>，<code>if !auto_approve || awaiting.is_empty() { break; }</code>；README 第 99 行的 <code>--parallel 4 --approve</code> 示例按此逻辑无法一次跑完多波次计划</td>
+      <td>无（演示路径被 R5a 挡住，未做运行验证）</td>
+      <td><span class="tag t-amber">2</span></td>
+    </tr>
+    <tr>
+      <td><b>R6</b></td><td><span class="tag t-blue">P3</span></td>
+      <td><code>reproduction_source</code> 允许指向任意祖先，但链接只扫直接依赖</td>
+      <td>特征化确认：<code>plan.validate()</code> 返回 Ok；执行到复验任务时 step 返回 Err（含"没有可复验的复现命令"），verify 停在 Running</td>
+      <td><code>repro_r6_grandparent_reproduction_source_validate_ok_but_step_errs</code>（断言现状，通过）</td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R7</b></td><td><span class="tag t-blue">P3</span></td>
+      <td><code>ReproductionChanged</code> 的 After 不校验来源，Agent 自报可通过门禁</td>
+      <td>特征化确认：复验任务未声明 <code>reproduction_source</code>，自报一条 <code>source=Agent</code>、check_id=<code>repro</code> 的 After 即通过门禁，verify Succeeded；links=1（门禁 check_id 触发建链）</td>
+      <td><code>repro_r7_self_reported_after_passes_reproduction_gate</code>（断言现状，通过）</td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R8</b></td><td><span class="tag t-blue">P3</span></td>
+      <td>runner 在 SIGKILL 失败时可能无界等待</td>
+      <td>未做运行期复现（需故障注入）：取消/超时分支 <code>libc_kill</code> / <code>child.kill()</code> 失败后仍执行无界 <code>child.wait()</code>，读线程 join 也无界</td>
+      <td>无</td>
+      <td><span class="tag t-amber">2/3</span></td>
+    </tr>
+    <tr>
+      <td><b>R9</b></td><td><span class="tag t-blue">P3 需决策</span></td>
+      <td>内置模板"独立审查"门禁由 AgentReview 改为 HumanApproval</td>
+      <td>对照实验（等级 4 否定性证据）：改回 AgentReview 后 workflow 单测 5/5、cli_approve 2/2 仍全部通过 → "为过测试而改门禁"的假设不成立。读代码：两个真实适配器不产出 <code>evidence.reviews</code>，改回 AgentReview 会让 <code>--real/--claude</code> 卡在审查门禁；README 写明"人工门禁"</td>
+      <td>对照实验，已恢复原样</td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+    <tr>
+      <td><b>R10</b></td><td><span class="tag t-amber">P2</span></td>
+      <td>串行 step 在执行中途取消后以 Err 收尾</td>
+      <td>step 返回 <code>Err(Store("非法状态迁移 …: Cancelled -&gt; Ready"))</code>。构造要点：必须 <code>max_parallel ≥ 2</code>（内置模板即 2），让两个任务同轮就绪；<code>max_parallel: 1</code> 时不复现</td>
+      <td><code>repro_r10_serial_step_cancelled_midway_returns_ok</code></td>
+      <td><span class="tag t-green">4</span></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>三、逐项细节与根因</h2>
+
+<h3>R1（P1）Script 复验绕过引擎重跑</h3>
+<div class="card">
+  <p><b>触发链</b>（真实工作树行号）：</p>
+  <ol>
+    <li>复验任务的 <code>ReproductionChanged{repro}</code> 门禁先触发 <code>link_reproduction</code> 建链，<code>run_task_checks</code> 重跑链接的复现命令（<code>false</code>，attempt=1），记为 After 且 passed=false。</li>
+    <li>脚本成功后引擎无条件合成"按门禁 check_id"的 After：并行分支 <code>src/engine.rs:642-657</code>，串行分支 <code>src/engine.rs:1236-1250</code>；<code>TaskSpec::script()</code> 自动追加的 <code>CommandCheck{check_id:"script"}</code> 在 <code>:631-641</code> / <code>:1225-1235</code> 另记一条。</li>
+    <li><code>Gate::ReproductionChanged</code> 用 <code>rposition</code> 取最后一条匹配的 After（<code>src/gate.rs:103-151</code>），而合成的 <code>true</code> 恰好排在重跑结果之后，attempt 又满足 <code>== current</code> → 门禁通过。</li>
+  </ol>
+  <p><b>影响</b>：bug-fix 模板的"同场景复验"实际失效——被链接的失败命令仍失败，流程照样通过并进入 Reviewing。</p>
+  <p><b>确认证据</b>：串行、并行两个用例均失败于"verify 不应 Succeeded"；门禁输入实测为 <code>After=[(false, Some(1)), (true, Some(0))]</code>。</p>
+</div>
+
+<h3>R2 已回收 worker 仍记 abandoned</h3>
+<div class="card">
+  <p><b>根因</b>：收尾先 <code>for (id, thread) in threads.drain(..)</code>（<code>src/engine.rs:1017</code>）把向量清空，随后循环上界取 <code>threads.len()</code>（<code>:1027</code>），恒为 0，已回收项不再从 pending 中移除，最终对所有 pending 写 <code>worker.abandoned</code>（<code>:1038-1049</code>）。</p>
+  <p><b>确认证据</b>：协作执行器（轮询 cancel token 后退出的 hold 任务）已退出，事件仍出现；用例断言 abandoned 应不存在。</p>
+</div>
+
+<h3>R3 并行返工的三条失败路径</h3>
+<div class="card">
+  <p><b>共同根因</b>：返工分支在提交 Failed 后取消所有 pending token，然后 <code>continue</code> 回到 <code>'stream</code>（<code>src/engine.rs:929-970</code>）；已取消 worker 的结果仍在下一轮被接收并处理（<code>:785-788</code> 的丢弃只在"已决定返工"时生效，且已到达结果的处理入口并不一致）；收尾只对 deadline/返工处理 pending（<code>:1009-1015</code>），未提交的在途任务由 <code>unfinished</code> 统一写 Failed（<code>:1065-1083</code>），但兄弟结果落点不同导致三种表现：</p>
+  <ul>
+    <li><b>R3a</b>：无关分支 B 的结果被丢弃后无人重新派发，B 停在 Running。</li>
+    <li><b>R3b</b>：返工级联已把 B 重置为 Pending，B 的结果随后被提交 → <code>Pending -&gt; Succeeded</code> 非法迁移，step 返回 Err。</li>
+    <li><b>R3c</b>：预算耗尽时 <code>rework_from</code> 直接返回 false、不级联（<code>:1675-1742</code>），在途任务既没被重置也没被提交，Run 与 B 一起卡在 Running。</li>
+  </ul>
+  <p><b>确认证据</b>：三个用例分别失败于 B 卡 Running、step 返回 Err、Run/B 双 Running 且无进展。</p>
+</div>
+
+<h3>R4 取消对脚本与引擎检查不生效</h3>
+<div class="card">
+  <p><b>根因</b>：</p>
+  <ul>
+    <li>串行脚本使用不可取消的 <code>run_script</code>（<code>src/engine.rs:1195</code>），全程无 token、无取消轮询。</li>
+    <li>并行脚本虽然传入 token（<code>:599-605</code>），但 <code>run_task_checks</code>（<code>:824</code> / 并行 <code>:1312</code>）里的检查走不可取消的 <code>run_check</code>（timeout 600s）。</li>
+    <li>DB 取消轮询器只覆盖并行 Agent 分支（<code>:675-698</code>）；串行的注册在检查前就被 <code>drop</code>（<code>:1284</code>、<code>:1287</code>），检查期间取消根本到不了执行侧。</li>
+    <li>串行/并行在收尾时仍会对已终态 Run 调用 <code>update_run_state</code>，结果被丢弃（日志"执行结果落在终态 Cancelled 上，已丢弃"），而非干净返回。</li>
+  </ul>
+  <p><b>确认证据</b>：三个用例均在取消后 6.1–6.2s 才返回（断言要求 5s 内），helper 进程随之消失。</p>
+</div>
+
+<h3>R5 演示模式与 CLI 并行</h3>
+<div class="card">
+  <p><b>R5a（证据 4）</b>：<code>CliFactory</code> 在非 real/claude 时返回空的 <code>ScriptedExecutor</code>（<code>src/main.rs:80-96</code>），而 <code>--parallel &gt; 1</code> 无条件走 <code>step_parallel</code>（<code>:310-316</code>），没有接入演示执行器 → 任务无证据、Run 停在 Running，<code>--approve</code> 的 <code>accept()</code> 报"Run 不在待验收状态"。</p>
+  <p><b>R5b（证据 2，清单外）</b>：CLI 循环（<code>src/main.rs:301-343</code>）在并行模式下每轮只调用一次 <code>step_parallel</code>，随后 <code>if !auto_approve || awaiting.is_empty() { break; }</code> 直接跳出，不会继续推进后续波次。<code>README.md:99</code> 的 <code>--parallel 4 --approve</code> 示例与实际行为不符。演示路径被 R5a 挡住、真实执行器不便在本机运行，故未做运行验证。</p>
+</div>
+
+<h3>R6 / R7 复现门禁的两处语义松动（仅特征化）</h3>
+<div class="card">
+  <p><b>R6</b>：<code>Plan::validate</code> 只要求 <code>reproduction_source</code> 是祖先且声明了基线（<code>src/plan.rs:333-343</code>），而 <code>link_reproduction</code> 只扫直接依赖 → 祖父作为来源能通过校验，执行时才报"没有可复验的复现命令"，verify 停在 Running。</p>
+  <p><b>R7</b>：<code>Gate::ReproductionChanged</code> 取 After 时只匹配 check_id + After + attempt，不校验 <code>source == Engine</code>（<code>src/gate.rs:103-151</code>）→ Agent 自报即可通过。两个用例均断言"当前行为"并通过，属现状确认。</p>
+</div>
+
+<h3>R8 SIGKILL 失败后的无界等待（静态证据）</h3>
+<div class="card">
+  <p><code>src/runner.rs:94-112</code>：取消/超时分支 <code>libc_kill(-pid, 9)</code> 与 <code>child.kill()</code> 失败后仍执行无界 <code>child.wait()</code>；<code>:120-121</code> 读取线程 join 同样无界。需要故障注入才能运行验证，本轮未做。</p>
+</div>
+
+<h3>R9 审查门禁 HumanApproval（需决策）</h3>
+<div class="card">
+  <p>Coder 的对照实验（等级 4，否定性证据）表明改回 AgentReview 不会破坏任何现有测试，说明这处改动不是"为过测试而规避"。读代码结论：Claude/Codex 适配器都不产出 <code>evidence.reviews</code>，改回 AgentReview 会让真实执行器卡在审查门禁；README 描述的也是"人工门禁不可自动放行"。<b>推荐保留 HumanApproval，不改代码。</b></p>
+</div>
+
+<h3>R10 串行 step 取消后非法迁移</h3>
+<div class="card">
+  <p><b>根因</b>：<code>ready_tasks</code> 在 step 开头一次算好；第二个任务执行前先 <code>transition_task(id, Ready)</code>（<code>src/engine.rs:1156</code>），而取消已把它置为 Cancelled，随后 <code>sync_cancellation</code>（<code>:1159</code>）才检查 Run 状态 → <code>Cancelled -&gt; Ready</code> 非法迁移。修复应把 Run 状态检查放到每轮开头、早于任何迁移。</p>
+  <p><b>确认证据</b>：<code>max_parallel: 2</code> 时稳定复现 step Err；<code>max_parallel: 1</code> 时第二个任务留到下一轮（Run 已 Cancelled，开头直接返回），不复现。</p>
+</div>
+
+<h2>四、处理方案（最小修复，分 3 轮）</h2>
+
+<div class="card round">
+  <h3 style="margin-top:0">第 1 轮：复现门禁正确性（R1 + R7、R6、R8）</h3>
+  <table>
+    <thead><tr><th>项</th><th>改动要点</th><th>波及文件 / 同步调整</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><b>R1 + R7</b></td>
+        <td>
+          新增 <code>rerun_check_ids(task, links)</code> 与 <code>script_outcome(...)</code>，串行/并行收敛到同一处证据构造：<b>引擎会重跑的 check_id 不再合成 After</b>；门禁侧 After 要求 <code>source == Engine</code> 且所有引擎 After 均通过。保留"Script 未声明 <code>reproduction_source</code> 时脚本本身即复验"的语义。
+        </td>
+        <td><code>src/engine.rs</code>（串行/并行两处）、<code>src/gate.rs</code>；<br>同步调整 <code>engine.rs:5527</code> 附近的既有测试与演示复现命令 <code>"false" → "true"</code>（<code>src/main.rs:49</code>、<code>tests/acceptance.rs:39/49</code>）</td>
+      </tr>
+      <tr>
+        <td><b>R6</b></td>
+        <td><code>Plan::validate</code> 要求 <code>reproduction_source</code> 必须是<b>直接依赖</b>，与链接扫描范围一致，把错误提前到计划校验。</td>
+        <td><code>src/plan.rs</code>；新增/调整 validate 单测</td>
+      </tr>
+      <tr>
+        <td><b>R8</b></td>
+        <td>runner 取消/超时分支改用 <code>executor::wait_child_bounded(..., 2s)</code>；未回收则 detach 读取线程并按失败返回。kill 失败场景无法稳定单测，需代码走查确认。</td>
+        <td><code>src/runner.rs</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="muted">验收：R1 串/并行用例、R6 用例转绿；脚本失败仍受 <code>TaskSpec::script()</code> 自动追加的 <code>CommandCheck{script}</code> 约束（不会因 R1 修复而失去脚本成败约束）；既有测试全绿。</p>
+</div>
+
+<div class="card round">
+  <h3 style="margin-top:0">第 2 轮：并行返工收敛（R2 + R3）</h3>
+  <table>
+    <thead><tr><th>项</th><th>改动要点</th><th>波及文件 / 同步调整</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><b>R2</b></td>
+        <td>drain 前记录 <code>let spawned = threads.len();</code>，循环上界改用它；回收窗口改为命名常量（建议 2s）。</td>
+        <td><code>src/engine.rs</code></td>
+      </tr>
+      <tr>
+        <td><b>R3</b></td>
+        <td>
+          返工决定后（<code>:969</code>）不再 <code>continue</code>，直接结束本轮结果处理进入收尾；收尾时把"本轮已派发、未提交、仍为 Running"的任务<b>取消并重置为 Pending</b>（新增 <code>Store::reset_tasks_for_redispatch</code>：单事务、<b>不递增 generation</b>、写事件），等待下一轮重新派发。正常返工与预算耗尽（R3c）统一处理。
+        </td>
+        <td><code>src/engine.rs</code>、<code>src/store.rs</code>；<br>R3a/R3b/R3c 三个用例转绿</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="muted">代价：预算耗尽时被重置的兄弟任务会多跑一次；换来"任何返工路径都不会卡在 Running、也不会以 Err 收尾"。若用户不接受该代价，备选方案是按任务区分"结果可提交"与"必须重跑"，但实现复杂度明显更高。</p>
+</div>
+
+<div class="card round">
+  <h3 style="margin-top:0">第 3 轮：取消收尾（R4 + R10）</h3>
+  <table>
+    <thead><tr><th>项</th><th>改动要点</th><th>波及文件 / 同步调整</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><b>R4</b></td>
+        <td>
+          抽出 <code>spawn_cancellation_poller(db, run_id, cancel)</code> 供串行/并行共用；<code>run_task_checks</code> 增加 cancel 参数并改用 <code>run_check_cancellable</code>；串行 Script 改用 <code>run_script_cancellable</code>，轮询器覆盖到检查结束，删除提前 drop，检查前先查 Run 是否 Cancelled；并行 Script 线程内起轮询器；Timeout 分支也查 Run 状态；收尾 Cancelled 时清空 pending/results，干净返回。
+        </td>
+        <td><code>src/engine.rs</code>、<code>src/runner.rs</code>；<br>R4a/b/c 三个用例转绿</td>
+      </tr>
+      <tr>
+        <td><b>R10</b></td>
+        <td>串行循环每轮开头先查 Run 是否 Cancelled（早于 <code>transition_task</code>），已取消则跳过就绪任务并正常收尾。</td>
+        <td><code>src/engine.rs</code>；R10 用例转绿</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="card warn">
+  <h3 style="margin-top:0">单独决策项：R5 与 R9</h3>
+  <ul>
+    <li><b>R5a</b>：演示模式且 <code>parallel &gt; 1</code> 时打印提示并把有效并行度置 1（推荐，改动最小）；备选是为并行路径接入演示执行器，但演示证据是模拟的，并行演示意义有限。</li>
+    <li><b>R5b（清单外）</b>：CLI 并行模式改为循环推进直到 <code>awaiting</code> 为空或无进展（带空转保护），并补一个多波次计划的用例；或仅修正 README 第 99 行示例。需用户决定是否纳入本轮范围。</li>
+    <li><b>R9</b>：保留 <code>HumanApproval</code>，不改代码（推荐）。若将来要恢复 AgentReview，需要先让真实适配器产出 <code>evidence.reviews</code>，属于另一项功能。</li>
+  </ul>
+</div>
+
+<h2>五、修复顺序与验证方式</h2>
+<div class="card">
+  <ol>
+    <li><b>第 1 轮</b>（R1+R7、R6、R8）：复现门禁正确性，优先修，因为它是唯一"失败命令可通过门禁"的 P1。</li>
+    <li><b>第 2 轮</b>（R2+R3）：并行返工收敛，R3b 的 Err 会直接中断 step，排第二。</li>
+    <li><b>第 3 轮</b>（R4+R10）：取消收尾，涉及 runner 与轮询器，改动面最大，放最后。</li>
+    <li><b>R5 / R9</b>：按用户决策单独处理。</li>
+  </ol>
+  <p><b>回归测试来源</b>：快照中的 13 个 <code>repro_*</code> 用例（engine 12 + acceptance 1）断言的都是正确行为，修复时应整体移植进真实工作树；修复完成后它们应由"预期失败"转为全绿，同时原有 225+32+16 项测试保持通过。</p>
+  <p><b>复跑命令</b>（快照目录）：</p>
+<pre>export PATH=$HOME/.cargo/bin:$PATH
+cd /tmp/a7gent-repro-20261207/snap
+cargo test --lib              # 预期：225 passed / 10 failed（修复后应全绿）
+cargo test --test acceptance  # 预期：32 passed / 1 failed（R5）
+cargo test --test server      # 预期：16 passed
+</pre>
+  <p class="muted">注意：server 测试需要绑定本地端口，必须在沙箱外运行；进程相关用例在沙箱内会慢约 9 倍。测试结果日志：<code>final.log</code>、<code>verify-run.log</code>、<code>verify-acceptance.log</code>、<code>verify-server.log</code>。</p>
+</div>
+
+<h2>六、需要用户拍板</h2>
+<table>
+  <thead><tr><th>#</th><th>决策</th><th>推荐</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>是否按上述 3 轮方案开始修复（修复前不碰真实工作树）</td><td><span class="tag t-green">按方案修复</span></td></tr>
+    <tr><td>2</td><td>R9 审查门禁：保留 HumanApproval 还是改回 AgentReview</td><td><span class="tag t-green">保留 HumanApproval</span></td></tr>
+    <tr><td>3</td><td>R3 返工后兄弟任务：取消并重置为 Pending（会多跑一次）还是其他策略</td><td><span class="tag t-green">取消并重新排队</span></td></tr>
+    <tr><td>4</td><td>R5a 演示模式并行：回退串行并提示</td><td><span class="tag t-green">回退串行并提示</span></td></tr>
+    <tr><td>5</td><td>清单外 R5b（CLI 并行只推进一个波次）是否纳入本轮</td><td><span class="tag t-amber">建议纳入，或至少修正 README 示例</span></td></tr>
+    <tr><td>6</td><td>演示复现命令是否由 <code>"false"</code> 改为 <code>"true"</code>（R1 修复后必须改，否则演示流程复验必然失败）</td><td><span class="tag t-green">改为 "true"</span></td></tr>
+    <tr><td>7</td><td>R1/R7 两侧都修（引擎不再合成 + 门禁只认 Engine 来源）、R6 在 validate 拒绝</td><td><span class="tag t-green">两侧都做</span></td></tr>
+  </tbody>
+</table>
+
+<h2>七、遗留风险与未覆盖</h2>
+<div class="card">
+  <ul>
+    <li><b>R8</b> 没有运行期复现：需要 SIGKILL/EPERM 故障注入，验证依赖修复后的代码走查。</li>
+    <li><b>未做真实 Agent 端到端</b>：本轮全部用 Scripted/协作执行器与真实二进制命令组合验证，未调用真实 claude/codex 适配器；真实适配器路径的证据仍为读代码（等级 2）。</li>
+    <li><b>R5b 仅有读代码证据</b>：演示路径被 R5a 挡住、真实执行器不便在本机运行；修复 R5a 后应补一个多波次并行 CLI 用例。</li>
+    <li><b>快照位置</b>：<code>/tmp/a7gent-repro-20261207/</code>（<code>base/</code> 原始副本、<code>snap/</code> 含复现用例的副本）。base 与 snap 的差异仅为 <code>src/engine.rs</code> 测试模块内纯插入与 <code>tests/acceptance.rs</code> 末尾新增，其余文件逐字节一致。</li>
+    <li><b>工作树保护</b>：确认前后真实工作树指纹一致（<code>94b0b04…</code> / <code>021bfb4…</code>），本轮未修改任何仓库文件、未提交、未推送。</li>
+  </ul>
+</div>
+
+<footer>a7gent 问题确认与修复方案 · 2026-12-07 · 由 devflow investigation 流程产出（只读确认，未执行修复）</footer>
+
+</main>
+</body>
+</html>
