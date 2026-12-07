@@ -1,6 +1,6 @@
 //! Claude Code `-p --output-format stream-json` 适配器。
 //!
-//! 事件形状来自真实录制的 fixture（`tests/fixtures/claude-stream-json.jsonl`）。
+//! 事件形状来自真实录制的 fixture（`tests/fixtures/claude-stream-json.jsonl`，已脱敏）。
 //! 与 Codex 的差异全部收敛在本文件：`ProcessEvent` / `Activity` 不变，
 //! 这正是验证抽象是否通用的方式。
 
