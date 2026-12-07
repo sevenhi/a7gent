@@ -3,7 +3,7 @@
 //! 模板只描述阶段、角色需求与门禁；具体文件路径、验证命令由 Planner 在运行期填充。
 
 use crate::domain::Access;
-use crate::plan::{CheckTrust, Gate, Plan, TaskSpec};
+use crate::plan::{Gate, Plan, TaskSpec};
 
 /// 只读排查：澄清 → 调查 → 汇总。
 pub fn investigation(objective: impl Into<String>) -> Plan {
@@ -31,12 +31,10 @@ pub fn investigation(objective: impl Into<String>) -> Plan {
 
 /// 缺陷修复：复现 → 根因 → 修复 → 复验 → 审查 → 验收。
 ///
-/// 关键门禁：复现必须"修复前失败、修复后通过"，审查必须由独立角色给 Pass。
+/// 关键门禁：复现保存修复前失败基线，复验显式引用它；审查由用户放行。
 pub fn bug_fix(objective: impl Into<String>) -> Plan {
     let reproduce =
-        TaskSpec::new("复现问题", "investigator", Access::Read).gate(Gate::ReproductionChanged {
-            check_id: "repro".into(),
-        });
+        TaskSpec::new("复现问题", "investigator", Access::Read).reproduction_baseline("repro");
     let reproduce_id = reproduce.id;
 
     let diagnose = TaskSpec::new("定位根因", "investigator", Access::Read)
@@ -48,13 +46,10 @@ pub fn bug_fix(objective: impl Into<String>) -> Plan {
 
     let mut fix = TaskSpec::new("实施修复", "developer", Access::Write)
         .depends_on(diagnose_id)
+        .depends_on(reproduce_id)
+        .reproduction_source(reproduce_id)
         .gate(Gate::ArtifactRequired {
             kind: "diff".into(),
-        })
-        // 复现由 Agent 完成（引擎无法独立复现未知缺陷），因此信任 Agent 来源。
-        .gate(Gate::CommandCheck {
-            check_id: "repro".into(),
-            trust: CheckTrust::Any,
         });
     fix.max_attempts = 2;
     let fix_id = fix.id;
@@ -63,7 +58,12 @@ pub fn bug_fix(objective: impl Into<String>) -> Plan {
     // 复验是确定性步骤：引擎直接跑，不经过 Agent（M7）。
     let mut verify = TaskSpec::new("同场景复验", "verifier", Access::Read)
         .depends_on(fix_id)
-        .script("cargo test --quiet", &[]);
+        .depends_on(reproduce_id)
+        .reproduction_source(reproduce_id)
+        .script("true", &[])
+        .gate(Gate::ReproductionChanged {
+            check_id: "repro".into(),
+        });
     verify.reject_to = Some(fix_id);
     verify.max_reworks = 2;
     let verify_id = verify.id;
@@ -71,9 +71,7 @@ pub fn bug_fix(objective: impl Into<String>) -> Plan {
     let review = TaskSpec::new("独立审查", "reviewer", Access::Read)
         .depends_on(verify_id)
         .review_of(fix_id)
-        .gate(Gate::AgentReview {
-            reviewer_role: "reviewer".into(),
-        });
+        .gate(Gate::HumanApproval);
     let review_id = review.id;
 
     let accept = TaskSpec::new("用户验收", "user", Access::Read)
@@ -121,9 +119,7 @@ pub fn feature(objective: impl Into<String>) -> Plan {
     let review = TaskSpec::new("审查", "reviewer", Access::Read)
         .depends_on(verify_id)
         .review_of(implement_id)
-        .gate(Gate::AgentReview {
-            reviewer_role: "reviewer".into(),
-        });
+        .gate(Gate::HumanApproval);
     let review_id = review.id;
 
     let accept = TaskSpec::new("用户验收", "user", Access::Read)
@@ -162,10 +158,15 @@ mod tests {
     }
 
     #[test]
-    fn bug_fix_has_reproduction_gate() {
+    fn bug_fix_links_verification_to_reproduction() {
         let plan = bug_fix("x");
         let reproduce = &plan.tasks[0];
-        assert!(reproduce
+        assert_eq!(reproduce.reproduction_baseline.as_deref(), Some("repro"));
+        assert!(reproduce.gates.iter().any(|g| matches!(
+            g,
+            Gate::ReproductionBaseline { check_id } if check_id == "repro"
+        )));
+        assert!(plan.tasks[3]
             .gates
             .iter()
             .any(|g| matches!(g, Gate::ReproductionChanged { .. })));
@@ -176,6 +177,18 @@ mod tests {
         let plan = bug_fix("x");
         let last = plan.tasks.last().unwrap();
         assert!(last.gates.contains(&Gate::HumanApproval));
+    }
+
+    #[test]
+    fn bug_fix_fix_and_verify_share_reproduction_source() {
+        let plan = bug_fix("x");
+        let source = plan.tasks[0].id;
+        assert_eq!(plan.tasks[2].reproduction_source, Some(source));
+        assert_eq!(plan.tasks[3].reproduction_source, Some(source));
+        assert!(!plan.tasks[2].gates.iter().any(|gate| matches!(
+            gate,
+            Gate::CommandCheck { check_id, .. } if check_id == "repro"
+        )));
     }
 
     #[test]

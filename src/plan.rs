@@ -21,6 +21,10 @@ pub enum Gate {
         #[serde(default)]
         trust: CheckTrust,
     },
+    /// 复现任务必须产出一条当前代、`phase=Before` 且失败的基线检查。
+    ///
+    /// 与 `ReproductionChanged` 配对使用：复现任务留下基线，复验任务引用并验证它已转为通过。
+    ReproductionBaseline { check_id: String },
     /// 同一 check_id 必须"修复前失败、修复后通过"。
     ReproductionChanged { check_id: String },
     /// 必须有一份指定角色给出 Pass 的评审，且来自不同于当前执行的执行身份。
@@ -103,6 +107,12 @@ pub struct TaskSpec {
     /// 评审针对的上游任务（必须是祖先），用于校验评审执行与被审执行不同。
     #[serde(default)]
     pub review_of: Option<TaskId>,
+    /// 复现任务的基线检查标识。执行器必须产出同 `check_id` 的 Before 结果。
+    #[serde(default)]
+    pub reproduction_baseline: Option<String>,
+    /// 修复/复验显式引用的复现任务；引擎重跑它保存的同一条失败命令。
+    #[serde(default)]
+    pub reproduction_source: Option<TaskId>,
     /// 上游最多被打回几次。超出后转人工决策，而不是直接失败。
     #[serde(default = "default_max_reworks")]
     pub max_reworks: u32,
@@ -133,6 +143,8 @@ impl TaskSpec {
             checks: Vec::new(),
             reject_to: None,
             review_of: None,
+            reproduction_baseline: None,
+            reproduction_source: None,
             max_reworks: default_max_reworks(),
             kind: TaskKind::Agent,
             objective: String::new(),
@@ -182,6 +194,20 @@ impl TaskSpec {
 
     pub fn review_of(mut self, subject: TaskId) -> Self {
         self.review_of = Some(subject);
+        self
+    }
+
+    /// 声明复现任务的基线检查，并自动加上对应的门禁。
+    pub fn reproduction_baseline(mut self, check_id: &str) -> Self {
+        self.reproduction_baseline = Some(check_id.to_string());
+        self.gates.push(Gate::ReproductionBaseline {
+            check_id: check_id.to_string(),
+        });
+        self
+    }
+
+    pub fn reproduction_source(mut self, source: TaskId) -> Self {
+        self.reproduction_source = Some(source);
         self
     }
 
@@ -300,6 +326,17 @@ impl Plan {
                 {
                     return Err(PlanError(format!(
                         "任务 {} 的评审对象必须是它的祖先",
+                        task.title
+                    )));
+                }
+            }
+            if let Some(source) = task.reproduction_source {
+                if !by_id.contains_key(&source)
+                    || !task.depends_on.contains(&source)
+                    || by_id[&source].reproduction_baseline.is_none()
+                {
+                    return Err(PlanError(format!(
+                        "任务 {} 的复现来源必须是直接依赖且声明了基线",
                         task.title
                     )));
                 }

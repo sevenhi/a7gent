@@ -14,6 +14,82 @@ pub mod codex_exec;
 
 pub use codex_exec::{CollectingSink, NoopSink, ProcessSink};
 
+#[cfg(test)]
+pub(crate) mod test_process {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// 写一个忽略参数、可驻留的 shell helper。生产参数会被 `$@` 之前的脚本直接忽略。
+    pub(crate) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    pub(crate) fn read_pid(path: &Path) -> Option<u32> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+    }
+
+    pub(crate) fn wait_pid(path: &Path, timeout: Duration) -> Option<u32> {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if let Some(pid) = read_pid(path) {
+                return Some(pid);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    pub(crate) fn alive(pid: u32) -> bool {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let result = unsafe { kill(pid as i32, 0) };
+        if result == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM：仍存在
+    }
+
+    pub(crate) fn wait_dead(pid: u32, timeout: Duration) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        !alive(pid)
+    }
+
+    pub(crate) fn kill_pid(pid: u32) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            kill(pid as i32, 15);
+            kill(pid as i32, 9);
+        }
+    }
+
+    pub(crate) fn kill_group(pid: u32) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            kill(-(pid as i32), 15);
+            kill(-(pid as i32), 9);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Activity {

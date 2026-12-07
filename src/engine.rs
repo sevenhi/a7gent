@@ -4,11 +4,18 @@
 //! 是否成功由 `gate::evaluate` 决定。
 
 use crate::domain::{RunId, RunState, TaskId, TaskState};
-use crate::executor::{Executor, MailboxRegistry, UpstreamInput};
+use crate::executor::{CancelRegistry, Executor, MailboxRegistry, UpstreamInput};
 use crate::gate;
 use crate::plan::Plan;
 use crate::scheduler::{self, ScheduleInput};
 use crate::store::{EventEnvelope, Store};
+
+/// 并行 step 收尾时等待执行线程退出的有界回收窗口。
+///
+/// 真实适配器收到取消后要走 TERM → 等待 → KILL → 有界 wait，
+/// 整条链路需要远超 100ms 的时间；窗口过短会把已正常退出的协作 worker
+/// 误记为 `worker.abandoned`。
+const WORKER_REAP_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineError {
@@ -19,6 +26,8 @@ pub enum EngineError {
     /// 计划尚未被用户批准，不能开始执行。
     PlanNotApproved(RunState),
     Executor(String),
+    /// 当前 Engine 已不持有该 Run 的执行租约。
+    LeaseHeld(String),
 }
 
 impl std::fmt::Display for EngineError {
@@ -31,6 +40,7 @@ impl std::fmt::Display for EngineError {
                 write!(f, "计划尚未批准（当前状态 {s:?}），请先调用 approve_plan()")
             }
             EngineError::Executor(s) => write!(f, "执行错误: {s}"),
+            EngineError::LeaseHeld(s) => write!(f, "执行租约已失效: {s}"),
         }
     }
 }
@@ -46,6 +56,9 @@ impl From<rusqlite::Error> for EngineError {
 /// 存储层的可恢复错误（损坏、schema 不匹配）转成引擎错误，保留原因。
 impl From<crate::store::StoreError> for EngineError {
     fn from(e: crate::store::StoreError) -> Self {
+        if let crate::store::StoreError::LeaseHeld { owner } = e {
+            return EngineError::LeaseHeld(owner);
+        }
         EngineError::Store(e.to_string())
     }
 }
@@ -54,7 +67,7 @@ pub struct Engine<'a> {
     store: &'a mut Store,
     run_id: RunId,
     plan: Plan,
-    clock: Box<dyn FnMut() -> i64 + 'a>,
+    clock: Box<dyn FnMut() -> i64 + Send + 'a>,
     /// 持有的执行租约（M5）。`None` 表示未启用租约（单实例场景）。
     lease: Option<crate::lease::Lease>,
     /// 执行检查与脚本的工作目录。
@@ -62,7 +75,13 @@ pub struct Engine<'a> {
     /// **必须显式指定**：默认继承进程 cwd 会让 `cargo test` 之类的检查
     /// 在错误的地方跑（实测会在 a7gent 仓库里递归跑全量测试）。
     workspace: Option<std::path::PathBuf>,
+    cancellation_db: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    dispatch_barrier: Option<std::sync::Arc<DispatchBarrier>>,
+    #[cfg(test)]
+    pre_registration_barrier: Option<std::sync::Arc<DispatchBarrier>>,
     mailbox: MailboxRegistry,
+    cancels: CancelRegistry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +202,13 @@ impl<'a> Engine<'a> {
             clock: Box::new(now_millis),
             lease: None,
             workspace: None,
+            cancellation_db: None,
+            #[cfg(test)]
+            dispatch_barrier: None,
+            #[cfg(test)]
+            pre_registration_barrier: None,
             mailbox: MailboxRegistry::default(),
+            cancels: CancelRegistry::default(),
         })
     }
 
@@ -251,6 +276,87 @@ impl<'a> Engine<'a> {
         self.mailbox.clone()
     }
 
+    pub fn with_cancel_registry(mut self, cancels: CancelRegistry) -> Self {
+        self.cancels = cancels;
+        self
+    }
+
+    pub fn with_cancellation_db(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.cancellation_db = Some(path.into());
+        self
+    }
+
+    fn sync_cancellation(&self, token: &crate::executor::CancelToken) {
+        let Some(path) = &self.cancellation_db else {
+            return;
+        };
+        let Ok(store) = Store::open(path) else {
+            return;
+        };
+        if matches!(store.run_state(self.run_id), Ok(Some(RunState::Cancelled))) {
+            token.cancel();
+        }
+    }
+
+    /// 启动一个 DB 轮询线程，把 Run 级取消传播到 `cancel`。
+    ///
+    /// 这是跨进程取消的唯一补充来源（共享 registry 之外的路径）。
+    /// 返回的 `Sender` 由调用方持有到“可取消区间”结束，drop 即停止线程。
+    fn spawn_cancellation_poller(
+        &self,
+        cancel: crate::executor::CancelToken,
+    ) -> Option<std::sync::mpsc::Sender<()>> {
+        let path = self.cancellation_db.clone()?;
+        let run_id = self.run_id;
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || loop {
+            if cancel.is_cancelled()
+                || matches!(
+                    finished_rx.try_recv(),
+                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+                )
+            {
+                break;
+            }
+            let cancelled = Store::open(&path).is_ok_and(|store| {
+                matches!(store.run_state(run_id), Ok(Some(RunState::Cancelled)))
+            });
+            if cancelled {
+                cancel.cancel();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        Some(finished_tx)
+    }
+
+    #[cfg(test)]
+    fn pause_after_registration(&self) {
+        if let Some(barrier) = &self.dispatch_barrier {
+            barrier.pause();
+        }
+    }
+
+    #[cfg(test)]
+    fn pause_before_registration(&self) {
+        if let Some(barrier) = &self.pre_registration_barrier {
+            barrier.pause();
+        }
+    }
+
+    fn finish_step(&mut self, mut report: StepReport) -> Result<StepReport, EngineError> {
+        if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+            report.run_state = RunState::Cancelled;
+            return Ok(report);
+        }
+        self.update_run_state(&mut report)?;
+        Ok(report)
+    }
+
+    pub fn cancel_registry(&self) -> CancelRegistry {
+        self.cancels.clone()
+    }
+
     pub fn send_mailbox(
         &mut self,
         task_id: TaskId,
@@ -312,8 +418,35 @@ impl<'a> Engine<'a> {
         &self,
         task: &crate::plan::TaskSpec,
         exec: &crate::domain::ExecutionId,
+        reproduction_links: &[crate::domain::ReproductionLink],
+        cancel: &crate::executor::CancelToken,
     ) -> Result<Vec<crate::runner::CheckRun>, EngineError> {
-        if task.checks.is_empty() {
+        let mut specs = task.checks.clone();
+        if let Some(source) = task.reproduction_source {
+            let Some(link) = reproduction_links
+                .iter()
+                .find(|link| link.task_id == source)
+            else {
+                return Err(EngineError::Store(format!(
+                    "任务「{}」没有可复验的复现命令",
+                    task.title
+                )));
+            };
+            let spec = crate::plan::CheckSpec {
+                check_id: link.check_id.clone(),
+                command: link.command.clone(),
+                timeout_secs: 600,
+            };
+            if let Some(existing) = specs
+                .iter_mut()
+                .find(|existing| existing.check_id == spec.check_id)
+            {
+                *existing = spec;
+            } else {
+                specs.push(spec);
+            }
+        }
+        if specs.is_empty() {
             return Ok(Vec::new());
         }
         let Some(ws) = &self.workspace else {
@@ -321,14 +454,82 @@ impl<'a> Engine<'a> {
                 "任务「{}」声明了 {} 个引擎检查，但未指定 workspace；\
                  用 Engine::with_workspace() 明确检查要在哪个目录执行",
                 task.title,
-                task.checks.len()
+                specs.len()
             )));
         };
-        Ok(task
-            .checks
+        Ok(specs
             .iter()
-            .map(|spec| crate::runner::run_check(spec, ws, exec.attempt))
+            .map(|spec| crate::runner::run_check_cancellable(spec, ws, exec.attempt, Some(cancel)))
             .collect())
+    }
+
+    /// 脚本体自身成败对应的 Engine After 记录：`check_id` 固定为 `"script"`；
+    /// 需要按声明的 check_id 落证时，由 `script_outcome` 改写。
+    fn script_check(run: &crate::runner::ScriptRun) -> crate::domain::CheckResult {
+        crate::domain::CheckResult {
+            check_id: "script".into(),
+            task_id: None,
+            phase: crate::domain::CheckPhase::After,
+            passed: run.passed,
+            exit_code: run.exit_code,
+            output_ref: Some(run.output.clone()),
+            reproduction_command: None,
+            attempt: 0,
+            source: crate::domain::CheckSource::Engine,
+        }
+    }
+
+    /// 本任务上会由引擎重跑链接命令的 `check_id`：`reproduction_source` 指向的链接存在时，
+    /// 该链接的 `check_id` 的复验结果只能来自 `run_task_checks`，脚本体不得再合成。
+    fn rerun_check_ids(
+        task: &crate::plan::TaskSpec,
+        links: &[crate::domain::ReproductionLink],
+    ) -> std::collections::BTreeSet<String> {
+        let mut rerun = std::collections::BTreeSet::new();
+        if let Some(source) = task.reproduction_source {
+            if let Some(link) = links.iter().find(|link| link.task_id == source) {
+                rerun.insert(link.check_id.clone());
+            }
+        }
+        rerun
+    }
+
+    /// Script 节点的证据：`script_output` 产物、`script` 的 Engine After，以及
+    /// 没有被引擎重跑的 `ReproductionChanged` 门禁对应的 After（此时脚本体本身就是复验命令）。
+    fn script_outcome(
+        task: &crate::plan::TaskSpec,
+        task_id: TaskId,
+        run: &crate::runner::ScriptRun,
+        outputs: &[String],
+        rerun: &std::collections::BTreeSet<String>,
+        self_report: String,
+    ) -> crate::executor::TaskOutcome {
+        let mut outcome = crate::executor::TaskOutcome {
+            self_report,
+            ..Default::default()
+        };
+        for path in outputs {
+            outcome.evidence.artifacts.push(crate::domain::Artifact {
+                id: crate::domain::ArtifactId::new(),
+                task_id,
+                kind: "script_output".into(),
+                reference: path.clone(),
+                attempt: 0,
+            });
+        }
+        outcome.evidence.checks.push(Self::script_check(run));
+        for gate in &task.gates {
+            let crate::plan::Gate::ReproductionChanged { check_id } = gate else {
+                continue;
+            };
+            if rerun.contains(check_id) {
+                continue;
+            }
+            let mut check = Self::script_check(run);
+            check.check_id = check_id.clone();
+            outcome.evidence.checks.push(check);
+        }
+        outcome
     }
 
     pub fn plan(&self) -> &Plan {
@@ -386,6 +587,10 @@ impl<'a> Engine<'a> {
             self.update_run_state(&mut report)?;
             return Ok(report);
         }
+        if current == RunState::Paused {
+            report.run_state = current;
+            return Ok(report);
+        }
 
         let states = self.store.task_states(self.run_id)?;
         for id in scheduler::tasks_to_skip(&self.plan, &states) {
@@ -408,6 +613,13 @@ impl<'a> Engine<'a> {
 
         // 先把它们全部标记为 Ready/Running，再并行执行。
         let mut jobs = Vec::new();
+        let mut registrations = Vec::new();
+        let mut cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken> =
+            std::collections::BTreeMap::new();
+        let mut links_by_task: std::collections::BTreeMap<
+            TaskId,
+            Vec<crate::domain::ReproductionLink>,
+        > = std::collections::BTreeMap::new();
         for id in ready {
             let task = self
                 .plan
@@ -417,24 +629,52 @@ impl<'a> Engine<'a> {
             let (mailbox, mut upstream) = self.mailbox_prefix(id)?;
             upstream.extend(self.upstream_inputs(&task)?);
             self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
+            let exec_id = self.begin_execution(id)?;
+            let cancel = crate::executor::CancelToken::new();
+            self.sync_cancellation(&cancel);
+            #[cfg(test)]
+            self.pause_before_registration();
+            registrations.push(self.cancels.register(self.run_id, id, cancel.clone()));
+            // 同串行：注册后再同步一次，覆盖“首读取消状态”与“注册”之间的窗口。
+            self.sync_cancellation(&cancel);
+            if cancel.is_cancelled() {
+                // 控制面已取消：任务已被置为 Cancelled，不能再生效 Running 迁移。
+                break;
+            }
+            cancels.insert(id, cancel);
             self.transition_task(id, TaskState::Running, "派发", &mut report)?;
+            #[cfg(test)]
+            self.pause_after_registration();
             report.started.push(id);
             // 派发时分配执行代（M1）；代际在提交时与 Run 的当前代比较。
-            let exec_id = self.store.begin_execution(self.run_id, id)?;
             self.freeze_review_subject(&task)?;
+            links_by_task.insert(id, self.link_reproduction(&task)?);
             jobs.push((id, task, upstream, exec_id, mailbox));
         }
 
         // 每个任务一个线程；用信号量限制同时在跑的数量。
         // 注意：不能"拿到许可就执行整个任务"，那样等于串行。
         // 这里用 mpsc 收集结果，许可在 join 前释放。
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<(
+            TaskId,
+            crate::domain::ExecutionId,
+            Result<
+                (
+                    crate::executor::TaskOutcome,
+                    Vec<(TaskId, crate::runtime::ProcessEvent)>,
+                ),
+                String,
+            >,
+            Vec<crate::store::MailboxMessage>,
+        )>();
         let permits = std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1)));
         // 每个在跑的任务一个取消令牌：决定 rework 时可以立刻通知下游。
-        let mut cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken> =
+        let mut executions: std::collections::BTreeMap<TaskId, crate::domain::ExecutionId> =
             std::collections::BTreeMap::new();
+        let mut threads = Vec::new();
 
         for (id, task, upstream, exec_id, mailbox) in jobs {
+            executions.insert(id, exec_id);
             let tx = tx.clone();
             let permits = permits.clone();
             if let crate::plan::TaskKind::Script {
@@ -443,63 +683,77 @@ impl<'a> Engine<'a> {
                 outputs,
             } = &task.kind
             {
-                let Some(ws) = &self.workspace else {
+                let Some(ws) = self.workspace.clone() else {
                     return Err(EngineError::Store(format!(
                         "任务「{}」是脚本节点，但未指定 workspace；\
                          用 Engine::with_workspace() 明确脚本在哪执行",
                         task.title
                     )));
                 };
-                let run = crate::runner::run_script(body, *timeout_secs, outputs, ws);
-                sink.on_event(
-                    id,
-                    &crate::runtime::ProcessEvent::new(
-                        0,
-                        crate::runtime::Activity::RunningCommand,
-                        format!(
-                            "脚本: {} · {}",
-                            task.title,
-                            if run.passed { "通过" } else { "失败" }
-                        ),
-                    ),
+                let body = body.clone();
+                let outputs = outputs.clone();
+                let timeout_secs = *timeout_secs;
+                let cancel = cancels[&id].clone();
+                let title = task.title.clone();
+                let rerun = Self::rerun_check_ids(
+                    &task,
+                    links_by_task.get(&id).map(Vec::as_slice).unwrap_or(&[]),
                 );
-                let mut outcome = crate::executor::TaskOutcome {
-                    self_report: format!(
-                        "脚本执行完成（exit={:?}，缺失产出 {} 项）",
-                        run.exit_code,
-                        run.missing_outputs.len()
-                    ),
-                    ..Default::default()
-                };
-                for path in outputs {
-                    outcome.evidence.artifacts.push(crate::domain::Artifact {
-                        id: crate::domain::ArtifactId::new(),
-                        task_id: id,
-                        kind: "script_output".into(),
-                        reference: path.clone(),
-                        attempt: 0,
-                    });
-                }
-                outcome.evidence.checks.push(crate::domain::CheckResult {
-                    check_id: "script".into(),
-                    phase: crate::domain::CheckPhase::After,
-                    passed: run.passed,
-                    exit_code: run.exit_code,
-                    output_ref: Some(run.output.clone()),
-                    attempt: 0,
-                    source: crate::domain::CheckSource::Engine,
-                });
-                tx.send((id, exec_id, Ok((outcome, Vec::new())), mailbox))
-                    .map_err(|_| EngineError::Store("无法回传脚本执行结果".into()))?;
+                let mut sink_events = Vec::new();
+                let poller = self.spawn_cancellation_poller(cancel.clone());
+                let thread = std::thread::Builder::new()
+                    .name(format!("a7-script-{id}"))
+                    .spawn(move || {
+                        if cancel.is_cancelled() {
+                            let _ = tx.send((id, exec_id, Err("脚本已取消".into()), mailbox));
+                            return;
+                        }
+                        let run = crate::runner::run_script_cancellable(
+                            &body,
+                            timeout_secs,
+                            &outputs,
+                            &ws,
+                            Some(&cancel),
+                        );
+                        drop(poller);
+                        sink_events.push((
+                            id,
+                            crate::runtime::ProcessEvent::new(
+                                0,
+                                crate::runtime::Activity::RunningCommand,
+                                format!(
+                                    "脚本: {} · {}",
+                                    title,
+                                    if run.passed { "通过" } else { "失败" }
+                                ),
+                            ),
+                        ));
+                        let outcome = Self::script_outcome(
+                            &task,
+                            id,
+                            &run,
+                            &outputs,
+                            &rerun,
+                            format!("脚本执行完成（exit={:?}）", run.exit_code),
+                        );
+                        let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox));
+                    })
+                    .map_err(|e| EngineError::Store(format!("无法创建脚本线程: {e}")))?;
+                threads.push((id, thread));
                 continue;
             }
             let exec = factory.create();
+            let supports_cancel = exec.supports_cancel();
             let mailbox_session = self
                 .mailbox
                 .register(self.run_id, id, exec.supports_mailbox());
-            let cancel = crate::executor::CancelToken::new();
-            cancels.insert(id, cancel.clone());
-            std::thread::Builder::new()
+            let cancel = cancels.get(&id).cloned().expect("registered above");
+            let poller = if supports_cancel && !cancel.is_cancelled() {
+                self.spawn_cancellation_poller(cancel.clone())
+            } else {
+                None
+            };
+            let thread = std::thread::Builder::new()
                 .name(format!("a7-task-{id}"))
                 .spawn(move || {
                     // 等待一个空闲槽位。
@@ -536,8 +790,10 @@ impl<'a> Engine<'a> {
                         *p += 1;
                     }
                     let _ = tx.send((id, exec_id, payload, mailbox));
+                    drop(poller);
                 })
                 .map_err(|e| EngineError::Store(format!("无法创建执行线程: {e}")))?;
+            threads.push((id, thread));
         }
         drop(tx);
 
@@ -552,6 +808,7 @@ impl<'a> Engine<'a> {
             report.started.iter().copied().collect();
         let mut results: std::collections::BTreeMap<TaskId, _> = std::collections::BTreeMap::new();
         let mut rework_upstream: Option<TaskId> = None;
+        let mut deadline_exceeded = false;
 
         // 用非阻塞轮询，而不是 `for .. in rx`：
         // `for` 会在所有发送端 drop 前一直等，而慢任务持有着 tx，
@@ -561,6 +818,12 @@ impl<'a> Engine<'a> {
             let next = match rx.recv_timeout(std::time::Duration::from_millis(20)) {
                 Ok(v) => v,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+                        for token in cancels.values() {
+                            token.cancel();
+                        }
+                        break 'stream;
+                    }
                     // 已经决定返工：不必等剩余任务。
                     if rework_upstream.is_some() {
                         break 'stream;
@@ -568,11 +831,21 @@ impl<'a> Engine<'a> {
                     if pending.is_empty() {
                         break 'stream;
                     }
+                    if (self.clock)() > deadline {
+                        deadline_exceeded = true;
+                        break 'stream;
+                    }
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'stream,
             };
             let (id, exec_id, payload, mailbox) = next;
+            if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+                for token in cancels.values() {
+                    token.cancel();
+                }
+                break 'stream;
+            }
             // 若已经决定返工，剩余结果一律丢弃（由栅栏兜底），
             // 且不再等待剩余任务——否则又退化成"等全部跑完"。
             if rework_upstream.is_some() {
@@ -581,6 +854,7 @@ impl<'a> Engine<'a> {
             }
             results.insert(id, (exec_id, payload, mailbox));
             if (self.clock)() > deadline {
+                deadline_exceeded = true;
                 break 'stream;
             }
 
@@ -608,15 +882,20 @@ impl<'a> Engine<'a> {
 
                 match payload {
                     Ok((outcome, events)) => {
+                        let reproduction_links = links_by_task.remove(&task.id).unwrap_or_default();
                         let mut merged = self.store.evidence(self.run_id, task.id)?;
-                        if matches!(task.kind, crate::plan::TaskKind::Script { .. }) {
-                            merged.merge_engine_at(&outcome.evidence, exec_id);
-                        } else {
-                            merged.merge_agent_at(&outcome.evidence, exec_id);
-                        }
+                        self.merge_reproduction_links_into(&mut merged, &reproduction_links)?;
                         // 引擎自己跑声明过的检查（M2）。
+                        self.sync_cancellation(&cancels[&task.id]);
+                        let _check_poller =
+                            self.spawn_cancellation_poller(cancels[&task.id].clone());
                         let mut engine_evidence = crate::domain::AgentEvidence::default();
-                        for run in self.run_task_checks(&task, &exec_id)? {
+                        for run in self.run_task_checks(
+                            &task,
+                            &exec_id,
+                            &reproduction_links,
+                            &cancels[&task.id],
+                        )? {
                             sink.on_event(
                                 task.id,
                                 &crate::runtime::ProcessEvent::new(
@@ -635,8 +914,37 @@ impl<'a> Engine<'a> {
                             );
                             engine_evidence.checks.push(run.result);
                         }
-                        merged.merge_engine_at(&engine_evidence, exec_id);
-                        let evidence = merged.agent_view();
+                        // 检查期间 Run 可能被取消：被 kill 的检查会被记为失败，
+                        // 不能再据此判门禁、更不能触发返工级联重置已终态的任务。
+                        if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+                            for token in cancels.values() {
+                                token.cancel();
+                            }
+                            break 'stream;
+                        }
+                        let empty = crate::domain::AgentEvidence::default();
+                        let mut engine_increment = engine_evidence;
+                        let is_script = matches!(task.kind, crate::plan::TaskKind::Script { .. });
+                        if is_script {
+                            engine_increment
+                                .artifacts
+                                .extend(outcome.evidence.artifacts.iter().cloned());
+                            engine_increment
+                                .checks
+                                .extend(outcome.evidence.checks.iter().cloned());
+                            engine_increment
+                                .reviews
+                                .extend(outcome.evidence.reviews.iter().cloned());
+                            merged.merge_engine_at(&engine_increment, exec_id);
+                        } else {
+                            merged.merge_agent_at(&outcome.evidence, exec_id);
+                            merged.merge_engine_at(&engine_increment, exec_id);
+                        }
+                        let (agent_increment, engine_increment) = if is_script {
+                            (&empty, &engine_increment)
+                        } else {
+                            (&outcome.evidence, &engine_increment)
+                        };
 
                         for (_tid, ev) in &events {
                             sink.on_event(task.id, ev);
@@ -665,11 +973,12 @@ impl<'a> Engine<'a> {
 
                         match gate::evaluate(&task.gates, &merged, exec_id) {
                             Ok(()) => {
-                                if self.commit_task_with_source(
+                                if self.commit_task_parts(
                                     &exec_id,
                                     TaskState::Succeeded,
-                                    &evidence,
-                                    evidence_source(&evidence),
+                                    agent_increment,
+                                    engine_increment,
+                                    &reproduction_links,
                                     "门禁通过",
                                     &mut report,
                                 )? {
@@ -680,11 +989,12 @@ impl<'a> Engine<'a> {
                             Err(failures) => {
                                 let only_human = failures.len() == 1 && failures[0].gate == "human";
                                 if only_human {
-                                    self.commit_task_with_source(
+                                    self.commit_task_parts(
                                         &exec_id,
                                         TaskState::AwaitingInput,
-                                        &evidence,
-                                        evidence_source(&evidence),
+                                        agent_increment,
+                                        engine_increment,
+                                        &reproduction_links,
                                         "等待用户确认",
                                         &mut report,
                                     )?;
@@ -700,11 +1010,12 @@ impl<'a> Engine<'a> {
                                     // 有 reject_to：打回上游（M6）。
                                     if let Some(upstream) = task.reject_to {
                                         rework_upstream = Some(upstream);
-                                        self.commit_task_with_source(
+                                        self.commit_task_parts(
                                             &exec_id,
                                             TaskState::Failed,
-                                            &evidence,
-                                            evidence_source(&evidence),
+                                            agent_increment,
+                                            engine_increment,
+                                            &reproduction_links,
                                             &reason,
                                             &mut report,
                                         )?;
@@ -737,14 +1048,17 @@ impl<'a> Engine<'a> {
                                             (self.clock)(),
                                         )?;
                                         report.failed.push((task.id, reason));
-                                        continue;
+                                        // 返工已决定：立即停止处理本轮剩余结果。
+                                        // 继续按（已过期的）顺序处理会撞上提交栅栏。
+                                        break 'stream;
                                     }
 
-                                    self.commit_task_with_source(
+                                    self.commit_task_parts(
                                         &exec_id,
                                         TaskState::Failed,
-                                        &evidence,
-                                        evidence_source(&evidence),
+                                        agent_increment,
+                                        engine_increment,
+                                        &reproduction_links,
                                         &reason,
                                         &mut report,
                                     )?;
@@ -755,10 +1069,13 @@ impl<'a> Engine<'a> {
                         }
                     }
                     Err(e) => {
-                        if !self.commit_task(
+                        let reproduction_links = links_by_task.remove(&task.id).unwrap_or_default();
+                        if !self.commit_task_parts(
                             &exec_id,
                             TaskState::Failed,
                             &crate::domain::AgentEvidence::default(),
+                            &crate::domain::AgentEvidence::default(),
+                            &reproduction_links,
                             &e,
                             &mut report,
                         )? {
@@ -771,20 +1088,96 @@ impl<'a> Engine<'a> {
             }
         }
 
-        let unfinished: Vec<(TaskId, crate::domain::ExecutionId)> = results
+        // 截止或返工时先取消所有未完成任务，再等执行线程真正退出。
+        // 不能把“数据库里已失败”当成“执行已经停止”。
+        if rework_upstream.is_some() || deadline_exceeded {
+            for id in &pending {
+                if let Some(token) = cancels.get(id) {
+                    token.cancel();
+                }
+            }
+        }
+        let spawned = threads.len();
+        let (done_tx, done_rx) = mpsc::channel();
+        for (id, thread) in threads.drain(..) {
+            let done_tx = done_tx.clone();
+            std::thread::spawn(move || {
+                let result = thread.join();
+                let _ = done_tx.send((id, result.is_ok()));
+            });
+        }
+        drop(done_tx);
+        let reap_deadline = std::time::Instant::now() + WORKER_REAP_WINDOW;
+        let mut reaped = std::collections::BTreeSet::new();
+        while reaped.len() < spawned {
+            let remaining = reap_deadline.saturating_duration_since(std::time::Instant::now());
+            match done_rx.recv_timeout(remaining) {
+                Ok((id, joined)) => {
+                    if joined {
+                        reaped.insert(id);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        for id in pending.iter().copied().filter(|id| !reaped.contains(id)) {
+            self.store.append_event(
+                self.run_id,
+                Some(id),
+                "core",
+                "worker.abandoned",
+                serde_json::json!({
+                    "reason": "执行器未在有界回收窗口内退出；worker 已隔离，迟到结果永不提交",
+                }),
+                (self.clock)(),
+            )?;
+        }
+        // Run 已取消：未完成的任务不是失败，只是作废；不提交 Failed。
+        if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+            pending.clear();
+            results.clear();
+        }
+
+        // 返工（含预算耗尽）：被连带取消的在途兄弟任务没有失败，只是作废。
+        // 把它们放回 Pending，下一轮按计划顺序重新派发；清空 pending/results，
+        // 避免它们在下方被提交为 Failed。
+        if rework_upstream.is_some() {
+            self.store.reset_tasks_for_redispatch(
+                self.run_id,
+                &pending.iter().copied().collect::<Vec<_>>(),
+                "并行返工时被连带取消，重新排队",
+                (self.clock)(),
+            )?;
+            pending.clear();
+            results.clear();
+        }
+
+        let mut unfinished: Vec<(TaskId, crate::domain::ExecutionId)> = results
             .into_iter()
             .filter(|(id, _)| pending.contains(id))
             .map(|(id, (exec_id, _, _))| (id, exec_id))
             .collect();
+        if deadline_exceeded {
+            for id in &pending {
+                if let Some(exec_id) = executions.get(id).copied() {
+                    if !unfinished.iter().any(|(task_id, _)| task_id == id) {
+                        unfinished.push((*id, exec_id));
+                    }
+                }
+            }
+        }
         for (id, exec_id) in unfinished {
             if !pending.contains(&id) {
                 continue;
             }
             let reason = "并行执行超过 600 秒，未返回结果".to_string();
-            if self.commit_task(
+            let reproduction_links = links_by_task.remove(&id).unwrap_or_default();
+            if self.commit_task_parts(
                 &exec_id,
                 TaskState::Failed,
                 &crate::domain::AgentEvidence::default(),
+                &crate::domain::AgentEvidence::default(),
+                &reproduction_links,
                 &reason,
                 &mut report,
             )? {
@@ -806,8 +1199,7 @@ impl<'a> Engine<'a> {
         }
 
         // 事件回放给 sink，顺序与落盘一致。
-        self.update_run_state(&mut report)?;
-        Ok(report)
+        self.finish_step(report)
     }
 
     pub fn step_with_sink(
@@ -834,6 +1226,10 @@ impl<'a> Engine<'a> {
             self.update_run_state(&mut report)?;
             return Ok(report);
         }
+        if current == RunState::Paused {
+            report.run_state = current;
+            return Ok(report);
+        }
         if current.is_terminal() {
             report.run_state = current;
             return Ok(report);
@@ -855,6 +1251,10 @@ impl<'a> Engine<'a> {
         let ready = scheduler::ready_tasks(&self.plan, &input);
 
         for id in ready {
+            // 上一轮迭代期间 Run 可能已被取消：不能再把任务迁到 Ready/Running。
+            if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+                break;
+            }
             let task = self
                 .plan
                 .task(id)
@@ -862,14 +1262,32 @@ impl<'a> Engine<'a> {
                 .clone();
 
             self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
+            let exec_id = self.begin_execution(id)?;
+            let cancel = crate::executor::CancelToken::new();
+            self.sync_cancellation(&cancel);
+            #[cfg(test)]
+            self.pause_before_registration();
+            let _registration = self.cancels.register(self.run_id, id, cancel.clone());
+            // 控制面可能在“首次读取取消状态”与“注册 token”之间取消：注册后
+            // 再同步一次，保证这个窗口里的取消意图不会丢失。
+            self.sync_cancellation(&cancel);
+            if cancel.is_cancelled() {
+                // 控制面已取消：任务已被置为 Cancelled，不能再生效 Running 迁移。
+                break;
+            }
             self.transition_task(id, TaskState::Running, "派发", &mut report)?;
+            #[cfg(test)]
+            self.pause_after_registration();
             report.started.push(id);
 
             // 派发时分配执行代（M1）：后续提交必须携带它。
-            let exec_id = self.store.begin_execution(self.run_id, id)?;
             self.freeze_review_subject(&task)?;
+            let reproduction_links = self.link_reproduction(&task)?;
             let (mailbox, mut upstream) = self.mailbox_prefix(id)?;
             upstream.extend(self.upstream_inputs(&task)?);
+            // 取消轮询器覆盖整个可取消区间：执行 + 引擎检查。
+            // 与 `registration` 一样保留到本次循环迭代结束。
+            let _poller = self.spawn_cancellation_poller(cancel.clone());
 
             // Script 节点：引擎直接执行，**不经过 Executor**（M7）。
             let outcome = if let crate::plan::TaskKind::Script {
@@ -885,7 +1303,13 @@ impl<'a> Engine<'a> {
                         task.title
                     )));
                 };
-                let run = crate::runner::run_script(body, *timeout_secs, outputs, ws);
+                let run = crate::runner::run_script_cancellable(
+                    body,
+                    *timeout_secs,
+                    outputs,
+                    ws,
+                    Some(&cancel),
+                );
                 sink.on_event(
                     id,
                     &crate::runtime::ProcessEvent::new(
@@ -898,48 +1322,37 @@ impl<'a> Engine<'a> {
                         ),
                     ),
                 );
-                let mut o = crate::executor::TaskOutcome {
-                    self_report: format!(
+                let rerun = Self::rerun_check_ids(&task, &reproduction_links);
+                Ok(Self::script_outcome(
+                    &task,
+                    id,
+                    &run,
+                    outputs,
+                    &rerun,
+                    format!(
                         "脚本执行完成（exit={:?}，缺失产出 {} 项）",
                         run.exit_code,
                         run.missing_outputs.len()
                     ),
-                    ..Default::default()
-                };
-                for path in outputs {
-                    o.evidence.artifacts.push(crate::domain::Artifact {
-                        id: crate::domain::ArtifactId::new(),
-                        task_id: id,
-                        kind: "script_output".into(),
-                        reference: path.clone(),
-                        attempt: 0,
-                    });
-                }
-                o.evidence.checks.push(crate::domain::CheckResult {
-                    check_id: "script".into(),
-                    phase: crate::domain::CheckPhase::After,
-                    passed: run.passed,
-                    exit_code: run.exit_code,
-                    output_ref: Some(run.output.clone()),
-                    attempt: 0,
-                    source: crate::domain::CheckSource::Engine,
-                });
-                Ok(o)
+                ))
             } else {
-                let cancel = crate::executor::CancelToken::new();
                 let mailbox_session =
                     self.mailbox
                         .register(self.run_id, id, exec.supports_mailbox());
                 exec.execute_full(&task, &upstream, sink, &cancel, mailbox_session.receiver())
             };
+            // `registration` 与 `_poller` 在此仍存活，覆盖下面的引擎检查；
+            // 本次循环迭代结束时自然 drop。
             self.record_prefix_delivery(id, &mailbox)?;
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
-                    if !self.commit_task(
+                    if !self.commit_task_parts(
                         &exec_id,
                         TaskState::Failed,
                         &crate::domain::AgentEvidence::default(),
+                        &crate::domain::AgentEvidence::default(),
+                        &reproduction_links,
                         &e.to_string(),
                         &mut report,
                     )? {
@@ -951,10 +1364,19 @@ impl<'a> Engine<'a> {
                 }
             };
 
+            // 执行已返回但 Run 已取消：不再执行检查与提交（finish_step 会返回 Cancelled）。
+            if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+                continue;
+            }
+
             // 引擎自己跑一遍任务声明的检查（P0-2）：这是 `EngineOnly` 门禁
             // 唯一认可的来源，Agent 自报的检查不参与判定。
             let mut engine_evidence = crate::domain::AgentEvidence::default();
-            let check_runs = self.run_task_checks(&task, &exec_id)?;
+            let check_runs = self.run_task_checks(&task, &exec_id, &reproduction_links, &cancel)?;
+            // 检查期间 Run 可能被取消：不再合并证据与提交。
+            if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+                continue;
+            }
             for run in check_runs {
                 sink.on_event(
                     id,
@@ -980,13 +1402,30 @@ impl<'a> Engine<'a> {
             // Script 节点由引擎执行，它的检查是 **Engine** 来源，必须用
             // `merge_engine_at` 合并，否则会被降级成 Agent 而被 EngineOnly 门禁拒绝。
             let mut merged = self.store.evidence(self.run_id, id)?;
-            if matches!(task.kind, crate::plan::TaskKind::Script { .. }) {
-                merged.merge_engine_at(&outcome.evidence, exec_id);
+            self.merge_reproduction_links_into(&mut merged, &reproduction_links)?;
+            let empty = crate::domain::AgentEvidence::default();
+            let mut engine_increment = engine_evidence;
+            let is_script = matches!(task.kind, crate::plan::TaskKind::Script { .. });
+            if is_script {
+                engine_increment
+                    .artifacts
+                    .extend(outcome.evidence.artifacts.iter().cloned());
+                engine_increment
+                    .checks
+                    .extend(outcome.evidence.checks.iter().cloned());
+                engine_increment
+                    .reviews
+                    .extend(outcome.evidence.reviews.iter().cloned());
+                merged.merge_engine_at(&engine_increment, exec_id);
             } else {
                 merged.merge_agent_at(&outcome.evidence, exec_id);
+                merged.merge_engine_at(&engine_increment, exec_id);
             }
-            merged.merge_engine_at(&engine_evidence, exec_id);
-            let evidence = merged.agent_view();
+            let (agent_increment, engine_increment) = if is_script {
+                (&empty, &engine_increment)
+            } else {
+                (&outcome.evidence, &engine_increment)
+            };
 
             for ev in &outcome.process_events {
                 self.store.append_event(
@@ -1014,11 +1453,12 @@ impl<'a> Engine<'a> {
 
             match gate::evaluate(&task.gates, &merged, exec_id) {
                 Ok(()) => {
-                    if self.commit_task_with_source(
+                    if self.commit_task_parts(
                         &exec_id,
                         TaskState::Succeeded,
-                        &evidence,
-                        evidence_source(&evidence),
+                        agent_increment,
+                        engine_increment,
+                        &reproduction_links,
                         "门禁通过",
                         &mut report,
                     )? {
@@ -1032,11 +1472,12 @@ impl<'a> Engine<'a> {
 
                     if only_human {
                         // 人工门禁不是失败：任务停在等待，由 `approve` 放行。
-                        self.commit_task_with_source(
+                        self.commit_task_parts(
                             &exec_id,
                             TaskState::AwaitingInput,
-                            &evidence,
-                            evidence_source(&evidence),
+                            agent_increment,
+                            engine_increment,
+                            &reproduction_links,
                             "等待用户确认",
                             &mut report,
                         )?;
@@ -1051,11 +1492,12 @@ impl<'a> Engine<'a> {
 
                         // 有 reject_to：打回上游（M6）。
                         if let Some(up) = task.reject_to {
-                            self.commit_task_with_source(
+                            self.commit_task_parts(
                                 &exec_id,
                                 TaskState::Failed,
-                                &evidence,
-                                evidence_source(&evidence),
+                                agent_increment,
+                                engine_increment,
+                                &reproduction_links,
                                 &reason,
                                 &mut report,
                             )?;
@@ -1080,11 +1522,12 @@ impl<'a> Engine<'a> {
                             continue;
                         }
 
-                        self.commit_task_with_source(
+                        self.commit_task_parts(
                             &exec_id,
                             TaskState::Failed,
-                            &evidence,
-                            evidence_source(&evidence),
+                            agent_increment,
+                            engine_increment,
+                            &reproduction_links,
                             &reason,
                             &mut report,
                         )?;
@@ -1096,8 +1539,7 @@ impl<'a> Engine<'a> {
         }
 
         // 3. 收尾：全部结束则进入 Reviewing / Failed。
-        self.update_run_state(&mut report)?;
-        Ok(report)
+        self.finish_step(report)
     }
 
     /// 显式批准计划：Draft/Planning -> AwaitingApproval -> Ready。
@@ -1162,6 +1604,8 @@ impl<'a> Engine<'a> {
                 "Run 已结束（{current:?}），无法取消"
             )));
         }
+
+        self.cancels.cancel_run(self.run_id);
 
         // 先收任务，再收 Run：顺序保证收敛后不存在"Run 已取消但任务还在跑"。
         let states = self.store.task_states(self.run_id)?;
@@ -1547,9 +1991,8 @@ impl<'a> Engine<'a> {
             .unwrap_or(RunState::Draft);
         match state {
             RunState::Ready => self.set_run_state(RunState::Running, report)?,
-            RunState::Blocked | RunState::Paused => {
-                self.set_run_state(RunState::Running, report)?
-            }
+            RunState::Blocked => self.set_run_state(RunState::Running, report)?,
+            RunState::Paused => report.run_state = RunState::Paused,
             RunState::Running | RunState::Pausing | RunState::Reviewing => {}
             s if s.is_terminal() => report.run_state = s,
             other => {
@@ -1634,6 +2077,16 @@ impl<'a> Engine<'a> {
         reason: &str,
         _report: &mut StepReport,
     ) -> Result<bool, EngineError> {
+        if let Some(lease) = &self.lease {
+            let current = self.store.lease(self.run_id)?;
+            if current.as_ref().is_none_or(|current| {
+                current.owner != lease.owner || current.generation != lease.generation
+            }) {
+                return Err(EngineError::LeaseHeld(
+                    current.map_or_else(|| "无人持有".into(), |lease| lease.owner),
+                ));
+            }
+        }
         let current = self
             .store
             .task_state(self.run_id, exec.task_id)?
@@ -1684,6 +2137,73 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// 提交本次执行的增量证据。链接基线在同一事务内按原始 attempt 合并。
+    #[allow(clippy::too_many_arguments)]
+    fn commit_task_parts(
+        &mut self,
+        exec: &crate::domain::ExecutionId,
+        next: TaskState,
+        agent_evidence: &crate::domain::AgentEvidence,
+        engine_evidence: &crate::domain::AgentEvidence,
+        reproduction_links: &[crate::domain::ReproductionLink],
+        reason: &str,
+        _report: &mut StepReport,
+    ) -> Result<bool, EngineError> {
+        if let Some(lease) = &self.lease {
+            let current = self.store.lease(self.run_id)?;
+            if current.as_ref().is_none_or(|current| {
+                current.owner != lease.owner || current.generation != lease.generation
+            }) {
+                return Err(EngineError::LeaseHeld(
+                    current.map_or_else(|| "无人持有".into(), |lease| lease.owner),
+                ));
+            }
+        }
+        let current = self
+            .store
+            .task_state(self.run_id, exec.task_id)?
+            .unwrap_or(TaskState::Pending);
+        if current == next {
+            return Ok(true);
+        }
+        if !current.can_transition_to(next) {
+            if current.is_terminal() {
+                eprintln!(
+                    "执行结果落在终态 {current:?} 上，已丢弃（task={}）",
+                    exec.task_id
+                );
+                return Ok(false);
+            }
+            return Err(EngineError::Store(format!(
+                "非法状态迁移 {}: {current:?} -> {next:?}",
+                exec.task_id
+            )));
+        }
+        let outcome = self.store.commit_execution_parts(
+            exec,
+            next,
+            agent_evidence,
+            engine_evidence,
+            reproduction_links,
+            "core",
+            "task.state_changed",
+            serde_json::json!({
+                "from": current,
+                "to": next,
+                "reason": reason,
+                "attempt": exec.attempt,
+            }),
+            (self.clock)(),
+        )?;
+        match outcome {
+            crate::domain::CommitOutcome::Committed => Ok(true),
+            crate::domain::CommitOutcome::Rejected { reason } => {
+                eprintln!("执行结果被栅栏拒绝: {reason}");
+                Ok(false)
+            }
+        }
+    }
+
     fn freeze_review_subject(&mut self, task: &crate::plan::TaskSpec) -> Result<(), EngineError> {
         let Some(subject) = task.review_of else {
             return Ok(());
@@ -1700,6 +2220,110 @@ impl<'a> Engine<'a> {
             attempt: runtime.attempt,
         });
         self.store.save_evidence(self.run_id, task.id, &evidence)?;
+        Ok(())
+    }
+
+    fn begin_execution(
+        &mut self,
+        task_id: TaskId,
+    ) -> Result<crate::domain::ExecutionId, EngineError> {
+        let expected = self
+            .lease
+            .as_ref()
+            .map(|lease| (lease.owner.as_str(), lease.generation));
+        Ok(self
+            .store
+            .begin_execution_for(self.run_id, task_id, expected)?)
+    }
+
+    fn link_reproduction(
+        &self,
+        task: &crate::plan::TaskSpec,
+    ) -> Result<Vec<crate::domain::ReproductionLink>, EngineError> {
+        let mut links = Vec::new();
+        let mut requested = std::collections::BTreeMap::new();
+        for gate in &task.gates {
+            if let crate::plan::Gate::ReproductionChanged { check_id } = gate {
+                requested.insert(check_id.as_str(), task.reproduction_source);
+            }
+        }
+        if let Some(source) = task.reproduction_source {
+            if let Some(check_id) = self
+                .plan
+                .task(source)
+                .and_then(|task| task.reproduction_baseline.as_deref())
+            {
+                requested.insert(check_id, Some(source));
+            }
+        }
+        for (check_id, required_source) in requested {
+            // 只从显式声明同一 check_id 的复现任务取基线，不能从修复任务里
+            // “任意失败检查”凑数。
+            for dependency in &task.depends_on {
+                let Some(source) = self.plan.task(*dependency) else {
+                    continue;
+                };
+                if source.reproduction_baseline.as_deref() != Some(check_id)
+                    || required_source.is_some_and(|required| required != *dependency)
+                {
+                    continue;
+                }
+                let evidence = self.store.evidence(self.run_id, *dependency)?;
+                let Some(before) = evidence.checks.iter().rev().find(|check| {
+                    check.task_id == Some(*dependency)
+                        && check.check_id == *check_id
+                        && check.phase == crate::domain::CheckPhase::Before
+                        && !check.passed
+                }) else {
+                    continue;
+                };
+                let link = crate::domain::ReproductionLink {
+                    task_id: *dependency,
+                    attempt: before.attempt,
+                    check_id: before.check_id.clone(),
+                    command: before
+                        .reproduction_command
+                        .clone()
+                        .filter(|command| !command.trim().is_empty())
+                        .ok_or_else(|| {
+                            EngineError::Store(format!(
+                                "复现基线 {} 缺少原始失败命令",
+                                before.check_id
+                            ))
+                        })?,
+                };
+                if !links
+                    .iter()
+                    .any(|existing: &crate::domain::ReproductionLink| {
+                        existing.task_id == link.task_id
+                            && existing.attempt == link.attempt
+                            && existing.check_id == link.check_id
+                    })
+                {
+                    links.push(link);
+                }
+            }
+        }
+        Ok(links)
+    }
+
+    fn merge_reproduction_links_into(
+        &self,
+        target: &mut crate::domain::TaskEvidence,
+        links: &[crate::domain::ReproductionLink],
+    ) -> Result<(), EngineError> {
+        for link in links {
+            let source = self.store.evidence(self.run_id, link.task_id)?;
+            if let Some(check) = source.checks.iter().rev().find(|check| {
+                check.task_id == Some(link.task_id)
+                    && check.attempt == link.attempt
+                    && check.check_id == link.check_id
+                    && check.phase == crate::domain::CheckPhase::Before
+                    && !check.passed
+            }) {
+                target.merge_reproduction_link(link, check);
+            }
+        }
         Ok(())
     }
 
@@ -1791,39 +2415,36 @@ impl<'a> Engine<'a> {
             .store
             .run_state(self.run_id)?
             .unwrap_or(RunState::Draft);
+        // 控制面可能刚刚把 Run 写成终态（典型是 Cancelled）：终态不会被
+        // 引擎的收尾迁移覆盖，直接采纳并停止。
+        if current.is_terminal() && current != next {
+            report.run_state = current;
+            return Ok(());
+        }
         if current != next && !current.can_transition_to(next) {
             return Err(EngineError::Store(format!(
                 "非法 Run 状态迁移: {current:?} -> {next:?}"
             )));
         }
-        let event = self.store.transition_run_atomic(
+        let event = match self.store.transition_run_atomic(
             self.run_id,
             next,
             "core",
             "run.state_changed",
             serde_json::json!({ "from": current, "to": next }),
             (self.clock)(),
-        )?;
+        ) {
+            Ok(event) => event,
+            // 读状态与写事务之间被控制面取消：终态优先，不覆盖也不报错。
+            Err(crate::store::StoreError::RunConflict(state)) if state.is_terminal() => {
+                report.run_state = state;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
         report.events.push(event);
         report.run_state = next;
         Ok(())
-    }
-}
-
-/// 依据证据内容决定提交来源。
-///
-/// 只要本次执行里有**引擎自己产出**的检查（Script 节点、CheckSpec），
-/// 就按 `Engine` 来源提交——`merge_agent_at_with_source` 会保留这些 Engine 项，
-/// 并把它带来的其余检查降级为 Agent（防止 Agent 借道伪造）。
-fn evidence_source(evidence: &crate::domain::AgentEvidence) -> crate::domain::CheckSource {
-    if evidence
-        .checks
-        .iter()
-        .any(|c| c.source == crate::domain::CheckSource::Engine)
-    {
-        crate::domain::CheckSource::Engine
-    } else {
-        crate::domain::CheckSource::Agent
     }
 }
 
@@ -1832,6 +2453,25 @@ pub fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+struct DispatchBarrier {
+    registered: std::sync::Mutex<bool>,
+    released: std::sync::atomic::AtomicBool,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl DispatchBarrier {
+    fn pause(&self) {
+        let mut registered = self.registered.lock().unwrap();
+        *registered = true;
+        self.changed.notify_all();
+        while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            registered = self.changed.wait(registered).unwrap();
+        }
+    }
 }
 
 /// 便捷函数：一直推进到结束或等待人工确认。
@@ -1853,7 +2493,34 @@ pub fn drive_with_sink(
     let mut reports = Vec::new();
     for _ in 0..max_rounds {
         let report = engine.step_with_sink(exec, sink)?;
-        let done = report.run_state.is_terminal() || !report.awaiting_human.is_empty();
+        let done = report.run_state.is_terminal()
+            || report.run_state == RunState::Paused
+            || !report.awaiting_human.is_empty();
+        reports.push(report);
+        if done {
+            break;
+        }
+    }
+    Ok(reports)
+}
+
+/// 并行版 [`drive_with_sink`]：循环调用 [`Engine::step_parallel`] 直到 Run 终态、
+/// Paused 或等待人工确认；终止条件与串行版完全相同。
+///
+/// 单次 `step_parallel` 只推进一个波次，多波次计划必须循环才能到达终态。
+pub fn drive_parallel_with_sink(
+    engine: &mut Engine<'_>,
+    factory: &(dyn crate::executor::ExecutorFactory + Sync),
+    sink: &mut dyn crate::runtime::ProcessSink,
+    max_threads: usize,
+    max_rounds: usize,
+) -> Result<Vec<StepReport>, EngineError> {
+    let mut reports = Vec::new();
+    for _ in 0..max_rounds {
+        let report = engine.step_parallel(factory, sink, max_threads)?;
+        let done = report.run_state.is_terminal()
+            || report.run_state == RunState::Paused
+            || !report.awaiting_human.is_empty();
         reports.push(report);
         if done {
             break;
@@ -2073,6 +2740,52 @@ mod tests {
     }
 
     #[test]
+    fn drive_parallel_with_sink_runs_multi_wave_plan_to_completion() {
+        // 三波次：root → (a, b) → join
+        let root = TaskSpec::new("root", "dev", Access::Read);
+        let a = TaskSpec::new("a", "dev", Access::Read).depends_on(root.id);
+        let b = TaskSpec::new("b", "dev", Access::Read).depends_on(root.id);
+        let join = TaskSpec::new("join", "dev", Access::Read)
+            .depends_on(a.id)
+            .depends_on(b.id);
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![root, a, b, join],
+            max_parallel: 2,
+        };
+        plan.validate().unwrap();
+        let (mut store, run) = store_with(&plan);
+        let factory =
+            crate::executor::ScriptedFactory::new(crate::executor::TaskOutcome::default());
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.approve_plan().unwrap();
+        let reports =
+            drive_parallel_with_sink(&mut engine, &factory, &mut crate::runtime::NoopSink, 2, 32)
+                .unwrap();
+        assert!(
+            reports.len() >= 3,
+            "多波次计划应经多轮 step 才能完成，实际 {} 轮：{reports:?}",
+            reports.len()
+        );
+        assert_eq!(
+            reports.last().unwrap().run_state,
+            RunState::Reviewing,
+            "drive_parallel_with_sink 必须推进到终态（Reviewing 为执行完成态）"
+        );
+        assert!(
+            engine
+                .store_mut()
+                .task_states(run)
+                .unwrap()
+                .iter()
+                .all(|(_, state)| *state == TaskState::Succeeded),
+            "全部任务应成功"
+        );
+    }
+
+    #[test]
     fn pausing_waits_for_running_task_without_dispatching_downstream() {
         let a = TaskSpec::new("a", "dev", Access::Read);
         let b = TaskSpec::new("b", "dev", Access::Read).depends_on(a.id);
@@ -2103,6 +2816,10 @@ mod tests {
         let report = engine.step(&mut exec).unwrap();
         assert!(report.started.is_empty());
         assert_eq!(report.run_state, RunState::Paused);
+        let report = engine.step(&mut exec).unwrap();
+        assert!(report.started.is_empty());
+        assert_eq!(report.run_state, RunState::Paused);
+        assert_eq!(engine.run_state().unwrap(), Some(RunState::Paused));
 
         engine.resume().unwrap();
         assert_eq!(engine.run_state().unwrap(), Some(RunState::Running));
@@ -2264,11 +2981,10 @@ mod tests {
         let mut exec = ScriptedExecutor::new()
             .with(
                 "复现问题",
-                outcome().check("repro", CheckPhase::Before, false).check(
-                    "repro",
-                    CheckPhase::After,
-                    true,
-                ),
+                outcome()
+                    .check("repro", CheckPhase::Before, false)
+                    .reproduction_command("repro", "true")
+                    .check("repro", CheckPhase::After, true),
             )
             .with("定位根因", outcome().artifact("root_cause"))
             .with(
@@ -2294,7 +3010,13 @@ mod tests {
             .unwrap()
             .with_workspace(ws.path());
         engine.approve_plan().unwrap();
-        let reports = drive(&mut engine, &mut exec, 10).unwrap();
+        let mut reports = drive(&mut engine, &mut exec, 10).unwrap();
+        assert_eq!(
+            reports.last().unwrap().awaiting_human,
+            vec![tasks["独立审查"]]
+        );
+        engine.approve(tasks["独立审查"]).unwrap();
+        reports.extend(drive(&mut engine, &mut exec, 10).unwrap());
         let last = reports.last().unwrap();
         assert_eq!(last.run_state, RunState::Blocked, "应停在人工验收");
         assert_eq!(last.awaiting_human, vec![tasks["用户验收"]]);
@@ -2389,6 +3111,1145 @@ mod tests {
             .err()
             .expect("cycle must be rejected");
         assert!(matches!(err, EngineError::InvalidPlan(_)));
+    }
+
+    // ---- 复现用例（只复现，不修复）；测试名统一以 repro_ 开头 ----
+    //
+    // 这些是回归用例：钉住已修复的缺陷，断言的是**正确行为**；修复前它们会失败。
+    // 驻留 helper 一律 `sleep 6` 自行退出，避免缺陷把测试卡死。
+
+    /// 构造一个“复现 → 修复 → Script 复验”的计划，复现命令永远失败。
+    fn repro_r1_plan() -> (Plan, TaskId, TaskId) {
+        let reproduce = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        let reproduce_id = reproduce.id;
+        let fix = TaskSpec::new("fix", "dev", Access::Write).depends_on(reproduce_id);
+        let fix_id = fix.id;
+        let verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(fix_id)
+            .depends_on(reproduce_id)
+            .reproduction_source(reproduce_id)
+            .script("true", &[])
+            .gate(crate::plan::Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![reproduce, fix, verify],
+            max_parallel: 1,
+        };
+        plan.validate().unwrap();
+        (plan, reproduce_id, verify_id)
+    }
+
+    fn repro_repro_outcome() -> crate::executor::TaskOutcome {
+        outcome()
+            .check("repro", CheckPhase::Before, false)
+            .reproduction_command("repro", "false")
+    }
+
+    /// 某任务所有 `task.state_changed` 事件的原因（按时间线顺序）。
+    fn repro_state_change_reasons(store: &Store, run: RunId, task_id: TaskId) -> Vec<String> {
+        store
+            .events(run)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.task_id == Some(task_id) && event.kind == "task.state_changed")
+            .filter_map(|event| event.payload["reason"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// R1 串行：Script 复验节点的合成 After 不能顶替引擎对链接命令的重跑。
+    #[test]
+    fn repro_r1_serial_script_verify_bypasses_rerun() {
+        let ws = tempfile::tempdir().unwrap();
+        let (plan, reproduce_id, verify_id) = repro_r1_plan();
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+        let mut exec = ScriptedExecutor::new()
+            .with("repro", repro_repro_outcome())
+            .with("fix", outcome().artifact("diff"));
+        let reports = drive(&mut engine, &mut exec, 8).unwrap();
+        drop(engine);
+        let after: Vec<_> = store
+            .evidence(run, verify_id)
+            .unwrap()
+            .checks
+            .iter()
+            .filter(|check| check.check_id == "repro" && check.phase == CheckPhase::After)
+            .map(|check| (check.passed, check.exit_code, check.source))
+            .collect();
+        assert_eq!(
+            store.task_state(run, verify_id).unwrap(),
+            Some(TaskState::Failed),
+            "R1：被链接的复现命令仍失败（`false`），复验任务必须 Failed；\
+             repro={:?} verify 的 After={after:?} 最后一轮={:?}",
+            store.task_state(run, reproduce_id).unwrap(),
+            reports.last()
+        );
+        let engine_after: Vec<_> = after
+            .iter()
+            .filter(|(_, _, source)| *source == crate::domain::CheckSource::Engine)
+            .copied()
+            .collect();
+        assert_eq!(
+            engine_after,
+            vec![(false, Some(1), crate::domain::CheckSource::Engine)],
+            "R1：verify 应恰有一条引擎重跑的 After，且 passed=false；实际={engine_after:?}"
+        );
+        let reasons = repro_state_change_reasons(&store, run, verify_id);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("修复后仍然失败")),
+            "R1：verify 的失败原因应包含「修复后仍然失败」；实际={reasons:?}"
+        );
+    }
+
+    /// R1 并行：同上，走 step_parallel。
+    #[test]
+    fn repro_r1_parallel_script_verify_bypasses_rerun() {
+        let ws = tempfile::tempdir().unwrap();
+        let (plan, _, verify_id) = repro_r1_plan();
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let factory = crate::executor::ScriptedFactory::new(outcome().artifact("diff"));
+        let mut last = None;
+        {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            let mut serial = ScriptedExecutor::new().with("repro", repro_repro_outcome());
+            engine.step(&mut serial).unwrap();
+            for _ in 0..8 {
+                let report = engine
+                    .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                    .unwrap();
+                let done =
+                    report.run_state == RunState::Reviewing || report.run_state.is_terminal();
+                last = Some(report);
+                if done {
+                    break;
+                }
+            }
+        }
+        let after: Vec<_> = store
+            .evidence(run, verify_id)
+            .unwrap()
+            .checks
+            .iter()
+            .filter(|check| check.check_id == "repro" && check.phase == CheckPhase::After)
+            .map(|check| (check.passed, check.exit_code, check.source))
+            .collect();
+        assert_eq!(
+            store.task_state(run, verify_id).unwrap(),
+            Some(TaskState::Failed),
+            "R1（并行）：被链接的复现命令仍失败，复验任务必须 Failed；\
+             verify 的 After={after:?} 最后一轮={:?}",
+            last
+        );
+        let engine_after: Vec<_> = after
+            .iter()
+            .filter(|(_, _, source)| *source == crate::domain::CheckSource::Engine)
+            .copied()
+            .collect();
+        assert_eq!(
+            engine_after,
+            vec![(false, Some(1), crate::domain::CheckSource::Engine)],
+            "R1（并行）：verify 应恰有一条引擎重跑的 After，且 passed=false；实际={engine_after:?}"
+        );
+        let reasons = repro_state_change_reasons(&store, run, verify_id);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("修复后仍然失败")),
+            "R1（并行）：verify 的失败原因应包含「修复后仍然失败」；实际={reasons:?}"
+        );
+    }
+
+    /// 可协作执行器：标题为 `hold` 的任务轮询取消令牌，收到后立即返回；
+    /// 其余任务按 `results` 立即返回固定结果。`released` 记录 hold 任务退出。
+    struct ReproCoop {
+        results: std::collections::BTreeMap<String, crate::executor::TaskOutcome>,
+        hold_title: String,
+        released: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl ReproCoop {
+        fn factory(
+            results: std::collections::BTreeMap<String, crate::executor::TaskOutcome>,
+            hold_title: &str,
+            released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> impl crate::executor::ExecutorFactory {
+            struct F {
+                results: std::collections::BTreeMap<String, crate::executor::TaskOutcome>,
+                hold_title: String,
+                released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl crate::executor::ExecutorFactory for F {
+                fn create(&self) -> Box<dyn Executor + Send> {
+                    Box::new(ReproCoop {
+                        results: self.results.clone(),
+                        hold_title: self.hold_title.clone(),
+                        released: Some(self.released.clone()),
+                    })
+                }
+            }
+            F {
+                results,
+                hold_title: hold_title.to_string(),
+                released,
+            }
+        }
+    }
+
+    impl Executor for ReproCoop {
+        fn execute_task(
+            &mut self,
+            _task: &TaskSpec,
+            _upstream: &[UpstreamInput],
+            _sink: &mut dyn crate::runtime::ProcessSink,
+        ) -> Result<crate::executor::TaskOutcome, crate::executor::ExecError> {
+            Ok(crate::executor::TaskOutcome::default())
+        }
+
+        fn execute_full(
+            &mut self,
+            task: &TaskSpec,
+            _upstream: &[UpstreamInput],
+            _sink: &mut dyn crate::runtime::ProcessSink,
+            cancel: &crate::executor::CancelToken,
+            _mailbox: &crate::executor::MailboxReceiver,
+        ) -> Result<crate::executor::TaskOutcome, crate::executor::ExecError> {
+            if task.title == self.hold_title {
+                // 协作 worker：最多等 6 秒，收到取消立即返回。
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+                while !cancel.is_cancelled() {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if let Some(released) = self.released.as_ref() {
+                    released.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Err(crate::executor::ExecError("已取消".into()));
+            }
+            Ok(self.results.get(&task.title).cloned().unwrap_or_default())
+        }
+    }
+
+    /// R2：返工取消兄弟任务后，在回收窗口内退出的协作 worker 不应被记 worker.abandoned。
+    /// root → A（门禁失败，reject_to=root）；root → hold（协作 worker，被取消后立刻返回）。
+    #[test]
+    fn repro_r2_reaped_cooperative_worker_is_not_abandoned() {
+        let root = TaskSpec::new("root", "dev", Access::Read);
+        let root_id = root.id;
+        let a = TaskSpec::new("A", "dev", Access::Read)
+            .depends_on(root_id)
+            .gate(crate::plan::Gate::ArtifactRequired {
+                kind: "missing".into(),
+            });
+        let a = TaskSpec {
+            reject_to: Some(root_id),
+            ..a
+        };
+        let a_id = a.id;
+        let hold = TaskSpec::new("hold", "dev", Access::Read).depends_on(root_id);
+        let hold_id = hold.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![root, a, hold],
+            max_parallel: 2,
+        };
+        plan.validate().unwrap();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut results = std::collections::BTreeMap::new();
+        results.insert("root".to_string(), crate::executor::TaskOutcome::default());
+        results.insert("A".to_string(), crate::executor::TaskOutcome::default());
+        let factory = ReproCoop::factory(results, "hold", released.clone());
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        {
+            let mut engine = Engine::new(&mut store, run).unwrap();
+            engine.approve_plan().unwrap();
+            let first = engine
+                .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                .unwrap();
+            assert_eq!(first.succeeded, vec![root_id], "第一轮只有 root");
+            let second = engine
+                .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                .unwrap();
+            assert!(
+                second.failed.iter().any(|(id, _)| *id == a_id),
+                "第二轮必须由 A 触发返工：{second:?}"
+            );
+            let rework_events = engine
+                .store_mut()
+                .events(run)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.kind == "rework.triggered")
+                .count();
+            assert_eq!(rework_events, 1, "返工必须实际触发");
+        }
+        assert!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            "协作 worker 必须在 step 返回前观察到取消并退出"
+        );
+        let abandoned = store
+            .events(run)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "worker.abandoned" && event.task_id == Some(hold_id))
+            .count();
+        assert_eq!(
+            abandoned, 0,
+            "R2 复现：协作 worker 已在回收窗口内退出，仍被记了 worker.abandoned"
+        );
+    }
+
+    /// R3①：返工生效时，无关兄弟 B 被取消并退出后应落到一个可继续推进的状态，
+    /// 不能卡在 Running。
+    ///
+    /// 结构：root → U1 → A（门禁失败，reject_to=U1）；root → U2 → B。
+    /// B 只依赖 U2，与 U1/A 没有任何依赖关系。第三轮 A 与 B 同时派发（max_parallel=2），
+    /// A 的门禁失败触发返工 U1 并取消仍在跑的 B；级联只重置 U1 及其后代，B 不在其内。
+    fn repro_r3_body() {
+        let root = TaskSpec::new("root", "dev", Access::Read);
+        let root_id = root.id;
+        let u1 = TaskSpec::new("U1", "dev", Access::Read).depends_on(root_id);
+        let u1_id = u1.id;
+        let u2 = TaskSpec::new("U2", "dev", Access::Read).depends_on(root_id);
+        let u2_id = u2.id;
+        let a = TaskSpec::new("A", "dev", Access::Read)
+            .depends_on(u1_id)
+            .gate(crate::plan::Gate::ArtifactRequired {
+                kind: "missing".into(),
+            })
+            .reject_to(u1_id);
+        let a_id = a.id;
+        let b = TaskSpec::new("B", "dev", Access::Read).depends_on(u2_id);
+        let b_id = b.id;
+        // 计划顺序：root, U1, U2, A, B；A 排在 B 前，保证先处理 A 的失败再取消 B。
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![root, u1, u2, a, b],
+            max_parallel: 2,
+        };
+        plan.validate().unwrap();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut results = std::collections::BTreeMap::new();
+        results.insert("root".to_string(), crate::executor::TaskOutcome::default());
+        results.insert("U1".to_string(), crate::executor::TaskOutcome::default());
+        results.insert("U2".to_string(), crate::executor::TaskOutcome::default());
+        results.insert("A".to_string(), crate::executor::TaskOutcome::default());
+        let factory = ReproCoop::factory(results, "B", released.clone());
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        {
+            let mut engine = Engine::new(&mut store, run).unwrap();
+            engine.approve_plan().unwrap();
+            // 前置轮：root → U1/U2 即时完成。
+            for _ in 0..4 {
+                if engine.store.task_state(run, u2_id).unwrap() == Some(TaskState::Succeeded) {
+                    break;
+                }
+                let report = engine
+                    .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                    .unwrap();
+                assert!(report.failed.is_empty(), "前置轮不应失败：{report:?}");
+            }
+            assert_eq!(
+                engine.store.task_state(run, u1_id).unwrap(),
+                Some(TaskState::Succeeded)
+            );
+            assert_eq!(
+                engine.store.task_state(run, u2_id).unwrap(),
+                Some(TaskState::Succeeded)
+            );
+            assert_eq!(
+                engine.store.task_state(run, b_id).unwrap(),
+                Some(TaskState::Pending),
+                "B 必须尚未派发"
+            );
+            // 第三轮：A 与 B 同时派发；A 的门禁失败 → 返工 U1 → 取消仍在跑的 B。
+            let third = engine
+                .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                .unwrap();
+            assert_eq!(third.started.len(), 2, "A 与 B 必须同轮派发：{third:?}");
+            assert!(
+                third.failed.iter().any(|(id, _)| *id == a_id),
+                "第三轮必须由 A 触发返工：{third:?}"
+            );
+            assert!(
+                released.load(std::sync::atomic::Ordering::SeqCst),
+                "协作 worker B 必须在 step 返回前观察到取消并退出"
+            );
+            let state_b = engine.store.task_state(run, b_id).unwrap();
+            let runnable = matches!(state_b, Some(TaskState::Pending) | Some(TaskState::Ready));
+            let settled = matches!(state_b, Some(s) if s.is_terminal());
+            assert!(
+                runnable || settled,
+                "R3 复现：无关分支 B 在返工后卡在 {state_b:?}（既不是终态，也不是可重新派发的 Pending/Ready）"
+            );
+            // 正确行为下，继续推进应能到终态。
+            for _ in 0..6 {
+                let report = engine
+                    .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                    .unwrap();
+                if report.run_state.is_terminal() {
+                    break;
+                }
+            }
+        }
+        let final_state = store.run_state(run).unwrap();
+        assert!(
+            matches!(final_state, Some(s) if s.is_terminal()),
+            "R3 复现：后续 step 无法把 Run 推进到终态（run={final_state:?} B={:?}）",
+            store.task_state(run, b_id).unwrap()
+        );
+    }
+
+    /// R3①：无关兄弟 B 在返工发生时仍在运行，被取消后退出。
+    #[test]
+    fn repro_r3_parallel_rework_leaves_unrelated_sibling_stuck() {
+        repro_r3_body();
+    }
+
+    /// 驻留 helper：忽略 TERM，写出 PID 后 `sleep 6` 自行退出。
+    fn repro_resident_body(pid_file: &std::path::Path) -> String {
+        format!("trap '' TERM; echo $$ > '{}'; sleep 6", pid_file.display())
+    }
+
+    fn repro_wait_pid(pid_file: &std::path::Path) -> u32 {
+        crate::runtime::test_process::wait_pid(pid_file, std::time::Duration::from_secs(5))
+            .expect("驻留 helper 未启动")
+    }
+
+    fn repro_wait_dead(pid: u32, what: &str) {
+        assert!(
+            crate::runtime::test_process::wait_dead(pid, std::time::Duration::from_secs(5)),
+            "{what}：取消后 helper 进程 {pid} 仍存活"
+        );
+    }
+
+    /// R4a：串行 Script 节点必须能被取消。
+    #[test]
+    fn repro_r4a_serial_script_is_cancellable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let pid_file = dir.path().join("helper.pid");
+        let task = TaskSpec::new("resident", "dev", Access::Read)
+            .script(&repro_resident_body(&pid_file), &[]);
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let registry = crate::executor::CancelRegistry::default();
+        let worker_db = db.clone();
+        let worker_registry = registry.clone();
+        let worker_ws = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancel_registry(worker_registry)
+                .with_cancellation_db(&worker_db)
+                .with_workspace(worker_ws);
+            engine.approve_plan().unwrap();
+            let started = std::time::Instant::now();
+            let mut exec = ScriptedExecutor::new();
+            let result = engine.step(&mut exec);
+            (result, started.elapsed())
+        });
+        let pid = repro_wait_pid(&pid_file);
+        assert!(
+            crate::runtime::test_process::alive(pid),
+            "取消前 helper 必须存活"
+        );
+        crate::control::cancel(&mut Store::open(&db).unwrap(), run, "test", &registry).unwrap();
+        let (result, elapsed) = worker.join().unwrap();
+        let report = result.expect("R4a：取消后串行 step 应返回 Ok，而不是 Err");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "R4a 复现：取消后串行 step 等脚本自然结束才返回（{elapsed:?}）"
+        );
+        assert_eq!(report.run_state, RunState::Cancelled);
+        repro_wait_dead(pid, "R4a");
+        assert_eq!(
+            Store::open(&db).unwrap().run_state(run).unwrap(),
+            Some(RunState::Cancelled)
+        );
+    }
+
+    /// R4b：并行 Script 节点必须能通过 DB 轮询被跨进程取消。
+    #[test]
+    fn repro_r4b_parallel_script_is_cancellable_across_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let pid_file = dir.path().join("helper.pid");
+        let task = TaskSpec::new("resident", "dev", Access::Read)
+            .script(&repro_resident_body(&pid_file), &[]);
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let worker_db = db.clone();
+        let worker_ws = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancellation_db(&worker_db)
+                .with_workspace(worker_ws);
+            engine.approve_plan().unwrap();
+            let started = std::time::Instant::now();
+            let factory =
+                crate::executor::ScriptedFactory::new(crate::executor::TaskOutcome::default());
+            let result = engine.step_parallel(&factory, &mut crate::runtime::NoopSink, 1);
+            (result, started.elapsed())
+        });
+        let pid = repro_wait_pid(&pid_file);
+        assert!(
+            crate::runtime::test_process::alive(pid),
+            "取消前 helper 必须存活"
+        );
+        // 另一个 Store 连接把 Run 置为 Cancelled（模拟另一个进程）。
+        crate::control::cancel(
+            &mut Store::open(&db).unwrap(),
+            run,
+            "test",
+            &Default::default(),
+        )
+        .unwrap();
+        let (result, elapsed) = worker.join().unwrap();
+        let report = result.expect("R4b：取消后并行 step 应返回 Ok，而不是 Err");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "R4b 复现：取消后并行 step 等脚本自然结束才返回（{elapsed:?}）"
+        );
+        assert_eq!(report.run_state, RunState::Cancelled);
+        repro_wait_dead(pid, "R4b");
+        assert_eq!(
+            Store::open(&db).unwrap().run_state(run).unwrap(),
+            Some(RunState::Cancelled)
+        );
+    }
+
+    /// R4c：引擎检查（run_check）在运行期间必须能被取消。
+    #[test]
+    fn repro_r4c_engine_check_is_cancellable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let pid_file = dir.path().join("helper.pid");
+        let command = repro_resident_body(&pid_file);
+        let reproduce = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        let reproduce_id = reproduce.id;
+        // verify 直接依赖复现任务，reproduction_source 指向它 → 引擎重跑 `command`。
+        let verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(reproduce_id)
+            .reproduction_source(reproduce_id)
+            .gate(crate::plan::Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![reproduce, verify],
+            max_parallel: 1,
+        };
+        plan.validate().unwrap();
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let registry = crate::executor::CancelRegistry::default();
+        let worker_db = db.clone();
+        let worker_registry = registry.clone();
+        let worker_ws = dir.path().to_path_buf();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancel_registry(worker_registry)
+                .with_cancellation_db(&worker_db)
+                .with_workspace(worker_ws);
+            engine.approve_plan().unwrap();
+            let mut repro_exec = ScriptedExecutor::new().with(
+                "repro",
+                outcome()
+                    .check("repro", CheckPhase::Before, false)
+                    .reproduction_command("repro", &command),
+            );
+            // 第一步：复现任务，由执行器记录 Before 基线（不真的运行 command）。
+            engine.step(&mut repro_exec).unwrap();
+            let started = std::time::Instant::now();
+            let _ = started_tx.send(());
+            let mut verify_exec = ScriptedExecutor::new();
+            let result = engine.step(&mut verify_exec);
+            (result, started.elapsed())
+        });
+        let pid = repro_wait_pid(&pid_file);
+        assert!(
+            crate::runtime::test_process::alive(pid),
+            "取消前 helper 必须存活"
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("verify 未开始");
+        crate::control::cancel(&mut Store::open(&db).unwrap(), run, "test", &registry).unwrap();
+        let (result, elapsed) = worker.join().unwrap();
+        let report = result.expect("R4c：取消后 step 应返回 Ok，而不是 Err");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "R4c 复现：取消后 step 等引擎检查自然结束才返回（{elapsed:?}）"
+        );
+        assert_eq!(report.run_state, RunState::Cancelled);
+        repro_wait_dead(pid, "R4c");
+        assert_eq!(
+            Store::open(&db)
+                .unwrap()
+                .task_state(run, verify_id)
+                .unwrap(),
+            Some(TaskState::Cancelled),
+            "R4c：取消后 verify 应为 Cancelled"
+        );
+        assert_eq!(
+            Store::open(&db).unwrap().run_state(run).unwrap(),
+            Some(RunState::Cancelled)
+        );
+    }
+
+    /// R4d：串行 step 只靠 DB 轮询（不共享 registry）也必须能停下脚本节点。
+    #[test]
+    fn repro_r4d_serial_db_only_cancellation_stops_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let pid_file = dir.path().join("helper.pid");
+        let task = TaskSpec::new("resident", "dev", Access::Read)
+            .script(&repro_resident_body(&pid_file), &[]);
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let worker_db = db.clone();
+        let worker_ws = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            // 不传共享 registry：只依赖 cancellation_db 轮询发现取消。
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancellation_db(&worker_db)
+                .with_workspace(worker_ws);
+            engine.approve_plan().unwrap();
+            let started = std::time::Instant::now();
+            let mut exec = ScriptedExecutor::new();
+            let result = engine.step(&mut exec);
+            (result, started.elapsed())
+        });
+        let pid = repro_wait_pid(&pid_file);
+        assert!(
+            crate::runtime::test_process::alive(pid),
+            "取消前 helper 必须存活"
+        );
+        crate::control::cancel(
+            &mut Store::open(&db).unwrap(),
+            run,
+            "test",
+            &crate::executor::CancelRegistry::default(),
+        )
+        .unwrap();
+        let (result, elapsed) = worker.join().unwrap();
+        let report = result.expect("R4d：取消后串行 step 应返回 Ok，而不是 Err");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "R4d：取消后串行 step 等脚本自然结束才返回（{elapsed:?}）"
+        );
+        assert_eq!(report.run_state, RunState::Cancelled);
+        repro_wait_dead(pid, "R4d");
+        assert_eq!(
+            Store::open(&db).unwrap().run_state(run).unwrap(),
+            Some(RunState::Cancelled)
+        );
+    }
+
+    /// R4e：并行路径在「引擎重跑复现检查」期间被取消后，不得再触发返工，
+    /// 否则 rework_cascade 会把已 Cancelled / Succeeded 的任务重置为 Pending。
+    #[test]
+    fn repro_r4e_parallel_cancel_during_check_does_not_rework_cancelled_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let pid_file = dir.path().join("helper.pid");
+        let resident_body = repro_resident_body(&pid_file);
+        let repro = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        let repro_id = repro.id;
+        let verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(repro_id)
+            .reproduction_source(repro_id)
+            .reject_to(repro_id)
+            .gate(crate::plan::Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![repro, verify],
+            max_parallel: 2,
+        };
+        plan.validate().unwrap();
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let registry = crate::executor::CancelRegistry::default();
+        let worker_db = db.clone();
+        let worker_registry = registry.clone();
+        let (parallel_tx, parallel_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancel_registry(worker_registry)
+                .with_cancellation_db(&worker_db)
+                .with_workspace(ws);
+            engine.approve_plan().unwrap();
+            // 先在串行路径跑完 repro：执行器只记录 Before 基线，不真的执行命令。
+            let mut repro_exec = ScriptedExecutor::new().with(
+                "repro",
+                outcome()
+                    .check("repro", CheckPhase::Before, false)
+                    .reproduction_command("repro", &resident_body),
+            );
+            engine.step(&mut repro_exec).unwrap();
+            let _ = parallel_tx.send(());
+            // 并行轮派发 verify：执行器立即返回，随后引擎重跑驻留的复现命令。
+            let factory =
+                crate::executor::ScriptedFactory::new(crate::executor::TaskOutcome::default());
+            let started = std::time::Instant::now();
+            let result = engine.step_parallel(&factory, &mut crate::runtime::NoopSink, 2);
+            (result, started.elapsed())
+        });
+        parallel_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("未进入并行 step");
+        // 等驻留进程出现，确认引擎检查确实已经开始。
+        let pid = repro_wait_pid(&pid_file);
+        assert!(
+            crate::runtime::test_process::alive(pid),
+            "取消前 helper 必须存活"
+        );
+        crate::control::cancel(&mut Store::open(&db).unwrap(), run, "test", &registry).unwrap();
+        let (result, _elapsed) = worker.join().unwrap();
+        let report = result.expect("R4e：取消后并行 step 应返回 Ok，而不是 Err");
+        assert_eq!(report.run_state, RunState::Cancelled);
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Cancelled));
+        assert_eq!(
+            store.task_state(run, repro_id).unwrap(),
+            Some(TaskState::Succeeded),
+            "R4e：检查期间取消 Run 后，已 Succeeded 的 repro 被 rework_cascade 重置"
+        );
+        assert_eq!(
+            store.task_state(run, verify_id).unwrap(),
+            Some(TaskState::Cancelled),
+            "R4e：检查期间取消 Run 后，verify 应为 Cancelled"
+        );
+        let rework_kinds = ["rework.triggered", "rework.applied", "task.rework_reset"];
+        let found: Vec<String> = store
+            .events(run)
+            .unwrap()
+            .into_iter()
+            .filter(|event| rework_kinds.contains(&event.kind.as_str()))
+            .map(|event| event.kind)
+            .collect();
+        assert!(
+            found.is_empty(),
+            "R4e：取消之后不得再出现返工事件：{found:?}"
+        );
+        repro_wait_dead(pid, "R4e");
+    }
+
+    /// R3b/R3c 共用的执行器：
+    /// - U：立即返回；
+    /// - A：等到 `marker` 出现后再等 `a_delay`，然后返回不带证据的结果（门禁恒失败）；
+    /// - 其他任务（含 Script 的 B）：立即返回默认结果（Script 节点不经过执行器）。
+    struct ReproMarkerExecutor {
+        marker: std::path::PathBuf,
+        a_delay: std::time::Duration,
+    }
+
+    impl crate::executor::ExecutorFactory for std::sync::Arc<ReproMarkerExecutor> {
+        fn create(&self) -> Box<dyn Executor + Send> {
+            Box::new(ReproMarkerExecutor {
+                marker: self.marker.clone(),
+                a_delay: self.a_delay,
+            })
+        }
+    }
+
+    impl Executor for ReproMarkerExecutor {
+        fn execute_task(
+            &mut self,
+            task: &TaskSpec,
+            _upstream: &[UpstreamInput],
+            _sink: &mut dyn crate::runtime::ProcessSink,
+        ) -> Result<crate::executor::TaskOutcome, crate::executor::ExecError> {
+            if task.title == "A" {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !self.marker.exists() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "B 的脚本应在 5 秒内写出 marker"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                // 让 B 的结果先于 A 的结果到达引擎。
+                std::thread::sleep(self.a_delay);
+            }
+            Ok(crate::executor::TaskOutcome::default())
+        }
+    }
+
+    /// 计划顺序 [U, A, B]；A、B 都依赖 U；A 门禁恒失败且 reject_to(U)；B 是脚本节点。
+    fn repro_r3bc_plan(max_reworks: u32, b_body: &str) -> (Plan, TaskId, TaskId, TaskId) {
+        let u = TaskSpec::new("U", "dev", Access::Read);
+        let u_id = u.id;
+        let mut a = TaskSpec::new("A", "dev", Access::Read)
+            .depends_on(u_id)
+            .gate(crate::plan::Gate::ArtifactRequired {
+                kind: "missing".into(),
+            })
+            .reject_to(u_id);
+        a.max_reworks = max_reworks;
+        let a_id = a.id;
+        let b = TaskSpec::new("B", "dev", Access::Read)
+            .depends_on(u_id)
+            .script(b_body, &[]);
+        let b_id = b.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![u, a, b],
+            max_parallel: 2,
+        };
+        plan.validate().unwrap();
+        (plan, u_id, a_id, b_id)
+    }
+
+    /// R3b：返工决定后，同一轮里已经到达的下游结果（B）不应导致 step 以
+    /// “非法状态迁移 Pending -> Succeeded”中止；B 应能被重新派发。
+    #[test]
+    fn repro_r3b_rework_then_arrived_sibling_result_aborts_step() {
+        let ws = tempfile::tempdir().unwrap();
+        let marker = ws.path().join("b-done");
+        let (plan, u_id, _a_id, b_id) =
+            repro_r3bc_plan(2, &format!("touch '{}'", marker.display()));
+        let factory = std::sync::Arc::new(ReproMarkerExecutor {
+            marker: marker.clone(),
+            a_delay: std::time::Duration::from_millis(300),
+        });
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            let first = engine
+                .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                .unwrap();
+            assert_eq!(first.succeeded, vec![u_id], "第一轮只有 U：{first:?}");
+            // 第二轮：A 与 B 同轮派发；B 先返回。
+            let second = engine
+                .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                .unwrap_or_else(|error| {
+                    panic!("R3b 复现：返工后处理已到达的兄弟结果导致 step 报错：{error}")
+                });
+            assert!(
+                second.failed.iter().any(|(id, _)| *id != b_id),
+                "A 应失败并触发返工：{second:?}"
+            );
+            // 正确行为：B 被重新派发并完成。
+            let mut b_done = false;
+            for _ in 0..6 {
+                if engine.store.task_state(run, b_id).unwrap() == Some(TaskState::Succeeded) {
+                    b_done = true;
+                    break;
+                }
+                engine
+                    .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                    .unwrap();
+            }
+            assert!(b_done, "R3b：返工后 B 应能被重新派发并完成");
+        }
+    }
+
+    /// R3c：返工预算耗尽时，在途的兄弟任务 B 不应永久停在 Running。
+    #[test]
+    fn repro_r3c_rework_budget_exhausted_leaves_sibling_running() {
+        let ws = tempfile::tempdir().unwrap();
+        let marker = ws.path().join("b-done");
+        // B 第一次执行立即返回（写出 marker）；返工重置后的第二次执行驻留，
+        // 使预算耗尽那一轮 A 先失败、B 仍在途。
+        let count = ws.path().join("b-count");
+        let b_body = format!(
+            "if [ -f '{count}' ]; then sleep 4; else touch '{count}'; fi; touch '{marker}'",
+            count = count.display(),
+            marker = marker.display()
+        );
+        let (plan, _u_id, _a_id, b_id) = repro_r3bc_plan(1, &b_body);
+        let factory = std::sync::Arc::new(ReproMarkerExecutor {
+            marker: marker.clone(),
+            a_delay: std::time::Duration::ZERO,
+        });
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut last = None;
+        {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            let mut step_errors = Vec::new();
+            for _ in 0..10 {
+                // 第一次返工可能因 R3b 的缺陷返回 Err；这里记录后继续推进，
+                // 以便到达“返工预算耗尽”的那一轮。
+                let report = match engine.step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                {
+                    Ok(report) => report,
+                    Err(error) => {
+                        step_errors.push(error.to_string());
+                        continue;
+                    }
+                };
+                let done =
+                    report.run_state.is_terminal() || report.run_state == RunState::Reviewing;
+                last = Some(report);
+                if done {
+                    break;
+                }
+            }
+        }
+        let states = store.task_states(run).unwrap();
+        let b_state = states
+            .iter()
+            .find(|(id, _)| *id == b_id)
+            .map(|(_, state)| *state);
+        let running: Vec<_> = states
+            .iter()
+            .filter(|(_, state)| *state == TaskState::Running)
+            .map(|(id, _)| *id)
+            .collect();
+        let run_state = store.run_state(run).unwrap();
+        let exhausted = store
+            .events(run)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "rework.budget_exhausted")
+            .count();
+        assert!(
+            matches!(run_state, Some(state) if state.is_terminal()),
+            "R3c 复现：返工预算耗尽后 Run 停在 {run_state:?}；B 状态={b_state:?}；budget_exhausted 事件数={exhausted}；最后一轮={:?}",
+            last
+        );
+        assert!(
+            running.is_empty(),
+            "R3c 复现：返工预算耗尽后仍有任务停在 Running：{running:?}（B={b_id} 状态={b_state:?}，budget_exhausted 事件数={exhausted}）"
+        );
+    }
+    /// R6：reproduction_source 指向祖父节点时必须在计划校验期被拒绝，
+    /// 不能等执行期才因找不到链接而让任务停在 Running。
+    #[test]
+    fn repro_r6_grandparent_reproduction_source_is_rejected_by_validate() {
+        let reproduce = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        let reproduce_id = reproduce.id;
+        let fix = TaskSpec::new("fix", "dev", Access::Write).depends_on(reproduce_id);
+        let fix_id = fix.id;
+        let verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(fix_id)
+            .reproduction_source(reproduce_id);
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![reproduce, fix, verify],
+            max_parallel: 1,
+        };
+        let error = plan
+            .validate()
+            .expect_err("R6：指向祖父的 reproduction_source 应被 validate 拒绝");
+        assert!(
+            error.0.contains("直接依赖"),
+            "R6：错误文案应体现来源必须是直接依赖，实际：{}",
+            error.0
+        );
+    }
+
+    /// R7：未声明 reproduction_source 的 Agent 复验任务，自报的 After 不能通过门禁。
+    #[test]
+    fn repro_r7_self_reported_after_cannot_pass_reproduction_gate() {
+        let ws = tempfile::tempdir().unwrap();
+        let reproduce = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        let reproduce_id = reproduce.id;
+        let verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(reproduce_id)
+            .gate(crate::plan::Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![reproduce, verify],
+            max_parallel: 1,
+        };
+        plan.validate().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+        let mut exec = ScriptedExecutor::new()
+            .with("repro", repro_repro_outcome())
+            .with("verify", outcome().check("repro", CheckPhase::After, true));
+        drive(&mut engine, &mut exec, 5).unwrap();
+        drop(engine);
+        let state = store.task_state(run, verify_id).unwrap();
+        let evidence = store.evidence(run, verify_id).unwrap();
+        assert_eq!(
+            state,
+            Some(TaskState::Failed),
+            "R7：只有 Agent 自报 After 时复验任务不应通过门禁（links={}）",
+            evidence.reproduction_links.len()
+        );
+        assert_eq!(
+            evidence.reproduction_links.len(),
+            1,
+            "R7：verify 依赖 reproduction_baseline 任务，应保留 1 条复验链接"
+        );
+        let reasons = repro_state_change_reasons(&store, run, verify_id);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("只有 Agent 报告的复验结果")),
+            "R7：verify 的失败原因应包含「只有 Agent 报告的复验结果」；实际={reasons:?}"
+        );
+        let engine_after = evidence
+            .checks
+            .iter()
+            .filter(|check| {
+                check.source == crate::domain::CheckSource::Engine
+                    && check.phase == CheckPhase::After
+            })
+            .count();
+        assert_eq!(
+            engine_after, 0,
+            "R7：未声明 reproduction_source 时引擎不会重跑，不应有 Engine 来源的 After"
+        );
+    }
+
+    /// R10：串行 step 期间取消 Run，step 必须以 Ok(Cancelled) 收尾。
+    #[test]
+    fn repro_r10_serial_step_cancelled_midway_returns_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let pid_file = dir.path().join("helper.pid");
+        let resident = TaskSpec::new("resident", "dev", Access::Read)
+            .script(&repro_resident_body(&pid_file), &[]);
+        let second = TaskSpec::new("second", "dev", Access::Read);
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![resident, second],
+            // 串行 step 一次算好就绪列表；max_parallel=2 才能让两个任务同轮就绪。
+            max_parallel: 2,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let registry = crate::executor::CancelRegistry::default();
+        let worker_db = db.clone();
+        let worker_registry = registry.clone();
+        let worker_ws = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancel_registry(worker_registry)
+                .with_cancellation_db(&worker_db)
+                .with_workspace(worker_ws);
+            engine.approve_plan().unwrap();
+            let mut exec = ScriptedExecutor::new();
+            engine.step(&mut exec)
+        });
+        let pid = repro_wait_pid(&pid_file);
+        assert!(
+            crate::runtime::test_process::alive(pid),
+            "取消前 helper 必须存活"
+        );
+        crate::control::cancel(&mut Store::open(&db).unwrap(), run, "test", &registry).unwrap();
+        let result = worker.join().unwrap();
+        repro_wait_dead(pid, "R10");
+        let report = result.expect("R10 复现：取消发生在第一个任务执行期间，串行 step 以 Err 收尾");
+        assert_eq!(report.run_state, RunState::Cancelled);
     }
 }
 
@@ -2943,7 +4804,10 @@ mod check_source_tests {
         let ev = store.evidence(run, plan.tasks[0].id).unwrap();
         let sources: Vec<CheckSource> = ev.checks.iter().map(|c| c.source).collect();
         assert!(sources.contains(&CheckSource::Agent), "{sources:?}");
-        assert!(sources.contains(&CheckSource::Engine), "{sources:?}");
+        assert!(
+            sources.contains(&crate::domain::CheckSource::Engine),
+            "{sources:?}"
+        );
     }
 
     /// 引擎跑的命令成功时门禁通过（Agent 即使没报也没关系）。
@@ -2999,12 +4863,14 @@ mod check_source_tests {
         let mut ev = crate::domain::TaskEvidence::default();
         ev.checks.push(crate::domain::CheckResult {
             check_id: "tests".into(),
+            task_id: None,
             phase: CheckPhase::After,
             passed: true,
             exit_code: Some(0),
             output_ref: None,
+            reproduction_command: None,
             attempt: 1,
-            source: CheckSource::Engine,
+            source: crate::domain::CheckSource::Engine,
         });
         store.save_evidence(run, task, &ev).unwrap();
 
@@ -3138,8 +5004,8 @@ mod streaming_tests {
         // 第一轮：root 完成（慢执行器 3s，但 root 只有一个）
         // 为了聚焦时序，让 root 也慢一点也没关系——关键是第二轮。
         let started = Instant::now();
-        let _ = engine.step_parallel(&factory, &mut sink, 2).unwrap();
-        let _ = engine.step_parallel(&factory, &mut sink, 2).unwrap();
+        engine.step_parallel(&factory, &mut sink, 2).unwrap();
+        engine.step_parallel(&factory, &mut sink, 2).unwrap();
         let elapsed = started.elapsed();
 
         // 若等慢任务跑完，第二轮需要 3 秒；取消生效应显著更短。
@@ -3229,6 +5095,271 @@ mod streaming_tests {
                 && event.payload["reason"] == "并行执行超过 600 秒，未返回结果"));
     }
 
+    #[test]
+    fn parallel_deadline_cancels_and_joins_workers() {
+        struct BlockingFactory {
+            release: Arc<AtomicBool>,
+            cancelled: Arc<std::sync::atomic::AtomicUsize>,
+            finished: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        struct BlockingExecutor {
+            release: Arc<AtomicBool>,
+            cancelled: Arc<std::sync::atomic::AtomicUsize>,
+            finished: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Executor for BlockingExecutor {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                while !self.release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(TaskOutcome::default())
+            }
+            fn execute_full(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+                cancel: &CancelToken,
+                _mailbox: &crate::executor::MailboxReceiver,
+            ) -> Result<TaskOutcome, ExecError> {
+                loop {
+                    if cancel.is_cancelled() {
+                        self.cancelled.fetch_add(1, Ordering::SeqCst);
+                        self.finished.fetch_add(1, Ordering::SeqCst);
+                        return Err(ExecError("已取消".into()));
+                    }
+                    if self.release.load(Ordering::SeqCst) {
+                        self.finished.fetch_add(1, Ordering::SeqCst);
+                        return Ok(TaskOutcome::default());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        impl ExecutorFactory for BlockingFactory {
+            fn create(&self) -> Box<dyn Executor + Send> {
+                Box::new(BlockingExecutor {
+                    release: self.release.clone(),
+                    cancelled: self.cancelled.clone(),
+                    finished: self.finished.clone(),
+                })
+            }
+        }
+
+        let tasks = vec![
+            TaskSpec::new("slow-a", "dev", Access::Read),
+            TaskSpec::new("slow-b", "dev", Access::Read),
+        ];
+        let task_ids = tasks.iter().map(|task| task.id).collect::<Vec<_>>();
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks,
+            max_parallel: 2,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut now = 0;
+        let release = Arc::new(AtomicBool::new(false));
+        let release_watchdog = release.clone();
+        let watchdog = std::thread::spawn(move || {
+            // 失败兜底：若取消没有生效，最多 2 秒后释放，避免测试永久挂住。
+            std::thread::sleep(Duration::from_secs(2));
+            release_watchdog.store(true, Ordering::SeqCst);
+        });
+        let cancelled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let report = {
+            let mut engine = Engine::new(&mut store, run).unwrap();
+            engine.clock = Box::new(move || {
+                now += 600_001;
+                now
+            });
+            engine.approve_plan().unwrap();
+            engine
+                .step_parallel_until(
+                    &BlockingFactory {
+                        release,
+                        cancelled: cancelled.clone(),
+                        finished: finished.clone(),
+                    },
+                    &mut crate::runtime::NoopSink,
+                    2,
+                    600_000,
+                )
+                .unwrap()
+        };
+        watchdog.join().unwrap();
+        assert_eq!(report.failed.len(), task_ids.len(), "{report:?}");
+        assert_eq!(
+            cancelled.load(Ordering::SeqCst),
+            task_ids.len(),
+            "截止时必须触发取消令牌"
+        );
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            task_ids.len(),
+            "返回前工作线程必须全部退出"
+        );
+        for task_id in task_ids {
+            assert_eq!(
+                store.task_state(run, task_id).unwrap(),
+                Some(TaskState::Failed)
+            );
+            assert!(store.events(run).unwrap().into_iter().any(|event| {
+                event.task_id == Some(task_id)
+                    && event.kind == "task.state_changed"
+                    && event.payload["reason"] == "并行执行超过 600 秒，未返回结果"
+            }));
+        }
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Failed));
+    }
+
+    #[test]
+    fn parallel_deadline_abandons_uncooperative_default_execute_full() {
+        struct NeverFactory;
+        struct Never;
+        impl Executor for Never {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
+        impl ExecutorFactory for NeverFactory {
+            fn create(&self) -> Box<dyn Executor + Send> {
+                Box::new(Never)
+            }
+        }
+        let task = TaskSpec::new("uncooperative", "dev", Access::Read);
+        let task_id = task.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut now = 0;
+        let mut engine = Engine::new(&mut store, run).unwrap();
+        engine.clock = Box::new(move || {
+            now += 600_001;
+            now
+        });
+        engine.approve_plan().unwrap();
+        let started = Instant::now();
+        let report = engine
+            .step_parallel_until(&NeverFactory, &mut crate::runtime::NoopSink, 1, 600_000)
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "不得永久 join");
+        assert_eq!(report.run_state, RunState::Failed);
+        drop(engine);
+        assert_eq!(
+            store.task_state(run, task_id).unwrap(),
+            Some(TaskState::Failed)
+        );
+        assert!(store
+            .events(run)
+            .unwrap()
+            .iter()
+            .any(|event| { event.kind == "worker.abandoned" && event.task_id == Some(task_id) }));
+    }
+
+    #[test]
+    fn parallel_deadline_reaps_real_process_tree() {
+        struct ProcessFactory(std::path::PathBuf, String);
+        impl ExecutorFactory for ProcessFactory {
+            fn create(&self) -> Box<dyn Executor + Send> {
+                let mut exec = crate::runtime::codex_exec::CodexExecExecutor::new(&self.0);
+                exec.codex_bin = self.1.clone();
+                Box::new(exec)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let parent_file = dir.path().join("parent.pid");
+        let grandchild_file = dir.path().join("grandchild.pid");
+        let helper = crate::runtime::test_process::script(
+            dir.path(),
+            "deadline.sh",
+            &format!(
+                "echo $$ > '{}'\ntrap '' TERM\nsleep 60 &\necho $! > '{}'\nwhile :; do sleep 1; done",
+                parent_file.display(),
+                grandchild_file.display()
+            ),
+        );
+        let db = dir.path().join("deadline.db");
+        let task = TaskSpec::new("resident", "dev", Access::Read);
+        let task_id = task.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![task],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let worker_db = db.clone();
+        let worker_dir = dir;
+        let mut now = 0;
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::new(&mut store, run).unwrap();
+            engine.clock = Box::new(move || {
+                now += 600_001;
+                now
+            });
+            engine.approve_plan().unwrap();
+            let report = engine.step_parallel_until(
+                &ProcessFactory(
+                    worker_dir.path().to_path_buf(),
+                    helper.display().to_string(),
+                ),
+                &mut crate::runtime::NoopSink,
+                1,
+                600_000,
+            )?;
+            drop(engine);
+            Ok::<_, EngineError>((report, store.task_state(run, task_id).unwrap()))
+        });
+        let parent = crate::runtime::test_process::wait_pid(&parent_file, Duration::from_secs(5))
+            .expect("父进程未启动");
+        let grandchild =
+            crate::runtime::test_process::wait_pid(&grandchild_file, Duration::from_secs(5))
+                .expect("孙进程未启动");
+        assert!(crate::runtime::test_process::alive(parent));
+        assert!(crate::runtime::test_process::alive(grandchild));
+        let (report, task_state) = worker.join().unwrap().unwrap();
+        assert_eq!(report.run_state, RunState::Failed);
+        assert!(crate::runtime::test_process::wait_dead(
+            parent,
+            Duration::from_secs(2)
+        ));
+        assert!(crate::runtime::test_process::wait_dead(
+            grandchild,
+            Duration::from_secs(2)
+        ));
+        assert_eq!(task_state, Some(TaskState::Failed));
+    }
+
     /// 流式回收不破坏正常并行路径。
     #[test]
     fn streaming_keeps_normal_completion() {
@@ -3306,7 +5437,8 @@ mod streaming_tests {
         let exec = engine.store_mut().begin_execution(run, task).unwrap();
 
         // 取消整个 Run（控制面，不经过 engine）
-        crate::control::cancel(engine.store_mut(), run, "test").unwrap();
+        let cancels = engine.cancel_registry();
+        crate::control::cancel(engine.store_mut(), run, "test", &cancels).unwrap();
 
         // 迟到的成功提交必须被拒
         let mut report = engine.empty_report();
@@ -3324,6 +5456,450 @@ mod streaming_tests {
             engine.store_mut().task_state(run, task).unwrap(),
             Some(TaskState::Cancelled)
         );
+    }
+
+    /// 控制面取消通过共享注册表触达 Engine 正在执行的 token。
+    #[test]
+    fn control_cancel_reaches_engine_registered_token() {
+        struct Waiting {
+            started: Option<std::sync::mpsc::Sender<()>>,
+            observed: Arc<AtomicBool>,
+        }
+        impl Executor for Waiting {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                Ok(TaskOutcome::default())
+            }
+
+            fn execute_full(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+                cancel: &CancelToken,
+                _mailbox: &crate::executor::MailboxReceiver,
+            ) -> Result<TaskOutcome, ExecError> {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                }
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                self.observed.store(true, Ordering::SeqCst);
+                Err(ExecError("已取消".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        {
+            let mut store = Store::open(&db).unwrap();
+            store.create_run(run, &plan, RunState::Draft).unwrap();
+        }
+
+        let registry = crate::executor::CancelRegistry::default();
+        let observed = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker_registry = registry.clone();
+        let worker_observed = observed.clone();
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancel_registry(worker_registry);
+            engine.approve_plan().unwrap();
+            let mut exec = Waiting {
+                started: Some(started_tx),
+                observed: worker_observed,
+            };
+            let report = engine.step(&mut exec).expect("取消收尾必须成功");
+            assert_eq!(report.run_state, RunState::Cancelled);
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("执行器未启动");
+        let mut control_store = Store::open(&db).unwrap();
+        crate::control::cancel(&mut control_store, run, "test", &registry).unwrap();
+        worker.join().unwrap();
+
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "控制面取消必须触发 Engine 注册的 token"
+        );
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Cancelled));
+    }
+
+    #[test]
+    fn persisted_cancel_reaches_worker_without_shared_registry() {
+        struct Waiting {
+            started: Option<std::sync::mpsc::Sender<()>>,
+        }
+        impl Executor for Waiting {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                Ok(TaskOutcome::default())
+            }
+            fn execute_full(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+                cancel: &CancelToken,
+                _mailbox: &crate::executor::MailboxReceiver,
+            ) -> Result<TaskOutcome, ExecError> {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                }
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(ExecError("已取消".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let worker_db = db.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancellation_db(worker_db);
+            engine.approve_plan().unwrap();
+            let report = engine
+                .step(&mut Waiting {
+                    started: Some(started_tx),
+                })
+                .expect("取消收尾必须成功");
+            drop(engine);
+            let run_state = store.run_state(run).unwrap();
+            let tasks = store.task_states(run).unwrap();
+            assert_eq!(
+                report.run_state,
+                RunState::Cancelled,
+                "run={run_state:?} tasks={tasks:?} report={report:?}"
+            );
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("执行器未启动");
+        let mut control_store = Store::open(&db).unwrap();
+        crate::control::cancel(&mut control_store, run, "test", &Default::default()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            Store::open(&db).unwrap().run_state(run).unwrap(),
+            Some(RunState::Cancelled)
+        );
+    }
+
+    #[test]
+    fn persisted_cancel_reaps_real_parent_and_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let parent_file = dir.path().join("parent.pid");
+        let grandchild_file = dir.path().join("grandchild.pid");
+        let helper = crate::runtime::test_process::script(
+            dir.path(),
+            "resident.sh",
+            &format!(
+                "echo $$ > '{}'\ntrap '' TERM\nsleep 60 &\necho $! > '{}'\nwhile :; do sleep 1; done",
+                parent_file.display(),
+                grandchild_file.display()
+            ),
+        );
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let worker_db = db.clone();
+        let helper_path = helper.display().to_string();
+        let workspace = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::recover_stale(&mut store, run, None)
+                .unwrap()
+                .with_cancellation_db(&worker_db);
+            engine.approve_plan().unwrap();
+            let mut exec = crate::runtime::codex_exec::CodexExecExecutor::new(workspace);
+            exec.codex_bin = helper_path;
+            engine.step(&mut exec).expect("取消必须干净收尾")
+        });
+        let parent = crate::runtime::test_process::wait_pid(&parent_file, Duration::from_secs(5))
+            .expect("父进程未启动");
+        let grandchild =
+            crate::runtime::test_process::wait_pid(&grandchild_file, Duration::from_secs(5))
+                .expect("孙进程未启动");
+        assert!(crate::runtime::test_process::alive(parent));
+        assert!(crate::runtime::test_process::alive(grandchild));
+        crate::control::cancel(
+            &mut Store::open(&db).unwrap(),
+            run,
+            "test",
+            &Default::default(),
+        )
+        .unwrap();
+        let report = worker.join().unwrap();
+        assert_eq!(report.run_state, RunState::Cancelled);
+        assert!(crate::runtime::test_process::wait_dead(
+            parent,
+            Duration::from_secs(2)
+        ));
+        assert!(crate::runtime::test_process::wait_dead(
+            grandchild,
+            Duration::from_secs(2)
+        ));
+        assert_eq!(
+            Store::open(&db).unwrap().run_state(run).unwrap(),
+            Some(RunState::Cancelled)
+        );
+    }
+
+    fn cancellation_during_registration_window(parallel: bool) {
+        struct Observe;
+        impl Executor for Observe {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                Ok(TaskOutcome::default())
+            }
+            fn execute_full(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+                cancel: &CancelToken,
+                _mailbox: &crate::executor::MailboxReceiver,
+            ) -> Result<TaskOutcome, ExecError> {
+                assert!(cancel.is_cancelled(), "注册前取消必须在执行前可见");
+                Err(ExecError("已取消".into()))
+            }
+        }
+        struct ObserveFactory;
+        impl ExecutorFactory for ObserveFactory {
+            fn create(&self) -> Box<dyn Executor + Send> {
+                Box::new(Observe)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("window.db");
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let barrier = Arc::new(DispatchBarrier {
+            registered: std::sync::Mutex::new(false),
+            released: AtomicBool::new(false),
+            changed: std::sync::Condvar::new(),
+        });
+        let registry = crate::executor::CancelRegistry::default();
+        let worker_barrier = barrier.clone();
+        let worker_registry = registry.clone();
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_cancel_registry(worker_registry);
+            engine.dispatch_barrier = Some(worker_barrier);
+            engine.approve_plan().unwrap();
+            if parallel {
+                engine
+                    .step_parallel(&ObserveFactory, &mut crate::runtime::NoopSink, 1)
+                    .unwrap()
+            } else {
+                engine.step(&mut Observe).unwrap()
+            }
+        });
+        let mut registered = barrier.registered.lock().unwrap();
+        while !*registered {
+            registered = barrier.changed.wait(registered).unwrap();
+        }
+        drop(registered);
+        crate::control::cancel(
+            &mut Store::open(&db).unwrap(),
+            run,
+            "registration-window",
+            &registry,
+        )
+        .unwrap();
+        barrier.released.store(true, Ordering::SeqCst);
+        barrier.changed.notify_all();
+        assert_eq!(worker.join().unwrap().run_state, RunState::Cancelled);
+        assert_eq!(
+            Store::open(&db).unwrap().run_state(run).unwrap(),
+            Some(RunState::Cancelled)
+        );
+    }
+
+    #[test]
+    fn serial_cancel_after_running_before_worker_execution() {
+        cancellation_during_registration_window(false);
+    }
+
+    #[test]
+    fn parallel_cancel_after_running_before_worker_execution() {
+        cancellation_during_registration_window(true);
+    }
+
+    /// 取消落在“首次读取取消状态”与“注册 token”之间：注册后的二次同步
+    /// 必须发现取消意图，且不得让 worker 以未取消令牌开始执行。
+    fn cancellation_before_registration_is_observed(parallel: bool) {
+        struct NeverRun(Arc<AtomicBool>);
+        impl Executor for NeverRun {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(TaskOutcome::default())
+            }
+
+            fn execute_full(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+                _cancel: &CancelToken,
+                _mailbox: &crate::executor::MailboxReceiver,
+            ) -> Result<TaskOutcome, ExecError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(TaskOutcome::default())
+            }
+        }
+        struct NeverRunFactory(Arc<AtomicBool>);
+        impl ExecutorFactory for NeverRunFactory {
+            fn create(&self) -> Box<dyn Executor + Send> {
+                Box::new(NeverRun(self.0.clone()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("before-register.db");
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        Store::open(&db)
+            .unwrap()
+            .create_run(run, &plan, RunState::Draft)
+            .unwrap();
+        let barrier = Arc::new(DispatchBarrier {
+            registered: std::sync::Mutex::new(false),
+            released: AtomicBool::new(false),
+            changed: std::sync::Condvar::new(),
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let worker_barrier = barrier.clone();
+        let worker_db = db.clone();
+        let worker_ran = ran.clone();
+        let worker = std::thread::spawn(move || {
+            let mut store = Store::open(&worker_db).unwrap();
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_cancellation_db(&worker_db);
+            engine.pre_registration_barrier = Some(worker_barrier);
+            engine.approve_plan().unwrap();
+            if parallel {
+                engine
+                    .step_parallel(
+                        &NeverRunFactory(worker_ran),
+                        &mut crate::runtime::NoopSink,
+                        1,
+                    )
+                    .unwrap()
+            } else {
+                engine.step(&mut NeverRun(worker_ran)).unwrap()
+            }
+        });
+        let mut registered = barrier.registered.lock().unwrap();
+        while !*registered {
+            registered = barrier.changed.wait(registered).unwrap();
+        }
+        drop(registered);
+        crate::control::cancel(
+            &mut Store::open(&db).unwrap(),
+            run,
+            "before-register",
+            &Default::default(),
+        )
+        .unwrap();
+        barrier.released.store(true, Ordering::SeqCst);
+        barrier.changed.notify_all();
+        assert_eq!(worker.join().unwrap().run_state, RunState::Cancelled);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "注册前取消不得让 worker 以未取消令牌开始执行"
+        );
+        assert_eq!(
+            Store::open(&db).unwrap().run_state(run).unwrap(),
+            Some(RunState::Cancelled)
+        );
+    }
+
+    #[test]
+    fn serial_cancel_before_registration_is_observed() {
+        cancellation_before_registration_is_observed(false);
+    }
+
+    #[test]
+    fn parallel_cancel_before_registration_is_observed() {
+        cancellation_before_registration_is_observed(true);
     }
 
     #[test]
@@ -3499,6 +6075,50 @@ mod lease_engine_tests {
             .unwrap()
         };
         assert!(!accepted, "被接管后旧 worker 的结果必须被拒绝");
+    }
+
+    #[test]
+    fn takeover_rejects_previous_worker_dispatch_and_commit() {
+        use crate::executor::ScriptedExecutor;
+
+        let (mut store, run) = setup();
+        let task = store.load_plan(run).unwrap().unwrap().tasks[0].id;
+        let mut a = Engine::new(&mut store, run).unwrap();
+        a.approve_plan().unwrap();
+        a.acquire_lease_at("A", 1_000, 1_000).unwrap();
+        a.set_task_state_stub(task, TaskState::Running).unwrap();
+        let old_execution = a.begin_execution(task).unwrap();
+        a.set_task_state_stub(task, TaskState::Failed).unwrap();
+        a.set_task_state_stub(task, TaskState::Pending).unwrap();
+
+        crate::lease::acquire(a.store_mut(), run, "B", 5_000, 30_000).unwrap();
+
+        let error = a.step(&mut ScriptedExecutor::new()).unwrap_err();
+        assert!(matches!(error, EngineError::LeaseHeld(owner) if owner == "B"));
+        assert_eq!(
+            a.store.task_state(run, task).unwrap(),
+            Some(TaskState::Ready)
+        );
+
+        a.set_task_state_stub(task, TaskState::Running).unwrap();
+        let error = a
+            .commit_task(
+                &old_execution,
+                TaskState::Succeeded,
+                &crate::domain::AgentEvidence::default(),
+                "旧 owner 提交",
+                &mut StepReport {
+                    started: Vec::new(),
+                    succeeded: Vec::new(),
+                    failed: Vec::new(),
+                    skipped: Vec::new(),
+                    awaiting_human: Vec::new(),
+                    run_state: RunState::Running,
+                    events: Vec::new(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, EngineError::LeaseHeld(owner) if owner == "B"));
     }
 
     #[test]
@@ -3709,7 +6329,7 @@ mod rework_tests {
         let mut exec = ScriptedExecutor::new();
         let mut engine = Engine::new(&mut store, run).unwrap();
         engine.approve_plan().unwrap();
-        let _ = engine.step(&mut exec).unwrap(); // root 完成
+        engine.step(&mut exec).unwrap(); // root 完成
         let report = engine.step(&mut exec).unwrap(); // child 失败 -> 返工
 
         let rework_events: Vec<_> = engine
@@ -4083,12 +6703,14 @@ mod parallel_fix_tests {
         let mut forged = outcome();
         forged.evidence.checks.push(crate::domain::CheckResult {
             check_id: "fake".into(),
+            task_id: None,
             phase: CheckPhase::After,
             passed: true,
             exit_code: Some(0),
             output_ref: None,
+            reproduction_command: None,
             attempt: 0,
-            source: CheckSource::Engine, // 伪造
+            source: crate::domain::CheckSource::Engine, // 伪造
         });
         let mut exec = ScriptedExecutor::new().with("t", forged);
 
@@ -4151,6 +6773,540 @@ mod parallel_fix_tests {
         assert_eq!(
             store.task_state(run, plan.tasks[0].id).unwrap(),
             Some(TaskState::Pending)
+        );
+    }
+}
+
+#[cfg(test)]
+mod reproduction_link_tests {
+    use super::*;
+    use crate::domain::{Access, CheckPhase, CheckSource, TaskState};
+    use crate::executor::{ExecError, Executor, TaskOutcome, UpstreamInput};
+    use crate::plan::{Gate, Plan, TaskSpec};
+    use crate::store::Store;
+
+    fn workspace() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    struct MapFactory {
+        outcomes: Vec<(String, TaskOutcome)>,
+    }
+
+    impl crate::executor::ExecutorFactory for MapFactory {
+        fn create(&self) -> Box<dyn Executor + Send> {
+            let mut exec = crate::executor::ScriptedExecutor::new();
+            for (title, outcome) in &self.outcomes {
+                exec = exec.with(title, outcome.clone());
+            }
+            Box::new(exec)
+        }
+    }
+
+    #[test]
+    fn cross_attempt_baseline_is_linked_verbatim_and_retry_does_not_duplicate() {
+        struct Exec {
+            repro_calls: usize,
+            verify_calls: usize,
+        }
+        impl Executor for Exec {
+            fn execute_task(
+                &mut self,
+                task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                match task.title.as_str() {
+                    "repro" => {
+                        self.repro_calls += 1;
+                        let mut out = TaskOutcome::default();
+                        if self.repro_calls > 1 {
+                            out = out
+                                .check("repro", CheckPhase::Before, false)
+                                .reproduction_command("repro", "true");
+                        }
+                        Ok(out)
+                    }
+                    "fix" => {
+                        Ok(crate::executor::outcome().check("other", CheckPhase::Before, false))
+                    }
+                    "verify" => {
+                        self.verify_calls += 1;
+                        Ok(TaskOutcome::default())
+                    }
+                    _ => Ok(TaskOutcome::default()),
+                }
+            }
+        }
+
+        let mut repro = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        repro.max_attempts = 2;
+        let repro_id = repro.id;
+        let mut fix = TaskSpec::new("fix", "dev", Access::Write).depends_on(repro_id);
+        fix.max_attempts = 1;
+        let fix_id = fix.id;
+        let mut verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(fix_id)
+            .depends_on(repro_id)
+            .reproduction_source(repro_id)
+            .gate(Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        verify.max_attempts = 2;
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![repro, fix, verify],
+            max_parallel: 1,
+        };
+
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let ws = workspace();
+        {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            let mut exec = Exec {
+                repro_calls: 0,
+                verify_calls: 0,
+            };
+            drive(&mut engine, &mut exec, 32).unwrap();
+            assert_eq!(exec.verify_calls, 1, "复验任务只执行一次");
+        }
+
+        assert_eq!(
+            store.task_state(run, verify_id).unwrap(),
+            Some(TaskState::Succeeded)
+        );
+        let evidence = store.evidence(run, verify_id).unwrap();
+        assert_eq!(evidence.reproduction_links.len(), 1, "{:?}", evidence);
+        let link = &evidence.reproduction_links[0];
+        assert_eq!(link.task_id, repro_id);
+        assert_eq!(link.check_id, "repro");
+        assert_eq!(link.attempt, 2, "必须保留复现任务原始 attempt");
+
+        let baselines: Vec<_> = evidence
+            .checks
+            .iter()
+            .filter(|check| check.phase == CheckPhase::Before && check.check_id == "repro")
+            .collect();
+        assert_eq!(baselines.len(), 1, "基线不能被重复合并");
+        assert_eq!(baselines[0].task_id, Some(repro_id));
+        assert_eq!(baselines[0].attempt, 2, "基线不能被重标为复验任务代");
+        assert!(
+            evidence
+                .checks
+                .iter()
+                .all(|check| check.check_id != "other"),
+            "修复任务里的无关失败检查不能进入复验证据"
+        );
+    }
+
+    #[test]
+    fn multiple_gates_link_only_their_declared_reproduction_sources() {
+        let repro_a =
+            TaskSpec::new("repro-a", "dev", Access::Read).reproduction_baseline("repro-a");
+        let repro_b =
+            TaskSpec::new("repro-b", "dev", Access::Read).reproduction_baseline("repro-b");
+        let (id_a, id_b) = (repro_a.id, repro_b.id);
+        let fix = TaskSpec::new("fix", "dev", Access::Write)
+            .depends_on(id_a)
+            .depends_on(id_b);
+        let fix_id = fix.id;
+        let verify = TaskSpec::new("verify", "verifier", Access::Read)
+            .depends_on(fix_id)
+            .depends_on(id_a)
+            .depends_on(id_b)
+            .script("true", &[])
+            .gate(Gate::ReproductionChanged {
+                check_id: "repro-a".into(),
+            })
+            .gate(Gate::ReproductionChanged {
+                check_id: "repro-b".into(),
+            });
+        let verify_id = verify.id;
+        let mut verify = verify;
+        verify.max_attempts = 2;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![repro_a, repro_b, fix, verify],
+            max_parallel: 2,
+        };
+
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let ws = workspace();
+        let factory = MapFactory {
+            outcomes: vec![
+                (
+                    "repro-a".into(),
+                    crate::executor::outcome()
+                        .check("repro-a", CheckPhase::Before, false)
+                        .reproduction_command("repro-a", "false"),
+                ),
+                (
+                    "repro-b".into(),
+                    crate::executor::outcome()
+                        .check("repro-b", CheckPhase::Before, false)
+                        .reproduction_command("repro-b", "false"),
+                ),
+                (
+                    "fix".into(),
+                    crate::executor::outcome().check("other", CheckPhase::Before, false),
+                ),
+            ],
+        };
+        {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            let mut sink = crate::runtime::NoopSink;
+            for _ in 0..16 {
+                let report = engine.step_parallel(&factory, &mut sink, 2).unwrap();
+                if report.run_state == RunState::Reviewing {
+                    break;
+                }
+            }
+        }
+
+        let evidence = store.evidence(run, verify_id).unwrap();
+        assert_eq!(evidence.reproduction_links.len(), 2, "{:?}", evidence);
+        assert!(evidence
+            .reproduction_links
+            .iter()
+            .any(|link| link.task_id == id_a && link.check_id == "repro-a"));
+        assert!(evidence
+            .reproduction_links
+            .iter()
+            .any(|link| link.task_id == id_b && link.check_id == "repro-b"));
+        assert!(
+            evidence
+                .checks
+                .iter()
+                .all(|check| check.check_id != "other"),
+            "未声明为复现源的修复检查不能被链接"
+        );
+        assert!(evidence
+            .checks
+            .iter()
+            .filter(|check| check.phase == CheckPhase::Before)
+            .all(|check| check.source != CheckSource::Agent || check.task_id.is_some()));
+        for (source, check_id) in [(id_a, "repro-a"), (id_b, "repro-b")] {
+            let baselines = evidence
+                .checks
+                .iter()
+                .filter(|check| {
+                    check.task_id == Some(source)
+                        && check.check_id == check_id
+                        && check.phase == CheckPhase::Before
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(baselines.len(), 1, "每个来源只能有一份基线");
+            assert_eq!(baselines[0].attempt, 1, "并行提交不得重标原始 attempt");
+        }
+    }
+
+    #[test]
+    fn same_reproduction_command_closes_reproduce_fix_verify_chain() {
+        struct Fix(std::path::PathBuf);
+        impl Executor for Fix {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                std::fs::write(self.0.join("fixed"), "yes").unwrap();
+                Ok(crate::executor::outcome().artifact("diff"))
+            }
+        }
+        let ws = workspace();
+        let command = "test -f fixed && test \"$(cat fixed)\" = yes";
+        let reproduce = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        let reproduce_id = reproduce.id;
+        let fix = TaskSpec::new("fix", "dev", Access::Write)
+            .depends_on(reproduce_id)
+            .reproduction_source(reproduce_id)
+            .gate(Gate::ArtifactRequired {
+                kind: "diff".into(),
+            })
+            .gate(Gate::CommandCheck {
+                check_id: "repro".into(),
+                trust: crate::plan::CheckTrust::EngineOnly,
+            });
+        let fix_id = fix.id;
+        let mut verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(fix_id)
+            .depends_on(reproduce_id)
+            .reproduction_source(reproduce_id)
+            .gate(Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        verify.max_attempts = 2;
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![reproduce, fix, verify],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+        let mut repro_exec = crate::executor::ScriptedExecutor::new().with(
+            "repro",
+            crate::executor::outcome()
+                .check("repro", CheckPhase::Before, false)
+                .reproduction_command("repro", command),
+        );
+        engine.step(&mut repro_exec).unwrap();
+        let mut fix_exec = Fix(ws.path().to_path_buf());
+        drive(&mut engine, &mut fix_exec, 8).unwrap();
+        drop(engine);
+        assert_eq!(
+            store.task_state(run, verify_id).unwrap(),
+            Some(TaskState::Succeeded)
+        );
+        let before = store.evidence(run, reproduce_id).unwrap();
+        let before = before
+            .checks
+            .iter()
+            .find(|check| check.phase == CheckPhase::Before)
+            .unwrap();
+        assert_eq!(before.reproduction_command.as_deref(), Some(command));
+        let after = store.evidence(run, verify_id).unwrap();
+        assert_eq!(after.reproduction_links[0].command, command);
+        assert!(after.checks.iter().any(|check| {
+            check.phase == CheckPhase::After && check.passed && check.attempt == 1
+        }));
+    }
+
+    /// 真实适配器上报的失败命令 → 修复 → 复验重跑同一条命令。
+    #[test]
+    fn real_adapter_before_command_flows_to_same_command_verify() {
+        struct Fix(std::path::PathBuf);
+        impl Executor for Fix {
+            fn execute_task(
+                &mut self,
+                _task: &TaskSpec,
+                _upstream: &[UpstreamInput],
+                _sink: &mut dyn crate::runtime::ProcessSink,
+            ) -> Result<TaskOutcome, ExecError> {
+                std::fs::write(self.0.join("fixed"), "yes").unwrap();
+                Ok(crate::executor::outcome().artifact("diff"))
+            }
+        }
+
+        let ws = workspace();
+        let helper = crate::runtime::test_process::script(
+            ws.path(),
+            "agent.sh",
+            "echo '{\"type\":\"thread.started\",\"thread_id\":\"t\"}'\n\
+             echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"command_execution\",\"command\":\"test -f fixed\",\"aggregated_output\":\"missing\",\"exit_code\":1,\"status\":\"completed\"}}'",
+        );
+        let reproduce = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        let reproduce_id = reproduce.id;
+        let fix = TaskSpec::new("fix", "dev", Access::Write)
+            .depends_on(reproduce_id)
+            .reproduction_source(reproduce_id)
+            .gate(Gate::ArtifactRequired {
+                kind: "diff".into(),
+            });
+        let fix_id = fix.id;
+        let verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(fix_id)
+            .depends_on(reproduce_id)
+            .reproduction_source(reproduce_id)
+            .gate(Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![reproduce, fix, verify],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+
+        let mut codex = crate::runtime::codex_exec::CodexExecExecutor::new(ws.path());
+        codex.codex_bin = helper.display().to_string();
+        engine.step(&mut codex).unwrap();
+
+        let mut fix_exec = Fix(ws.path().to_path_buf());
+        drive(&mut engine, &mut fix_exec, 8).unwrap();
+        drop(engine);
+
+        assert_eq!(
+            store.task_state(run, verify_id).unwrap(),
+            Some(TaskState::Succeeded)
+        );
+        let baseline = store
+            .evidence(run, reproduce_id)
+            .unwrap()
+            .checks
+            .into_iter()
+            .find(|check| check.check_id == "repro" && check.phase == CheckPhase::Before)
+            .expect("真实适配器应产出 Before");
+        assert_eq!(
+            baseline.reproduction_command.as_deref(),
+            Some("test -f fixed")
+        );
+        let verify_evidence = store.evidence(run, verify_id).unwrap();
+        assert_eq!(
+            verify_evidence.reproduction_links[0].command,
+            "test -f fixed"
+        );
+        assert!(verify_evidence
+            .checks
+            .iter()
+            .any(|check| check.check_id == "repro"
+                && check.phase == CheckPhase::After
+                && check.passed));
+    }
+
+    #[test]
+    fn parallel_reproduction_retry_preserves_single_original_baseline() {
+        let ws = workspace();
+        let marker = ws.path().join("verify-attempt");
+        let reproduce = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        let reproduce_id = reproduce.id;
+        let fix = TaskSpec::new("fix", "dev", Access::Write).depends_on(reproduce_id);
+        let fix_id = fix.id;
+        let mut verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(fix_id)
+            .depends_on(reproduce_id)
+            .script(
+                &format!(
+                    "if test -f '{}'; then exit 0; else touch '{}'; exit 1; fi",
+                    marker.display(),
+                    marker.display()
+                ),
+                &[],
+            )
+            .gate(Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        verify.max_attempts = 2;
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![reproduce, fix, verify],
+            max_parallel: 2,
+        };
+        let factory = MapFactory {
+            outcomes: vec![(
+                "repro".into(),
+                crate::executor::outcome()
+                    .check("repro", CheckPhase::Before, false)
+                    .reproduction_command("repro", "false"),
+            )],
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        {
+            let mut engine = Engine::new(&mut store, run)
+                .unwrap()
+                .with_workspace(ws.path());
+            engine.approve_plan().unwrap();
+            for _ in 0..8 {
+                let report = engine
+                    .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+                    .unwrap();
+                if report.run_state == RunState::Reviewing {
+                    break;
+                }
+            }
+        }
+        let evidence = store.evidence(run, verify_id).unwrap();
+        assert_eq!(evidence.reproduction_links.len(), 1);
+        let baselines = evidence
+            .checks
+            .iter()
+            .filter(|check| check.phase == CheckPhase::Before)
+            .collect::<Vec<_>>();
+        assert_eq!(baselines.len(), 1, "{baselines:?}");
+        assert_eq!(baselines[0].attempt, 1);
+        assert_eq!(baselines[0].task_id, Some(reproduce_id));
+        assert_eq!(
+            store.task_runtime(run, verify_id).unwrap().unwrap().attempt,
+            2,
+            "测试必须实际制造复验重试"
+        );
+    }
+
+    #[test]
+    fn engine_accepts_upstream_attempt_two_on_first_verification_attempt() {
+        let mut repro = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+        repro.max_attempts = 2;
+        let repro_id = repro.id;
+        let verify = TaskSpec::new("verify", "dev", Access::Read)
+            .depends_on(repro_id)
+            .script("true", &[])
+            .gate(Gate::ReproductionChanged {
+                check_id: "repro".into(),
+            });
+        let verify_id = verify.id;
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![repro, verify],
+            max_parallel: 1,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let ws = workspace();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+        let mut missing = crate::executor::ScriptedExecutor::new();
+        engine.step(&mut missing).unwrap();
+        let mut baseline = crate::executor::ScriptedExecutor::new().with(
+            "repro",
+            crate::executor::outcome()
+                .check("repro", CheckPhase::Before, false)
+                .reproduction_command("repro", "false"),
+        );
+        engine.step(&mut baseline).unwrap();
+        engine.step(&mut baseline).unwrap();
+        drop(engine);
+        assert_eq!(
+            store.task_runtime(run, verify_id).unwrap().unwrap().attempt,
+            1,
+            "复验必须首次执行"
+        );
+        let evidence = store.evidence(run, verify_id).unwrap();
+        assert_eq!(evidence.reproduction_links[0].attempt, 2);
+        assert_eq!(
+            store.task_state(run, verify_id).unwrap(),
+            Some(TaskState::Succeeded)
         );
     }
 }

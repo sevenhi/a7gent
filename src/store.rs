@@ -34,6 +34,9 @@ pub enum StoreError {
         entity: &'static str,
         id: String,
     },
+    LeaseHeld {
+        owner: String,
+    },
     InvalidTransition {
         from: TaskState,
         to: TaskState,
@@ -64,6 +67,7 @@ impl std::fmt::Display for StoreError {
                 "数据库 schema 版本 {found} 高于本程序支持的 {supported}，请升级 a7gent"
             ),
             StoreError::NotFound { entity, id } => write!(f, "{entity} {id} 不存在"),
+            StoreError::LeaseHeld { owner } => write!(f, "Run 的执行租约由 {owner} 持有"),
             StoreError::InvalidTransition { from, to } => {
                 write!(f, "非法状态迁移: {from:?} -> {to:?}")
             }
@@ -147,7 +151,7 @@ impl Store {
         task_id: TaskId,
         text: &str,
     ) -> StoreResult<MailboxMessage> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let task_exists: Option<String> = tx
             .query_row(
                 "SELECT id FROM tasks WHERE run_id = ?1 AND id = ?2",
@@ -300,7 +304,7 @@ impl Store {
 
     /// 检查 Run、设备和租约后，在单事务内建立唯一绑定。
     pub fn bind_device_run(&mut self, run_id: RunId, device_id: &str) -> StoreResult<Device> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let run_exists: Option<String> = tx
             .query_row(
                 "SELECT id FROM runs WHERE id = ?1",
@@ -395,8 +399,19 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// 写事务必须用 `IMMEDIATE` 预取 RESERVED 锁。
+    ///
+    /// 默认的延迟事务会先取 SHARED 读锁，写入时再升级；此时若另一个连接
+    /// 也在写，会形成“双方各持一半锁”的死锁，SQLite 直接返回 BUSY，
+    /// `busy_timeout` 也帮不上忙。跨进程取消依赖多个连接并发写同一 DB，
+    /// 因此所有写事务都从这里开始。
+    fn write_tx(&mut self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        self.conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    }
+
     pub fn create_run(&mut self, run_id: RunId, plan: &Plan, state: RunState) -> StoreResult<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         tx.execute(
             "INSERT INTO runs (id, objective, workflow, workflow_version, max_parallel, state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -645,7 +660,7 @@ impl Store {
         reason: Option<&str>,
         ts_millis: i64,
     ) -> StoreResult<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let row = tx
             .query_row(
                 "SELECT state, attempts, evidence FROM tasks WHERE run_id = ?1 AND id = ?2",
@@ -714,7 +729,7 @@ impl Store {
         reason: &str,
         ts_millis: i64,
     ) -> StoreResult<bool> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let raw_state = tx
             .query_row(
                 "SELECT state FROM runs WHERE id = ?1",
@@ -821,7 +836,7 @@ impl Store {
         payload: serde_json::Value,
         ts_millis: i64,
     ) -> StoreResult<EventEnvelope> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         tx.execute(
             "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3",
             params![json(&next), run_id.to_string(), task_id.to_string()],
@@ -870,7 +885,26 @@ impl Store {
         payload: serde_json::Value,
         ts_millis: i64,
     ) -> StoreResult<EventEnvelope> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
+        // 状态校验必须在写事务内完成：调用方"先读后写"会与控制面取消
+        // 形成 TOCTOU，把已写入的终态（尤其 Cancelled）覆盖掉。
+        let raw_state: String = tx
+            .query_row(
+                "SELECT state FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "run",
+                id: run_id.to_string(),
+            })?;
+        let current: RunState = from_json("runs.state", &raw_state)?;
+        // 终态一旦写入不得被覆盖；其余迁移的合法性由调用方负责
+        // （测试/控制面会用 `transition_run_atomic` 做受控的初始状态设置）。
+        if current.is_terminal() && current != next {
+            return Err(StoreError::RunConflict(current));
+        }
         tx.execute(
             "UPDATE runs SET state = ?1 WHERE id = ?2",
             params![json(&next), run_id.to_string()],
@@ -1009,6 +1043,72 @@ impl Store {
         self.rework_count(run_id, task_id)
     }
 
+    /// 把指定任务重新排队为 Pending（仅当前为 Running 的任务），单事务。
+    ///
+    /// 用于并行 step 中因返工/预算耗尽而被取消的在途兄弟任务：它们本身没有失败，
+    /// 只是被连带取消，应回到 Pending 等下一轮重新派发。
+    /// 与 `rework_cascade` 不同：**不**递增 `tasks.generation` / `runs.generation`。
+    /// 返回被重置的任务 id。
+    pub(crate) fn reset_tasks_for_redispatch(
+        &mut self,
+        run_id: RunId,
+        ids: &[TaskId],
+        reason: &str,
+        ts_millis: i64,
+    ) -> StoreResult<Vec<TaskId>> {
+        let tx = self.write_tx()?;
+        let mut reset = Vec::new();
+        for id in ids {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM tasks WHERE run_id = ?1 AND id = ?2",
+                    params![run_id.to_string(), id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else { continue };
+            let state: TaskState = from_json("tasks.state", &raw)?;
+            if state != TaskState::Running {
+                continue;
+            }
+
+            tx.execute(
+                "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3",
+                params![
+                    json(&TaskState::Pending),
+                    run_id.to_string(),
+                    id.to_string()
+                ],
+            )?;
+            let next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
+                params![run_id.to_string()],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO events
+                    (run_id, sequence, event_id, ts_millis, task_id, actor, kind, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'core', 'task.rework_requeue', ?6)",
+                params![
+                    run_id.to_string(),
+                    next_seq,
+                    EventId::new().to_string(),
+                    ts_millis,
+                    id.to_string(),
+                    serde_json::json!({
+                        "from": state,
+                        "to": "pending",
+                        "reason": reason,
+                    })
+                    .to_string(),
+                ],
+            )?;
+            reset.push(*id);
+        }
+        tx.commit()?;
+        Ok(reset)
+    }
+
     /// 级联重置：把 `upstream` 及其**全部后代**重置为 Pending，单事务。
     ///
     /// 为什么是"全部后代"而不只是通往失败点的那条路径：
@@ -1036,7 +1136,7 @@ impl Store {
             }
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let mut reset = Vec::new();
         for id in targets {
             let raw: Option<String> = tx
@@ -1130,7 +1230,37 @@ impl Store {
         run_id: RunId,
         task_id: TaskId,
     ) -> StoreResult<crate::domain::ExecutionId> {
-        let tx = self.conn.transaction()?;
+        self.begin_execution_for(run_id, task_id, None)
+    }
+
+    /// 分配执行身份时原子校验租约持有者与代际，旧 owner 不能借当前代际续跑。
+    pub fn begin_execution_for(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        expected: Option<(&str, u64)>,
+    ) -> StoreResult<crate::domain::ExecutionId> {
+        let tx = self.write_tx()?;
+        if let Some((owner, generation)) = expected {
+            let current: Option<(Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT lease_owner, generation FROM runs WHERE id = ?1",
+                    params![run_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((current_owner, current_generation)) = current else {
+                return Err(StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                });
+            };
+            if current_owner.as_deref() != Some(owner) || current_generation as u64 != generation {
+                return Err(StoreError::LeaseHeld {
+                    owner: current_owner.unwrap_or_else(|| "无人持有".into()),
+                });
+            }
+        }
         tx.execute(
             "UPDATE tasks SET attempts = attempts + 1 WHERE run_id = ?1 AND id = ?2",
             params![run_id.to_string(), task_id.to_string()],
@@ -1156,7 +1286,7 @@ impl Store {
         exec: &crate::domain::ExecutionId,
         ts_millis: i64,
     ) -> StoreResult<crate::domain::CommitOutcome> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let current: Option<(String, i64)> = tx
             .query_row(
                 "SELECT state, attempts FROM tasks WHERE run_id = ?1 AND id = ?2",
@@ -1268,7 +1398,39 @@ impl Store {
         payload: serde_json::Value,
         ts_millis: i64,
     ) -> StoreResult<crate::domain::CommitOutcome> {
-        let tx = self.conn.transaction()?;
+        let empty = crate::domain::AgentEvidence::default();
+        let (agent, engine) = match source {
+            crate::domain::CheckSource::Agent => (evidence, &empty),
+            crate::domain::CheckSource::Engine => (&empty, evidence),
+        };
+        self.commit_execution_parts(
+            exec,
+            next,
+            agent,
+            engine,
+            &[],
+            actor,
+            kind,
+            payload,
+            ts_millis,
+        )
+    }
+
+    /// 提交一次执行的**增量**证据：Agent 证据、引擎证据与复现链接在同一事务内合并。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_execution_parts(
+        &mut self,
+        exec: &crate::domain::ExecutionId,
+        next: TaskState,
+        agent_evidence: &crate::domain::AgentEvidence,
+        engine_evidence: &crate::domain::AgentEvidence,
+        reproduction_links: &[crate::domain::ReproductionLink],
+        actor: &str,
+        kind: &str,
+        payload: serde_json::Value,
+        ts_millis: i64,
+    ) -> StoreResult<crate::domain::CommitOutcome> {
+        let tx = self.write_tx()?;
 
         // 1. 栅栏校验
         let row: Option<(String, i64)> = tx
@@ -1343,7 +1505,43 @@ impl Store {
             )?;
             from_json("tasks.evidence", &raw)?
         };
-        merged.merge_agent_at_with_source(evidence, *exec, source);
+        merged.merge_agent_at(agent_evidence, *exec);
+        merged.merge_engine_at(engine_evidence, *exec);
+        for link in reproduction_links {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT evidence FROM tasks WHERE run_id = ?1 AND id = ?2",
+                    params![exec.run_id.to_string(), link.task_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let source: crate::domain::TaskEvidence = match raw {
+                Some(raw) => from_json("tasks.evidence", &raw)?,
+                None => {
+                    return Err(StoreError::Corrupt {
+                        field: "reproduction_link.task_id",
+                        raw: link.task_id.to_string(),
+                    })
+                }
+            };
+            let check = source
+                .checks
+                .iter()
+                .rev()
+                .find(|check| {
+                    check.task_id == Some(link.task_id)
+                        && check.attempt == link.attempt
+                        && check.check_id == link.check_id
+                        && check.phase == crate::domain::CheckPhase::Before
+                        && !check.passed
+                })
+                .cloned()
+                .ok_or_else(|| StoreError::Corrupt {
+                    field: "reproduction_link.check",
+                    raw: format!("{}#{}@{}", link.task_id, link.check_id, link.attempt),
+                })?;
+            merged.merge_reproduction_link(link, &check);
+        }
         tx.execute(
             "UPDATE tasks SET evidence = ?1, state = ?2 WHERE run_id = ?3 AND id = ?4",
             params![
@@ -1398,7 +1596,7 @@ impl Store {
         payload: serde_json::Value,
         ts_millis: i64,
     ) -> StoreResult<crate::store::EventEnvelope> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         tx.execute(
             "UPDATE tasks SET state = ?1 WHERE run_id = ?2 AND id = ?3",
             params![json(&next), run_id.to_string(), task_id.to_string()],
@@ -1453,7 +1651,7 @@ impl Store {
         payload: serde_json::Value,
         ts_millis: i64,
     ) -> StoreResult<EventEnvelope> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let next: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
             params![run_id.to_string()],
@@ -1736,7 +1934,9 @@ mod tests {
                 run,
                 task,
                 &CheckResult {
+                    reproduction_command: None,
                     check_id: "c".into(),
+                    task_id: None,
                     phase: crate::domain::CheckPhase::After,
                     passed: true,
                     exit_code: Some(0),

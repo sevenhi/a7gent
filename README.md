@@ -48,7 +48,9 @@ a7gent 是一个流程驱动的多 Agent 工作台：用户给出目标，系统
 - **真实并行** —— 只读任务并行、写入任务串行，并发下事件顺序确定
 - **双 Agent 运行时** —— Codex 与 Claude Code 的协议差异全部收敛在 parser 内，事件形状统一
 - **过程可视化** —— 事件来自真实运行录制的 fixture（不是从文档猜的），`summary` 给人看、`detail` 给机器看
-- **零外部依赖** —— SQLite 已 bundled，只需 Rust stable
+- **运行时无外部服务依赖** —— SQLite 以 bundled 源码编译内嵌，无需单独安装数据库服务
+- **跨进程取消** —— `run --db` 与 `serve --db` 使用同一 SQLite；控制面取消由执行器轮询并终止整个进程组
+- **同命令复验** —— 复现保存失败命令，修复与复验重跑该命令；并行执行器不可协作时记录 `worker.abandoned` 并永久丢弃迟到结果，不保证外部副作用已停止
 
 ## 快速开始
 
@@ -56,9 +58,11 @@ a7gent 是一个流程驱动的多 Agent 工作台：用户给出目标，系统
 
 | 依赖 | 版本 |
 | --- | --- |
-| Rust | stable（rustup 安装即可） |
+| Rust | 1.100.1（由 rust-toolchain.toml 固定，rustup 自动安装） |
+| C 编译器与链接器 | `cc`、`ar`（构建 bundled SQLite 需要） |
 
-无其他系统依赖。真实模式需要本机已安装对应 Agent CLI（`codex` 或 `claude`）。
+目前支持 Linux x86_64（`runner.rs` 使用 Unix API）；macOS 未验证，Windows 不支持。
+真实模式需要本机已安装对应 Agent CLI（`codex` 或 `claude`）。
 
 ### 安装
 

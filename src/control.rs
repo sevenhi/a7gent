@@ -11,7 +11,7 @@
 //! - 所有动作写事件，可审计。
 
 use crate::domain::{RunId, RunState, TaskId, TaskState};
-use crate::executor::MailboxRegistry;
+use crate::executor::{CancelRegistry, MailboxRegistry};
 use crate::store::{Store, StoreError};
 
 #[derive(Debug)]
@@ -89,7 +89,13 @@ pub fn send_mailbox(
 /// 取消整次运行：所有非终态任务 → Cancelled，Run → Cancelled。
 ///
 /// 幂等：已 Cancelled 再调用直接返回 Ok。
-pub fn cancel(store: &mut Store, run_id: RunId, reason: &str) -> ControlResult<()> {
+pub fn cancel(
+    store: &mut Store,
+    run_id: RunId,
+    reason: &str,
+    cancels: &CancelRegistry,
+) -> ControlResult<()> {
+    cancels.cancel_run(run_id);
     store.cancel_run_atomic(run_id, reason, now())?;
     Ok(())
 }
@@ -281,7 +287,13 @@ mod tests {
             .transition_task_atomic_stub(run, task, TaskState::Running)
             .unwrap();
 
-        cancel(&mut store, run, "用户中止").unwrap();
+        cancel(
+            &mut store,
+            run,
+            "用户中止",
+            &crate::executor::CancelRegistry::default(),
+        )
+        .unwrap();
 
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Cancelled));
         assert_eq!(
@@ -304,8 +316,9 @@ mod tests {
                 0,
             )
             .unwrap();
-        cancel(&mut store, run, "a").unwrap();
-        cancel(&mut store, run, "b").unwrap();
+        let cancels = crate::executor::CancelRegistry::default();
+        cancel(&mut store, run, "a", &cancels).unwrap();
+        cancel(&mut store, run, "b", &cancels).unwrap();
         let n = store
             .events(run)
             .unwrap()
@@ -313,6 +326,32 @@ mod tests {
             .filter(|e| e.kind == "run.cancelled")
             .count();
         assert_eq!(n, 1, "取消事件只应写一次");
+    }
+
+    /// 控制面取消必须触达同进程内注册的活动执行令牌。
+    #[test]
+    fn cancel_triggers_registered_cancel_tokens() {
+        let (mut store, run, task) = setup();
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Running,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        store
+            .transition_task_atomic_stub(run, task, TaskState::Running)
+            .unwrap();
+
+        let token = crate::executor::CancelToken::new();
+        let cancels = crate::executor::CancelRegistry::default();
+        let _registration = cancels.register(run, task, token.clone());
+        cancel(&mut store, run, "用户中止", &cancels).unwrap();
+
+        assert!(token.is_cancelled(), "控制面取消应触发已注册 token");
     }
 
     /// 暂停不再因为"有任务在跑"而失败。

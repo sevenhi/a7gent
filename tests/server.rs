@@ -336,11 +336,10 @@ fn f5_snapshot_reports_pending_human_gate() {
         let mut exec = ScriptedExecutor::new()
             .with(
                 "复现问题",
-                outcome().check("repro", CheckPhase::Before, false).check(
-                    "repro",
-                    CheckPhase::After,
-                    true,
-                ),
+                outcome()
+                    .check("repro", CheckPhase::Before, false)
+                    .reproduction_command("repro", "true")
+                    .check("repro", CheckPhase::After, true),
             )
             .with("定位根因", outcome().artifact("root_cause"))
             .with(
@@ -353,12 +352,15 @@ fn f5_snapshot_reports_pending_human_gate() {
                 "同场景复验",
                 outcome()
                     .artifact("verification")
+                    .check("repro", CheckPhase::After, true)
                     .check("tests", CheckPhase::After, true),
             )
             .with(
                 "独立审查",
                 outcome().review("reviewer", a7gent::domain::Verdict::Pass),
             );
+        drive(&mut engine, &mut exec, 16).unwrap();
+        engine.approve(plan.tasks[4].id).unwrap();
         drive(&mut engine, &mut exec, 16).unwrap();
     }
 
@@ -475,11 +477,10 @@ fn u3_approve_advances_state() {
         let mut exec = ScriptedExecutor::new()
             .with(
                 "复现问题",
-                outcome().check("repro", CheckPhase::Before, false).check(
-                    "repro",
-                    CheckPhase::After,
-                    true,
-                ),
+                outcome()
+                    .check("repro", CheckPhase::Before, false)
+                    .reproduction_command("repro", "true")
+                    .check("repro", CheckPhase::After, true),
             )
             .with("定位根因", outcome().artifact("root_cause"))
             .with(
@@ -492,12 +493,15 @@ fn u3_approve_advances_state() {
                 "同场景复验",
                 outcome()
                     .artifact("verification")
+                    .check("repro", CheckPhase::After, true)
                     .check("tests", CheckPhase::After, true),
             )
             .with(
                 "独立审查",
                 outcome().review("reviewer", a7gent::domain::Verdict::Pass),
             );
+        drive(&mut engine, &mut exec, 16).unwrap();
+        engine.approve(plan.tasks[4].id).unwrap();
         drive(&mut engine, &mut exec, 16).unwrap();
         engine.awaiting_tasks().unwrap()
     };

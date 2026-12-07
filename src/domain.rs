@@ -193,10 +193,16 @@ pub enum CheckPhase {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CheckResult {
     pub check_id: String,
+    /// 产出该检查的任务。复现基线跨任务引用时用于精确匹配来源。
+    #[serde(default)]
+    pub task_id: Option<TaskId>,
     pub phase: CheckPhase,
     pub passed: bool,
     pub exit_code: Option<i32>,
     pub output_ref: Option<String>,
+    /// 复现任务实际执行的失败命令；由 Core 保留到复验链接。
+    #[serde(default)]
+    pub reproduction_command: Option<String>,
     /// 归属：哪一次执行产生的。
     #[serde(default)]
     pub attempt: u32,
@@ -297,6 +303,17 @@ impl CommitOutcome {
     }
 }
 
+/// 复验显式引用的修复前检查；attempt 保留复现任务原始代际。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproductionLink {
+    pub task_id: TaskId,
+    pub attempt: u32,
+    pub check_id: String,
+    /// Before 对应的实际失败命令；复验只能重跑它。
+    #[serde(default)]
+    pub command: String,
+}
+
 /// 门禁求值使用的完整证据 = Agent 证据 + Core 记录的人工放行。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -304,6 +321,7 @@ pub struct TaskEvidence {
     pub artifacts: Vec<Artifact>,
     pub checks: Vec<CheckResult>,
     pub reviews: Vec<Review>,
+    pub reproduction_links: Vec<ReproductionLink>,
     /// 被审任务的执行身份，由 Core 在派发审查任务时冻结。
     /// 缺失时无法证明独立，评审门禁保守拒绝。
     pub review_subject_execution: Option<ExecutionId>,
@@ -364,6 +382,7 @@ impl TaskEvidence {
         }
         for c in &agent.checks {
             let mut c = c.clone();
+            c.task_id = Some(execution.task_id);
             c.attempt = execution.attempt;
             // 安全规则：`Engine` 来源**只能由引擎自己声明**。
             // - 若调用方声明本次是 Engine（source=Engine），保留证据里的 Engine，其余降级为 Agent
@@ -381,6 +400,28 @@ impl TaskEvidence {
             // 身份只能来自 Core 的执行上下文，不能信 Agent 自填。
             r.execution = Some(execution);
             self.reviews.push(r);
+        }
+    }
+
+    /// 仅复制 Core 已验证来源的复现基线，避免把整份上游证据重标为当前代。
+    pub fn merge_reproduction_link(&mut self, link: &ReproductionLink, check: &CheckResult) {
+        let same_link = |candidate: &ReproductionLink| {
+            candidate.task_id == link.task_id
+                && candidate.attempt == link.attempt
+                && candidate.check_id == link.check_id
+        };
+        let same_check = |candidate: &CheckResult| {
+            candidate.task_id == check.task_id
+                && candidate.attempt == check.attempt
+                && candidate.check_id == check.check_id
+                && candidate.phase == check.phase
+                && candidate.output_ref == check.output_ref
+        };
+        if !self.reproduction_links.iter().any(same_link) {
+            self.reproduction_links.push(link.clone());
+        }
+        if !self.checks.iter().any(same_check) {
+            self.checks.push(check.clone());
         }
     }
 
@@ -482,10 +523,12 @@ mod tests {
             &AgentEvidence {
                 checks: vec![CheckResult {
                     check_id: "script".into(),
+                    task_id: None,
                     phase: CheckPhase::After,
                     passed: true,
                     exit_code: Some(0),
                     output_ref: None,
+                    reproduction_command: None,
                     attempt: 0,
                     source: CheckSource::Engine,
                 }],

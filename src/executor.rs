@@ -8,6 +8,10 @@ use crate::domain::{
 };
 use crate::plan::TaskSpec;
 use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// 执行器返回的结果。Agent 只能提交证据，不能直接声明任务成功。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -422,6 +426,236 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.inner.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+/// 让子进程成为独立进程组组长，取消时可以连同它启动的孙进程一起终止。
+pub(crate) fn process_group(cmd: &mut Command) -> &mut Command {
+    cmd.process_group(0)
+}
+
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+const ESRCH: i32 = 3;
+#[cfg(test)]
+const EINVAL: i32 = 22;
+
+fn signal_process_group(pid: u32, signal: i32) -> std::io::Result<()> {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let result = unsafe { kill(-(pid as i32), signal) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(ESRCH) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// 先 TERM 整个进程组，短暂等待后再 KILL 兜底。ESRCH 视为已经退出。
+pub(crate) fn terminate_process_group(pid: u32) -> Result<(), String> {
+    terminate_process_group_with(pid, signal_process_group)
+}
+
+fn terminate_process_group_with(
+    pid: u32,
+    signal: fn(u32, i32) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let term_error = signal(pid, SIGTERM)
+        .err()
+        .map(|error| format!("向进程组发送 TERM 失败: {error}"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let kill_error = signal(pid, SIGKILL)
+        .err()
+        .map(|error| format!("向进程组发送 KILL 失败: {error}"));
+    match (term_error, kill_error) {
+        (None, None) => Ok(()),
+        (Some(term), Some(kill)) => Err(format!("{term}; {kill}")),
+        (Some(error), None) | (None, Some(error)) => Err(error),
+    }
+}
+
+/// 有界回收直接子进程；超时后明确交回 Child，绝不静默宣称已回收。
+pub(crate) fn wait_child_bounded(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Result<Option<std::process::ExitStatus>, String> {
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(format!("等待子进程退出失败: {error}")),
+        }
+    }
+}
+
+/// 在后台线程里阻塞读取 stdout，主线程用有界 `recv_timeout` 收行。
+///
+/// 直接把 `lines()` 放在执行线程里时，若子进程既不再输出、又因信号失败而
+/// 持续存活，主线程会永远卡在 `read` 上，后面的有界 `wait` 根本执行不到。
+/// 把读取隔离到独立线程后，主线程可以按取消状态主动退出，并在回收超时后
+/// 明确报告"未回收"；被放弃的读取线程随子进程存活而泄漏，属有意隔离。
+pub(crate) fn spawn_line_reader<R>(
+    reader: R,
+) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<String>>>
+where
+    R: std::io::BufRead + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("a7-stdout-reader".into())
+        .spawn(move || {
+            for line in reader.lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(receiver)
+}
+
+/// 取消监视器只按 PID 给进程组发信号，不持有 `Child`，也不参与 wait/reap。
+pub(crate) struct ChildCancellation {
+    finished: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    monitor: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ChildCancellation {
+    /// 启动监视器；`terminate` 允许注入进程组终止函数（测试模拟 TERM/KILL 失败）。
+    pub(crate) fn watch_with(
+        pid: u32,
+        cancel: &CancelToken,
+        terminate: fn(u32) -> Result<(), String>,
+    ) -> Self {
+        let finished = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        let monitor_finished = finished.clone();
+        let monitor_cancelled = cancelled.clone();
+        let monitor_error = error.clone();
+        let cancel = cancel.clone();
+        let monitor = std::thread::spawn(move || {
+            while !monitor_finished.load(Ordering::SeqCst) {
+                if cancel.is_cancelled() {
+                    if let Err(error) = terminate(pid) {
+                        *monitor_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+                    }
+                    monitor_cancelled.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        Self {
+            finished,
+            cancelled,
+            error,
+            monitor: Some(monitor),
+        }
+    }
+
+    /// 停止监视并等待监视线程退出。应在进程被 reaped 之前调用，避免 PID 复用后误杀。
+    pub(crate) fn finish(&mut self) {
+        self.finished.store(true, Ordering::SeqCst);
+        if let Some(monitor) = self.monitor.take() {
+            let _ = monitor.join();
+        }
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn termination_error(&self) -> Option<String> {
+        self.error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for ChildCancellation {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// 按 `(run_id, task_id)` 注册正在执行的任务令牌，控制面取消时能找到并触发它们。
+#[derive(Clone, Default)]
+pub struct CancelRegistry {
+    inner: Arc<Mutex<BTreeMap<(crate::domain::RunId, TaskId), CancelToken>>>,
+}
+
+pub(crate) struct CancelRegistration {
+    registry: CancelRegistry,
+    key: (crate::domain::RunId, TaskId),
+    token: CancelToken,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        let mut active = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active
+            .get(&self.key)
+            .is_some_and(|token| token.same(&self.token))
+        {
+            active.remove(&self.key);
+        }
+    }
+}
+
+impl CancelRegistry {
+    pub(crate) fn register(
+        &self,
+        run_id: crate::domain::RunId,
+        task_id: TaskId,
+        token: CancelToken,
+    ) -> CancelRegistration {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((run_id, task_id), token.clone());
+        CancelRegistration {
+            registry: self.clone(),
+            key: (run_id, task_id),
+            token,
+        }
+    }
+
+    pub(crate) fn cancel_run(&self, run_id: crate::domain::RunId) -> usize {
+        let tokens: Vec<CancelToken> = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|((run, _), _)| *run == run_id)
+            .map(|(_, token)| token.clone())
+            .collect();
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
 }
 
 /// 并行执行需要的工厂：每个任务一个独立执行器（`&mut` 不能跨线程共享）。
@@ -585,6 +819,8 @@ impl Executor for DelayedExecutor {
     }
 }
 
+/// 默认 execute_full 只承诺 execute_task 返回；无法中途取消的实现必须声明为不可协作。
+/// 引擎据此在并行截止时隔离 worker，而不是永久 join。
 impl ExecutorFactory for ScriptedFactory {
     fn create(&self) -> Box<dyn Executor + Send> {
         Box::new(DelayedExecutor {
@@ -696,10 +932,12 @@ impl TaskOutcome {
     pub fn check(mut self, check_id: &str, phase: CheckPhase, passed: bool) -> Self {
         self.evidence.checks.push(CheckResult {
             check_id: check_id.to_string(),
+            task_id: None,
             phase,
             passed,
             exit_code: Some(if passed { 0 } else { 1 }),
             output_ref: Some(format!("ref://check/{check_id}")),
+            reproduction_command: None,
             attempt: 0,
             // 脚本化执行器模拟的是"Agent 报告"，真实引擎执行请用 `check_by_engine`。
             source: crate::domain::CheckSource::Agent,
@@ -707,14 +945,29 @@ impl TaskOutcome {
         self
     }
 
+    pub fn reproduction_command(mut self, check_id: &str, command: &str) -> Self {
+        if let Some(check) = self
+            .evidence
+            .checks
+            .iter_mut()
+            .rev()
+            .find(|check| check.check_id == check_id && check.phase == CheckPhase::Before)
+        {
+            check.reproduction_command = Some(command.to_string());
+        }
+        self
+    }
+
     /// 标记为"引擎自己跑出来的"检查（可信来源）。
     pub fn check_by_engine(mut self, check_id: &str, passed: bool, exit_code: Option<i32>) -> Self {
         self.evidence.checks.push(CheckResult {
             check_id: check_id.to_string(),
+            task_id: None,
             phase: CheckPhase::After,
             passed,
             exit_code,
             output_ref: None,
+            reproduction_command: None,
             attempt: 0,
             source: crate::domain::CheckSource::Engine,
         });
@@ -761,6 +1014,41 @@ mod tests {
             exec.execute_task(&task, &[], &mut crate::runtime::NoopSink)
                 .unwrap(),
             TaskOutcome::default()
+        );
+    }
+
+    #[test]
+    fn process_group_kill_failure_is_reported() {
+        let error = signal_process_group(1, -1).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(EINVAL));
+    }
+
+    #[test]
+    fn term_failure_still_attempts_kill() {
+        static SIGNALS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+        fn record(_pid: u32, signal: i32) -> std::io::Result<()> {
+            SIGNALS.lock().unwrap().push(signal);
+            Err(std::io::Error::from_raw_os_error(1))
+        }
+        let error = terminate_process_group_with(123, record).unwrap_err();
+        assert!(error.contains("TERM") && error.contains("KILL"), "{error}");
+        assert_eq!(*SIGNALS.lock().unwrap(), vec![SIGTERM, SIGKILL]);
+    }
+
+    #[test]
+    fn bounded_wait_reports_live_child() {
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        let result = wait_child_bounded(&mut child, std::time::Duration::from_millis(20)).unwrap();
+        assert!(result.is_none());
+        terminate_process_group(pid).unwrap();
+        assert!(
+            wait_child_bounded(&mut child, std::time::Duration::from_secs(2))
+                .unwrap()
+                .is_some()
         );
     }
 }

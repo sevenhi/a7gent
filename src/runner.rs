@@ -7,6 +7,7 @@
 
 use crate::domain::{CheckPhase, CheckResult, CheckSource};
 use crate::plan::CheckSpec;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,6 +31,15 @@ pub struct CheckRun {
 /// - 输出截断到 `MAX_OUTPUT_BYTES`；
 /// - 结果标记 `source: Engine`、`attempt` 由调用方赋值。
 pub fn run_check(spec: &CheckSpec, cwd: &Path, attempt: u32) -> CheckRun {
+    run_check_cancellable(spec, cwd, attempt, None)
+}
+
+pub fn run_check_cancellable(
+    spec: &CheckSpec,
+    cwd: &Path,
+    attempt: u32,
+    cancel: Option<&crate::executor::CancelToken>,
+) -> CheckRun {
     let started = Instant::now();
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
@@ -48,10 +58,12 @@ pub fn run_check(spec: &CheckSpec, cwd: &Path, attempt: u32) -> CheckRun {
                 spec: spec.clone(),
                 result: CheckResult {
                     check_id: spec.check_id.clone(),
+                    task_id: None,
                     phase: CheckPhase::After,
                     passed: false,
                     exit_code: None,
                     output_ref: Some(format!("spawn failed: {e}")),
+                    reproduction_command: None,
                     attempt,
                     source: CheckSource::Engine,
                 },
@@ -59,14 +71,43 @@ pub fn run_check(spec: &CheckSpec, cwd: &Path, attempt: u32) -> CheckRun {
             };
         }
     };
+    let mut stdout = child.stdout.take().expect("piped stdout must be available");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        (stdout, result)
+    });
+    let mut stderr = child.stderr.take().expect("piped stderr must be available");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stderr.read_to_end(&mut bytes).map(|_| bytes);
+        (stderr, result)
+    });
 
     // 简单超时：轮询等待，超时则 kill。
     let timeout = Duration::from_secs(spec.timeout_secs.max(1));
     let mut timed_out = false;
+    // 取消/超时后 kill 仍未确认退出的回收上限；超限后不再无界等待。
+    let reap_limit = Duration::from_secs(2);
+    let mut unreaped_note: Option<&'static str> = None;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
+                if cancel.is_some_and(crate::executor::CancelToken::is_cancelled) {
+                    unsafe {
+                        libc_kill(-(child.id() as i32), 9);
+                    }
+                    let _ = child.kill();
+                    if crate::executor::wait_child_bounded(&mut child, reap_limit)
+                        .map(|reaped| reaped.is_some())
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                    unreaped_note = Some("[取消后进程未在 2 秒内退出，输出不可用]");
+                    break;
+                }
                 if started.elapsed() >= timeout {
                     // 杀整个进程组，避免孙进程存活导致读取阻塞。
                     let pid = child.id() as i32;
@@ -75,7 +116,13 @@ pub fn run_check(spec: &CheckSpec, cwd: &Path, attempt: u32) -> CheckRun {
                     }
                     let _ = child.kill();
                     timed_out = true;
-                    let _ = child.wait();
+                    if crate::executor::wait_child_bounded(&mut child, reap_limit)
+                        .map(|reaped| reaped.is_some())
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                    unreaped_note = Some("[超时后进程未在 2 秒内退出，输出不可用]");
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -84,12 +131,42 @@ pub fn run_check(spec: &CheckSpec, cwd: &Path, attempt: u32) -> CheckRun {
         }
     }
 
-    let out = child.wait_with_output().ok();
-    let exit_code = out.as_ref().and_then(|o| o.status.code());
+    if let Some(note) = unreaped_note {
+        // 子进程未被确认回收，读取线程可能永远等不到 EOF：丢弃 JoinHandle，不 join。
+        drop(stdout_reader);
+        drop(stderr_reader);
+        return CheckRun {
+            spec: spec.clone(),
+            result: CheckResult {
+                check_id: spec.check_id.clone(),
+                task_id: None,
+                phase: CheckPhase::After,
+                passed: false,
+                exit_code: None,
+                output_ref: Some(note.to_string()),
+                reproduction_command: None,
+                attempt,
+                source: CheckSource::Engine,
+            },
+            output: note.to_string(),
+        };
+    }
+
+    let (stdout_pipe, stdout) = stdout_reader.join().expect("stdout reader thread panicked");
+    let (stderr_pipe, stderr) = stderr_reader.join().expect("stderr reader thread panicked");
+    child.stdout = Some(stdout_pipe);
+    child.stderr = Some(stderr_pipe);
+    let exit_code = child
+        .try_wait()
+        .ok()
+        .flatten()
+        .and_then(|status| status.code());
     let mut combined = String::new();
-    if let Some(o) = &out {
-        combined.push_str(&String::from_utf8_lossy(&o.stdout));
-        combined.push_str(&String::from_utf8_lossy(&o.stderr));
+    if let Ok(stdout) = stdout {
+        combined.push_str(&String::from_utf8_lossy(&stdout));
+    }
+    if let Ok(stderr) = stderr {
+        combined.push_str(&String::from_utf8_lossy(&stderr));
     }
     if timed_out {
         combined.push_str(&format!(
@@ -104,6 +181,7 @@ pub fn run_check(spec: &CheckSpec, cwd: &Path, attempt: u32) -> CheckRun {
         spec: spec.clone(),
         result: CheckResult {
             check_id: spec.check_id.clone(),
+            task_id: None,
             phase: CheckPhase::After,
             passed,
             exit_code,
@@ -112,6 +190,7 @@ pub fn run_check(spec: &CheckSpec, cwd: &Path, attempt: u32) -> CheckRun {
                 spec.check_id,
                 started.elapsed().as_millis()
             )),
+            reproduction_command: None,
             attempt,
             source: CheckSource::Engine,
         },
@@ -152,12 +231,22 @@ pub struct ScriptRun {
 ///
 /// **不是安全沙箱**：以当前用户身份执行。调用方必须保证脚本内容可信。
 pub fn run_script(body: &str, timeout_secs: u64, outputs: &[String], cwd: &Path) -> ScriptRun {
+    run_script_cancellable(body, timeout_secs, outputs, cwd, None)
+}
+
+pub fn run_script_cancellable(
+    body: &str,
+    timeout_secs: u64,
+    outputs: &[String],
+    cwd: &Path,
+    cancel: Option<&crate::executor::CancelToken>,
+) -> ScriptRun {
     let spec = CheckSpec {
         check_id: "script".into(),
         command: body.to_string(),
         timeout_secs,
     };
-    let run = run_check(&spec, cwd, 0);
+    let run = run_check_cancellable(&spec, cwd, 0, cancel);
     let mut missing = Vec::new();
     for o in outputs {
         let p = if Path::new(o).is_absolute() {
@@ -253,6 +342,19 @@ mod tests {
             run.output.len()
         );
         assert!(run.output.contains("已截断"), "应有截断标记");
+    }
+
+    #[test]
+    fn output_larger_than_pipe_buffer_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = spec("head -c 1200000 /dev/zero; head -c 1200000 /dev/zero >&2");
+        command.timeout_secs = 2;
+        let started = Instant::now();
+        let run = run_check(&command, dir.path(), 1);
+        assert!(run.result.passed, "{}", run.output);
+        assert_eq!(run.result.exit_code, Some(0));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(run.output.contains("已截断"), "{}", run.output);
     }
 
     #[test]

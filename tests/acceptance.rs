@@ -33,10 +33,22 @@ fn demo_for(plan: &Plan) -> ScriptedExecutor {
     let mut exec = ScriptedExecutor::new();
     for task in &plan.tasks {
         let mut out = outcome().reporting(&format!("{} done", task.title));
+        if let Some(check_id) = &task.reproduction_baseline {
+            out = out
+                .check(check_id, CheckPhase::Before, false)
+                .reproduction_command(check_id, "true");
+        }
         for gate in &task.gates {
             out = match gate {
                 Gate::ArtifactRequired { kind } => out.artifact(kind),
                 Gate::CommandCheck { check_id, .. } => out.check(check_id, CheckPhase::After, true),
+                Gate::ReproductionBaseline { check_id }
+                    if task.reproduction_baseline.as_deref() != Some(check_id.as_str()) =>
+                {
+                    out.check(check_id, CheckPhase::Before, false)
+                        .reproduction_command(check_id, "true")
+                }
+                Gate::ReproductionBaseline { .. } => out,
                 Gate::ReproductionChanged { check_id } => out
                     .check(check_id, CheckPhase::Before, false)
                     .check(check_id, CheckPhase::After, true),
@@ -202,7 +214,10 @@ fn ac5_reproduction_gate_rejects_unreproducible_fix() {
     let report = engine.step(&mut exec).unwrap();
     assert!(report.succeeded.is_empty());
     let reason = &report.failed[0].1;
-    assert!(reason.contains("没有可复现的缺陷"), "{reason}");
+    assert!(
+        reason.contains("reproduction:scroll"),
+        "未链接的修复前记录不能顶替显式复现基线: {reason}"
+    );
 }
 
 /// 验收 6：进程重启后状态一致，已完成任务不重复派发。
@@ -284,7 +299,15 @@ fn ac8_success_is_traceable_to_evidence() {
             .unwrap()
             .with_workspace(ws.path());
         engine.approve_plan().unwrap();
-        drive(&mut engine, &mut exec, 64).unwrap()
+        let mut reports = drive(&mut engine, &mut exec, 64).unwrap();
+        let review = plan
+            .tasks
+            .iter()
+            .find(|task| task.title == "独立审查")
+            .unwrap();
+        engine.approve(review.id).unwrap();
+        reports.extend(drive(&mut engine, &mut exec, 64).unwrap());
+        reports
     };
 
     // PLAN 第 8 条要求"每个任务"的成功都可追溯，所以逐任务核对全部门禁。
@@ -314,6 +337,13 @@ fn ac8_success_is_traceable_to_evidence() {
                         .iter()
                         .any(|c| &c.check_id == check_id && c.passed),
                     "任务 {} 缺少通过的检查 {check_id}",
+                    task.title
+                ),
+                Gate::ReproductionBaseline { check_id } => assert!(
+                    evidence.checks.iter().any(|c| &c.check_id == check_id
+                        && c.phase == CheckPhase::Before
+                        && !c.passed),
+                    "任务 {} 缺少复现基线 {check_id}",
                     task.title
                 ),
                 Gate::ReproductionChanged { check_id } => {
@@ -596,7 +626,7 @@ fn stale_running_is_recovered_as_failed() {
         let mut engine = Engine::new(&mut store, run).unwrap();
         engine.approve_plan().unwrap();
         let mut exec = Crashing;
-        let _ = engine.step(&mut exec);
+        engine.step(&mut exec)
     }));
     assert!(crashed.is_err(), "构造函数应 panic");
     drop(std::panic::take_hook());
@@ -687,7 +717,9 @@ fn command_check_verifies_exit_code() {
     // passed=true 但退出码是 1：自相矛盾，必须判失败。
     let mut forged = outcome();
     forged.evidence.checks.push(CheckResult {
+        reproduction_command: None,
         check_id: "c".into(),
+        task_id: None,
         phase: CheckPhase::After,
         passed: true,
         exit_code: Some(1),
@@ -1096,5 +1128,64 @@ fn recovery_also_settles_run_state() {
         store.run_state(run).unwrap(),
         Some(RunState::Running),
         "恢复后 Run 不应还停在 running"
+    );
+}
+
+fn run_cli_with_approve(template: &str) -> std::process::Output {
+    let workspace = minimal_workspace();
+    std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", template, "验证连续人工门禁", "--approve", "--cwd"])
+        .arg(workspace.path())
+        .output()
+        .expect("CLI 应能启动")
+}
+
+/// CLI 的 `--approve` 必须跨越“独立审查”和“用户验收”两个人工门禁。
+#[test]
+fn cli_approve_completes_bug_fix_with_two_human_gates() {
+    let output = run_cli_with_approve("bug-fix");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "bug-fix --approve 应完成\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("结果: 已验收"), "{stdout}");
+}
+
+#[test]
+fn cli_approve_completes_feature_with_two_human_gates() {
+    let output = run_cli_with_approve("feature");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "feature --approve 应完成\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("结果: 已验收"), "{stdout}");
+}
+
+/// 复现用例（只复现，不修复）：与 `run_cli_with_approve` 相同，但加 `--parallel`。
+fn run_cli_with_approve_parallel(template: &str, parallel: u32) -> std::process::Output {
+    let workspace = minimal_workspace();
+    std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", template, "验证并行演示模式", "--approve", "--cwd"])
+        .arg(workspace.path())
+        .arg("--parallel")
+        .arg(parallel.to_string())
+        .output()
+        .expect("CLI 应能启动")
+}
+
+/// R5：演示执行器在 `--parallel 2` 下应与串行一致，跑到“已验收”。
+#[test]
+fn repro_r5_cli_parallel_demo_mode_reaches_accepted() {
+    let output = run_cli_with_approve_parallel("bug-fix", 2);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("结果: 已验收"),
+        "R5 复现：演示执行器 + --parallel 2 未能跑到已验收\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
     );
 }

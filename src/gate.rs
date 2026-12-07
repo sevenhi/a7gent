@@ -55,6 +55,7 @@ pub fn evaluate(
                         && c.attempt == current_attempt
                         && (*trust == crate::plan::CheckTrust::Any
                             || c.source == crate::domain::CheckSource::Engine)
+                        && c.phase == CheckPhase::After
                 }) {
                     None => {
                         let agent_only = evidence.checks.iter().any(|c| {
@@ -81,40 +82,89 @@ pub fn evaluate(
                     Some(_) => Ok(()),
                 }
             }
+            Gate::ReproductionBaseline { check_id } => {
+                match evidence.checks.iter().rev().find(|c| {
+                    &c.check_id == check_id
+                        && c.phase == CheckPhase::Before
+                        && c.attempt == current_attempt
+                        && c.task_id == Some(current_execution.task_id)
+                }) {
+                    None => Err(GateFailure::new(
+                        format!("reproduction-baseline:{check_id}"),
+                        "缺少本次复现的 Before 基线记录",
+                    )),
+                    Some(c) if c.passed => Err(GateFailure::new(
+                        format!("reproduction-baseline:{check_id}"),
+                        "修复前检查已通过，没有复现出缺陷",
+                    )),
+                    Some(_) => Ok(()),
+                }
+            }
             Gate::ReproductionChanged { check_id } => {
-                let after_index = evidence.checks.iter().rposition(|c| {
+                // After 只认引擎自己执行的结果，且当前 attempt 的全部 Engine After 都必须通过：
+                // 取"最后一条"会让后写入的记录顶替失败的复验。
+                let engine_afters = evidence.checks.iter().filter(|c| {
                     &c.check_id == check_id
                         && c.phase == CheckPhase::After
                         && c.attempt == current_attempt
+                        && c.source == crate::domain::CheckSource::Engine
                 });
-                let after = after_index.map(|index| &evidence.checks[index]);
-                let before = after_index.and_then(|index| {
-                    evidence.checks[..index]
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| {
-                            &c.check_id == check_id
-                                && c.phase == CheckPhase::Before
-                                && c.attempt <= current_attempt
-                        })
-                        .max_by_key(|(index, c)| (c.attempt, *index))
-                        .map(|(_, c)| c)
-                });
-                match (before, after) {
+                let mut seen = 0usize;
+                let mut any_failed = false;
+                for check in engine_afters {
+                    seen += 1;
+                    any_failed |= !check.passed;
+                }
+                let has_engine_after = seen > 0;
+                let agent_only = !has_engine_after
+                    && evidence.checks.iter().any(|c| {
+                        &c.check_id == check_id
+                            && c.phase == CheckPhase::After
+                            && c.attempt == current_attempt
+                            && c.source == crate::domain::CheckSource::Agent
+                    });
+                // Before 只能来自 Core 在派发时建立的链接，并按
+                // (task_id, attempt, check_id) 精确匹配；不接受当前任务自报。
+                let before = evidence
+                    .reproduction_links
+                    .iter()
+                    .filter(|link| link.check_id == *check_id)
+                    .filter_map(|link| {
+                        evidence
+                            .checks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, check)| {
+                                check.check_id == *check_id
+                                    && check.task_id == Some(link.task_id)
+                                    && check.attempt == link.attempt
+                                    && check.phase == CheckPhase::Before
+                            })
+                            .max_by_key(|(index, check)| (check.attempt, *index))
+                    })
+                    .max_by_key(|(index, check)| (check.attempt, *index));
+                let before = before.map(|(_, check)| check);
+                match (before, has_engine_after) {
                     (None, _) => Err(GateFailure::new(
                         format!("reproduction:{check_id}"),
-                        format!("需要 check_id={check_id}、attempt 不晚于 {current_attempt} 且位于当前 After 之前的 Before 失败记录"),
+                        format!("需要 check_id={check_id} 的显式复现链接与 Before 失败基线"),
                     )),
-                    (_, None) => Err(GateFailure::new(
+                    (_, false) if agent_only => Err(GateFailure::new(
                         format!("reproduction:{check_id}"),
-                        format!("需要 check_id={check_id}、attempt={current_attempt} 的 After 复验记录"),
+                        "只有 Agent 报告的复验结果，需要引擎自己执行",
                     )),
-                    (Some(b), Some(_a)) if b.passed => Err(GateFailure::new(
+                    (_, false) => Err(GateFailure::new(
+                        format!("reproduction:{check_id}"),
+                        format!(
+                            "需要 check_id={check_id}、attempt={current_attempt} 的 After 复验记录"
+                        ),
+                    )),
+                    (Some(b), _) if b.passed => Err(GateFailure::new(
                         format!("reproduction:{check_id}"),
                         "修复前本应失败，但检查已通过，没有可复现的缺陷",
                     )),
-                    (Some(_), Some(a)) if a.passed => Ok(()),
-                    (Some(_), Some(_)) => Err(GateFailure::new(
+                    (Some(_), true) if !any_failed => Ok(()),
+                    (Some(_), _) => Err(GateFailure::new(
                         format!("reproduction:{check_id}"),
                         "修复后仍然失败",
                     )),
@@ -209,14 +259,35 @@ mod tests {
     }
 
     fn check_at(id: &str, phase: CheckPhase, passed: bool, attempt: u32) -> CheckResult {
+        check_from(TaskId::new(), id, phase, passed, attempt)
+    }
+
+    fn check_from(
+        task_id: TaskId,
+        id: &str,
+        phase: CheckPhase,
+        passed: bool,
+        attempt: u32,
+    ) -> CheckResult {
         CheckResult {
             check_id: id.into(),
+            task_id: Some(task_id),
             phase,
             passed,
             exit_code: Some(if passed { 0 } else { 1 }),
             output_ref: None,
+            reproduction_command: None,
             attempt,
             source: crate::domain::CheckSource::Engine,
+        }
+    }
+
+    fn link(check: &CheckResult) -> crate::domain::ReproductionLink {
+        crate::domain::ReproductionLink {
+            task_id: check.task_id.expect("check has task"),
+            attempt: check.attempt,
+            check_id: check.check_id.clone(),
+            command: "repro-command".into(),
         }
     }
 
@@ -270,9 +341,9 @@ mod tests {
         }];
         let mut e = TaskEvidence::default();
         // before 通过 → 说明根本没有复现出缺陷。
-        // before 来自更早的执行代（复现任务），after 来自当前代（复验任务）。
-        e.checks
-            .push(check_at("scroll", CheckPhase::Before, true, 1));
+        let before = check_from(TaskId::new(), "scroll", CheckPhase::Before, true, 1);
+        e.reproduction_links.push(link(&before));
+        e.checks.push(before);
         e.checks
             .push(check_at("scroll", CheckPhase::After, true, 2));
         let err = evaluate(&gates, &e, execution(2)).unwrap_err();
@@ -286,8 +357,9 @@ mod tests {
         }];
         let mut e = TaskEvidence::default();
         // 跨代：复现任务（代 1）失败，复验任务（代 2）通过。
-        e.checks
-            .push(check_at("scroll", CheckPhase::Before, false, 1));
+        let before = check_from(TaskId::new(), "scroll", CheckPhase::Before, false, 1);
+        e.reproduction_links.push(link(&before));
+        e.checks.push(before);
         e.checks
             .push(check_at("scroll", CheckPhase::After, true, 2));
         assert!(evaluate(&gates, &e, execution(2)).is_ok());
@@ -299,8 +371,9 @@ mod tests {
             check_id: "scroll".into(),
         }];
         let mut e = TaskEvidence::default();
-        e.checks
-            .push(check_at("other", CheckPhase::Before, false, 1));
+        let unrelated = check_from(TaskId::new(), "other", CheckPhase::Before, false, 1);
+        e.reproduction_links.push(link(&unrelated));
+        e.checks.push(unrelated);
         e.checks
             .push(check_at("scroll", CheckPhase::After, true, 2));
 
@@ -310,37 +383,80 @@ mod tests {
     }
 
     #[test]
-    fn reproduction_pairs_with_closest_before_preceding_after() {
+    fn reproduction_cross_task_attempt_above_current_is_accepted() {
         let gates = vec![Gate::ReproductionChanged {
             check_id: "scroll".into(),
         }];
         let mut e = TaskEvidence::default();
+        // 复现任务第 2 次执行才复现成功；复验任务当前才第 1 次执行。
+        let before = check_from(TaskId::new(), "scroll", CheckPhase::Before, false, 2);
+        e.reproduction_links.push(link(&before));
+        e.checks.push(before);
         e.checks
-            .push(check_at("scroll", CheckPhase::Before, false, 1));
-        e.checks
-            .push(check_at("scroll", CheckPhase::Before, true, 2));
-        e.checks
-            .push(check_at("scroll", CheckPhase::After, true, 2));
+            .push(check_at("scroll", CheckPhase::After, true, 1));
 
-        let err = evaluate(&gates, &e, execution(2)).unwrap_err();
-
-        assert!(err[0].reason.contains("没有可复现的缺陷"), "{err:?}");
+        assert!(evaluate(&gates, &e, execution(1)).is_ok());
     }
 
     #[test]
-    fn reproduction_rejects_before_recorded_after_current_after() {
+    fn reproduction_baseline_rejects_linked_upstream_before() {
+        let current = execution(1);
+        let upstream = check_from(TaskId::new(), "repro", CheckPhase::Before, false, 1);
+        let mut evidence = TaskEvidence::default();
+        evidence.reproduction_links.push(link(&upstream));
+        evidence.checks.push(upstream);
+        let failures = evaluate(
+            &[Gate::ReproductionBaseline {
+                check_id: "repro".into(),
+            }],
+            &evidence,
+            current,
+        )
+        .unwrap_err();
+        assert!(failures[0].reason.contains("本次复现"), "{failures:?}");
+    }
+
+    #[test]
+    fn reproduction_baseline_accepts_current_task_before() {
+        let current = execution(1);
+        let mut evidence = TaskEvidence::default();
+        evidence.checks.push(check_from(
+            current.task_id,
+            "repro",
+            CheckPhase::Before,
+            false,
+            1,
+        ));
+        assert!(evaluate(
+            &[Gate::ReproductionBaseline {
+                check_id: "repro".into(),
+            }],
+            &evidence,
+            current,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn reproduction_rejects_unlinked_current_task_before() {
         let gates = vec![Gate::ReproductionChanged {
             check_id: "scroll".into(),
         }];
         let mut e = TaskEvidence::default();
+        let current = execution(2);
+        e.checks.push(check_from(
+            current.task_id,
+            "scroll",
+            CheckPhase::Before,
+            false,
+            2,
+        ));
         e.checks
             .push(check_at("scroll", CheckPhase::After, true, 2));
-        e.checks
-            .push(check_at("scroll", CheckPhase::Before, false, 2));
 
         let err = evaluate(&gates, &e, execution(2)).unwrap_err();
 
-        assert!(err[0].reason.contains("位于当前 After 之前"), "{err:?}");
+        assert!(err[0].reason.contains("显式复现链接"), "{err:?}");
     }
 
     /// 证据必须按代隔离：旧代的产物不能顶替当前代。

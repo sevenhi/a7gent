@@ -13,6 +13,7 @@ pub struct ClaudeStreamParser {
     facts: ExecFacts,
     /// 工具调用 id → 工具名，用于把 `tool_result` 关联回原调用。
     tool_names: std::collections::BTreeMap<String, String>,
+    commands: std::collections::BTreeMap<String, String>,
     /// 上次汇报时的 token 桶（每 500 一个桶）。`-1` 表示尚未汇报过，
     /// 保证第一条计数一定会显示出来。
     last_reported_bucket: i64,
@@ -24,6 +25,7 @@ impl Default for ClaudeStreamParser {
             seq: 0,
             facts: ExecFacts::default(),
             tool_names: Default::default(),
+            commands: Default::default(),
             last_reported_bucket: -1,
         }
     }
@@ -137,6 +139,13 @@ impl ClaudeStreamParser {
                     let name = block.get("name").and_then(Value::as_str).unwrap_or("工具");
                     if let (Some(id), true) = (block.get("id").and_then(Value::as_str), true) {
                         self.tool_names.insert(id.to_string(), name.to_string());
+                        if name == "Bash" {
+                            if let Some(command) =
+                                block.pointer("/input/command").and_then(Value::as_str)
+                            {
+                                self.commands.insert(id.to_string(), command.to_string());
+                            }
+                        }
                     }
                     let input = block.get("input").cloned().unwrap_or(Value::Null);
                     let (act, text) = describe_tool(name, &input);
@@ -196,7 +205,7 @@ impl ClaudeStreamParser {
             if name == "Bash" {
                 let text = block_text(block);
                 self.facts.commands.push(CommandFact {
-                    command: text.clone(),
+                    command: self.commands.get(&id).cloned().unwrap_or(text.clone()),
                     exit_code: Some(if is_error { 1 } else { 0 }),
                 });
             }

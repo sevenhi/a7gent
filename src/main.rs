@@ -7,7 +7,7 @@
 //! 现阶段执行器是脚本化的演示执行器，用来证明调度与门禁链路真的在跑。
 
 use a7gent::domain::{CheckPhase, RunId, RunState, TaskId, TaskState, Verdict};
-use a7gent::engine::{drive_with_sink, Engine};
+use a7gent::engine::{drive_parallel_with_sink, drive_with_sink, Engine};
 use a7gent::executor::{outcome, Executor, ScriptedExecutor, TaskOutcome};
 use a7gent::plan::TaskSpec;
 use a7gent::runtime::{ProcessEvent, ProcessSink};
@@ -43,6 +43,11 @@ fn demo_outcome(task: &TaskSpec) -> TaskOutcome {
             a7gent::plan::Gate::CommandCheck { check_id, .. } => {
                 out = out.check(check_id, CheckPhase::After, true)
             }
+            a7gent::plan::Gate::ReproductionBaseline { check_id } => {
+                out = out
+                    .check(check_id, CheckPhase::Before, false)
+                    .reproduction_command(check_id, "true")
+            }
             a7gent::plan::Gate::ReproductionChanged { check_id } => {
                 out = out.check(check_id, CheckPhase::Before, false).check(
                     check_id,
@@ -67,6 +72,28 @@ impl Executor for DemoExecutor {
         _sink: &mut dyn a7gent::runtime::ProcessSink,
     ) -> Result<TaskOutcome, a7gent::executor::ExecError> {
         self.inner.execute_task(task, _upstream, _sink)
+    }
+}
+
+struct CliFactory {
+    cwd: String,
+    claude: bool,
+    real: bool,
+}
+
+impl a7gent::executor::ExecutorFactory for CliFactory {
+    fn create(&self) -> Box<dyn Executor + Send> {
+        if self.claude {
+            Box::new(a7gent::runtime::claude_exec::ClaudeExecExecutor::new(
+                &self.cwd,
+            ))
+        } else if self.real {
+            Box::new(a7gent::runtime::codex_exec::CodexExecExecutor::new(
+                &self.cwd,
+            ))
+        } else {
+            Box::new(ScriptedExecutor::new())
+        }
     }
 }
 
@@ -220,12 +247,16 @@ fn main() -> ExitCode {
     println!("目标: {objective}");
 
     let claude = args.iter().any(|a| a == "--claude");
-    let parallel: usize = args
+    let mut parallel: usize = args
         .iter()
         .position(|a| a == "--parallel")
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
+    if !real && !claude && parallel > 1 {
+        println!("演示执行器不支持并行，已回退串行");
+        parallel = 1;
+    }
 
     let mut real_exec;
     let mut claude_exec;
@@ -250,9 +281,11 @@ fn main() -> ExitCode {
         demo_exec = DemoExecutor::for_plan(&plan);
         &mut demo_exec
     };
-    if parallel > 1 {
-        println!("注意: --parallel 仅对真实执行器生效；演示执行器按串行推进计划");
-    }
+    let factory = CliFactory {
+        cwd: cwd.clone().unwrap_or_else(|| ".".to_string()),
+        claude,
+        real,
+    };
     let mut awaiting: Vec<TaskId> = Vec::new();
     let final_state = {
         // CLI 是接管执行的路径：恢复上一个进程遗留的 Running 任务。
@@ -267,6 +300,9 @@ fn main() -> ExitCode {
         };
 
         let mut engine = engine.with_workspace(&workspace);
+        if let Some(path) = &db_path {
+            engine = engine.with_cancellation_db(path);
+        }
         if let Err(e) = engine.approve_plan() {
             eprintln!("批准计划失败: {e}");
             return ExitCode::FAILURE;
@@ -274,26 +310,45 @@ fn main() -> ExitCode {
         println!("已批准计划，开始执行");
 
         let mut sink = CliSink;
-        let reports = match drive_with_sink(&mut engine, exec, &mut sink, 32) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("运行失败: {e}");
-                return ExitCode::FAILURE;
+        loop {
+            let reports = if parallel > 1 {
+                match drive_parallel_with_sink(&mut engine, &factory, &mut sink, parallel, 32) {
+                    Err(e) => {
+                        eprintln!("运行失败: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    Ok(reports) => reports,
+                }
+            } else {
+                match drive_with_sink(&mut engine, exec, &mut sink, 32) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("运行失败: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            awaiting.clear();
+            for report in &reports {
+                for id in &report.awaiting_human {
+                    if !awaiting.contains(id) {
+                        awaiting.push(*id);
+                    }
+                }
             }
-        };
-
-        for report in &reports {
-            awaiting.extend(report.awaiting_human.iter().copied());
-        }
-
-        if auto_approve {
-            for id in &awaiting {
-                if let Err(e) = engine.approve(*id) {
+            if !auto_approve || awaiting.is_empty() {
+                break;
+            }
+            for id in awaiting.clone() {
+                if let Err(e) = engine.approve(id) {
                     eprintln!("放行 {id} 失败: {e}");
                     return ExitCode::FAILURE;
                 }
                 println!("已放行人工门禁: {id}");
             }
+        }
+
+        if auto_approve {
             if let Err(e) = engine.accept() {
                 eprintln!("验收失败: {e}");
                 return ExitCode::FAILURE;

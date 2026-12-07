@@ -7,7 +7,7 @@ use super::{Activity, ExecFacts, ProcessEvent};
 use crate::domain::{AgentEvidence, Artifact, ArtifactId, CheckPhase, CheckResult, TaskId};
 use crate::executor::{ExecError, Executor, TaskOutcome};
 use crate::plan::TaskSpec;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -56,6 +56,8 @@ pub struct CodexExecExecutor {
     pub model: Option<String>,
     /// 上游上下文预算。
     pub budget: crate::executor::ContextBudget,
+    #[cfg(test)]
+    test_terminate: fn(u32) -> Result<(), String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +84,8 @@ impl CodexExecExecutor {
             codex_bin: "codex".to_string(),
             model: None,
             budget: crate::executor::ContextBudget::default(),
+            #[cfg(test)]
+            test_terminate: crate::executor::terminate_process_group,
         }
     }
 
@@ -99,6 +103,17 @@ impl CodexExecExecutor {
     pub fn with_model(mut self, model: &str) -> Self {
         self.model = Some(model.to_string());
         self
+    }
+
+    fn termination_fn(&self) -> fn(u32) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.test_terminate
+        }
+        #[cfg(not(test))]
+        {
+            crate::executor::terminate_process_group
+        }
     }
 
     fn prompt(&self, task: &TaskSpec, upstream: &[crate::executor::UpstreamInput]) -> String {
@@ -151,6 +166,9 @@ impl CodexExecExecutor {
                     crate::plan::Gate::CommandCheck { check_id, .. } => {
                         p.push_str(&format!("- 运行并确保检查 {check_id} 通过\n"))
                     }
+                    crate::plan::Gate::ReproductionBaseline { check_id } => {
+                        p.push_str(&format!("- 复现缺陷，留下 {check_id} 的失败基线\n"))
+                    }
                     crate::plan::Gate::ReproductionChanged { check_id } => {
                         p.push_str(&format!("- 先证明 {check_id} 失败，修复后再证明通过\n"))
                     }
@@ -176,20 +194,24 @@ impl CodexExecExecutor {
                 let code = out.status.code();
                 CheckResult {
                     check_id: command.to_string(),
+                    task_id: None,
                     phase,
                     passed: code == Some(0),
                     exit_code: code,
                     output_ref: Some(String::from_utf8_lossy(&out.stdout).into_owned()),
+                    reproduction_command: None,
                     attempt: 0,
                     source: crate::domain::CheckSource::Engine,
                 }
             }
             Err(e) => CheckResult {
                 check_id: command.to_string(),
+                task_id: None,
                 phase,
                 passed: false,
                 exit_code: None,
                 output_ref: Some(e.to_string()),
+                reproduction_command: None,
                 attempt: 0,
                 source: crate::domain::CheckSource::Engine,
             },
@@ -204,6 +226,36 @@ impl Executor for CodexExecExecutor {
         upstream: &[crate::executor::UpstreamInput],
         sink: &mut dyn ProcessSink,
     ) -> Result<TaskOutcome, ExecError> {
+        self.execute_task_inner(task, upstream, sink, None)
+    }
+
+    fn supports_cancel(&self) -> bool {
+        true
+    }
+
+    fn execute_full(
+        &mut self,
+        task: &TaskSpec,
+        upstream: &[crate::executor::UpstreamInput],
+        sink: &mut dyn ProcessSink,
+        cancel: &crate::executor::CancelToken,
+        _mailbox: &crate::executor::MailboxReceiver,
+    ) -> Result<TaskOutcome, ExecError> {
+        self.execute_task_inner(task, upstream, sink, Some(cancel))
+    }
+}
+
+impl CodexExecExecutor {
+    fn execute_task_inner(
+        &mut self,
+        task: &TaskSpec,
+        upstream: &[crate::executor::UpstreamInput],
+        sink: &mut dyn ProcessSink,
+        cancel: Option<&crate::executor::CancelToken>,
+    ) -> Result<TaskOutcome, ExecError> {
+        if cancel.is_some_and(crate::executor::CancelToken::is_cancelled) {
+            return Err(ExecError("Agent 执行已取消".into()));
+        }
         // 只读任务强制只读沙箱：权限不能由调用方放宽。
         let sandbox = if task.access.is_write() {
             match self.sandbox {
@@ -231,10 +283,15 @@ impl Executor for CodexExecExecutor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::executor::process_group(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| ExecError(format!("启动 {} 失败: {e}", self.codex_bin)))?;
+        let pid = child.id();
+        let terminate = self.termination_fn();
+        let mut cancellation = cancel
+            .map(|token| crate::executor::ChildCancellation::watch_with(pid, token, terminate));
 
         if let Some(mut stdin) = child.stdin.take() {
             let prompt = self.prompt(task, upstream);
@@ -247,24 +304,69 @@ impl Executor for CodexExecExecutor {
             .take()
             .ok_or_else(|| ExecError("无法读取 Agent 输出".into()))?;
 
+        let lines = crate::executor::spawn_line_reader(BufReader::new(stdout))
+            .map_err(|e| ExecError(format!("启动输出读取线程失败: {e}")))?;
         let mut parser = CodexJsonParser::new();
         let mut process_events = Vec::new();
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            sink.on_raw_line(task.id, &line);
-            if let Some(event) = parser.push_line(&line) {
-                sink.on_event(task.id, &event);
-                process_events.push(event);
+        loop {
+            match lines.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(Ok(line)) => {
+                    sink.on_raw_line(task.id, &line);
+                    if let Some(event) = parser.push_line(&line) {
+                        sink.on_event(task.id, &event);
+                        process_events.push(event);
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.is_some_and(crate::executor::CancelToken::is_cancelled) {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
 
-        let status = child
-            .wait()
-            .map_err(|e| ExecError(format!("等待 Agent 退出失败: {e}")))?;
+        // 监视器先停：此后由唯一所有者负责终止、wait 和 reap。
+        if let Some(watch) = cancellation.as_mut() {
+            watch.finish();
+        }
+        let cancelled = cancel.is_some_and(crate::executor::CancelToken::is_cancelled)
+            || cancellation.as_ref().is_some_and(|watch| watch.cancelled());
+        let kill_error = if cancelled {
+            terminate(pid).err()
+        } else {
+            None
+        };
+        let status = match crate::executor::wait_child_bounded(
+            &mut child,
+            std::time::Duration::from_secs(2),
+        ) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                let cleanup = terminate(pid)
+                    .err()
+                    .unwrap_or_else(|| "已发送进程组终止信号".into());
+                // 当前窗口无法回收：交给后台线程阻塞 wait，退出后 reap，避免僵尸。
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(ExecError(format!(
+                    "Agent 子进程在 2 秒回收窗口后仍存活，未回收；清理结果: {cleanup}"
+                )));
+            }
+            Err(error) => return Err(ExecError(error)),
+        };
+        if let Some(error) = cancellation
+            .as_ref()
+            .and_then(crate::executor::ChildCancellation::termination_error)
+            .or(kill_error)
+        {
+            return Err(ExecError(format!("取消 Agent 失败: {error}")));
+        }
+        if cancelled {
+            return Err(ExecError("Agent 执行已取消".into()));
+        }
 
         let facts: ExecFacts = parser.finish();
 
@@ -299,10 +401,30 @@ impl Executor for CodexExecExecutor {
         if !failed.is_empty() {
             outcome.evidence.checks.push(CheckResult {
                 check_id: "agent_commands".into(),
+                task_id: None,
                 phase: CheckPhase::After,
                 passed: false,
                 exit_code: failed[0].exit_code,
                 output_ref: Some(failed[0].command.clone()),
+                reproduction_command: None,
+                attempt: 0,
+                source: crate::domain::CheckSource::Agent,
+            });
+        }
+        if let Some(check_id) = &task.reproduction_baseline {
+            outcome.evidence.checks.push(CheckResult {
+                check_id: check_id.clone(),
+                task_id: None,
+                phase: CheckPhase::Before,
+                passed: failed.is_empty(),
+                exit_code: failed.first().and_then(|command| command.exit_code),
+                output_ref: Some(
+                    failed
+                        .first()
+                        .map(|command| command.command.clone())
+                        .unwrap_or_else(|| "未观察到失败命令，无法复现缺陷".into()),
+                ),
+                reproduction_command: failed.first().map(|command| command.command.clone()),
                 attempt: 0,
                 source: crate::domain::CheckSource::Agent,
             });
@@ -375,6 +497,41 @@ fn _assert_evidence_type(_e: &AgentEvidence) {}
 mod tests {
     use super::*;
     use crate::domain::Access;
+    use crate::runtime::test_process;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct RawCounter(Arc<AtomicUsize>);
+
+    impl ProcessSink for RawCounter {
+        fn on_event(&mut self, _task_id: TaskId, _event: &ProcessEvent) {}
+
+        fn on_raw_line(&mut self, _task_id: TaskId, _line: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn wait_result(
+        receiver: &std::sync::mpsc::Receiver<Result<TaskOutcome, ExecError>>,
+        timeout: Duration,
+        pid: u32,
+    ) -> Result<TaskOutcome, ExecError> {
+        let started = Instant::now();
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    test_process::kill_group(pid);
+                    test_process::kill_pid(pid);
+                    panic!("取消后子进程仍在运行");
+                }
+            }
+        }
+    }
 
     fn check_codex_available() -> bool {
         Command::new("codex")
@@ -446,6 +603,224 @@ mod tests {
         assert_eq!(ok.exit_code, Some(0));
         assert!(!bad.passed);
         assert_eq!(bad.exit_code, Some(7));
+    }
+
+    #[test]
+    fn cancellation_kills_silent_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let helper = test_process::script(
+            dir.path(),
+            "resident.sh",
+            &format!(
+                "echo $$ > '{}'\ntrap '' TERM\nwhile :; do sleep 1; done",
+                pidfile.display()
+            ),
+        );
+        let mut exec = CodexExecExecutor::new(dir.path());
+        exec.codex_bin = helper.display().to_string();
+        let cancel = crate::executor::CancelToken::new();
+        let cancel_from_test = cancel.clone();
+        let task = TaskSpec::new("等待", "dev", Access::Read);
+        let (result_sender, result_receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut sink = RawCounter(Arc::new(AtomicUsize::new(0)));
+            let result = exec.execute_full(
+                &task,
+                &[],
+                &mut sink,
+                &cancel,
+                crate::executor::MailboxRegistry::default()
+                    .register(crate::domain::RunId::new(), task.id, false)
+                    .receiver(),
+            );
+            let _ = result_sender.send(result);
+        });
+        let pid = test_process::wait_pid(&pidfile, Duration::from_secs(2)).expect("helper 未启动");
+        assert!(test_process::alive(pid), "取消前父进程必须存活");
+        cancel_from_test.cancel();
+        let result = wait_result(&result_receiver, Duration::from_secs(3), pid);
+        assert!(result.is_err());
+        worker.join().unwrap();
+        assert!(
+            test_process::wait_dead(pid, Duration::from_secs(2)),
+            "子进程未被回收"
+        );
+    }
+
+    #[test]
+    fn cancellation_after_one_output_line_reaps_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let helper = test_process::script(
+            dir.path(),
+            "output.sh",
+            &format!(
+                "echo $$ > '{}'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t\"}}'\ntrap '' TERM\nwhile :; do sleep 1; done",
+                pidfile.display()
+            ),
+        );
+        let mut exec = CodexExecExecutor::new(dir.path());
+        exec.codex_bin = helper.display().to_string();
+        let cancel = crate::executor::CancelToken::new();
+        let cancel_from_test = cancel.clone();
+        let task = TaskSpec::new("产出后等待", "dev", Access::Read);
+        let raw_count = Arc::new(AtomicUsize::new(0));
+        let (result_sender, result_receiver) = std::sync::mpsc::channel();
+        let count_in_worker = raw_count.clone();
+        let worker = std::thread::spawn(move || {
+            let mut sink = RawCounter(count_in_worker);
+            let result = exec.execute_full(
+                &task,
+                &[],
+                &mut sink,
+                &cancel,
+                crate::executor::MailboxRegistry::default()
+                    .register(crate::domain::RunId::new(), task.id, false)
+                    .receiver(),
+            );
+            let _ = result_sender.send(result);
+        });
+        let pid = test_process::wait_pid(&pidfile, Duration::from_secs(2)).expect("helper 未启动");
+        let started = Instant::now();
+        while raw_count.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            raw_count.load(Ordering::SeqCst) > 0,
+            "取消前应已产生一行输出"
+        );
+        assert!(test_process::alive(pid), "取消前父进程必须存活");
+        cancel_from_test.cancel();
+        let result = wait_result(&result_receiver, Duration::from_secs(3), pid);
+        assert!(result.is_err());
+        worker.join().unwrap();
+        assert!(
+            test_process::wait_dead(pid, Duration::from_secs(2)),
+            "子进程未被回收"
+        );
+    }
+
+    #[test]
+    fn cancellation_reaps_grandchild_in_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("parent.pid");
+        let grandchild_pidfile = dir.path().join("grandchild.pid");
+        let helper = test_process::script(
+            dir.path(),
+            "tree.sh",
+            &format!(
+                "echo $$ > '{}'\ntrap '' TERM\nsleep 60 &\necho $! > '{}'\nwhile :; do sleep 1; done",
+                pidfile.display(),
+                grandchild_pidfile.display()
+            ),
+        );
+        let mut exec = CodexExecExecutor::new(dir.path());
+        exec.codex_bin = helper.display().to_string();
+        let cancel = crate::executor::CancelToken::new();
+        let cancel_from_test = cancel.clone();
+        let task = TaskSpec::new("带孙进程等待", "dev", Access::Read);
+        let (result_sender, result_receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut sink = crate::runtime::NoopSink;
+            let result = exec.execute_full(
+                &task,
+                &[],
+                &mut sink,
+                &cancel,
+                crate::executor::MailboxRegistry::default()
+                    .register(crate::domain::RunId::new(), task.id, false)
+                    .receiver(),
+            );
+            let _ = result_sender.send(result);
+        });
+        let pid = test_process::wait_pid(&pidfile, Duration::from_secs(2)).expect("helper 未启动");
+        let grandchild = test_process::wait_pid(&grandchild_pidfile, Duration::from_secs(2))
+            .expect("孙进程未启动");
+        assert!(test_process::alive(pid), "取消前父进程必须存活");
+        assert!(test_process::alive(grandchild), "取消前孙进程必须存活");
+        cancel_from_test.cancel();
+        let result = wait_result(&result_receiver, Duration::from_secs(3), pid);
+        assert!(result.is_err());
+        worker.join().unwrap();
+        assert!(
+            test_process::wait_dead(pid, Duration::from_secs(2)),
+            "父进程未被回收"
+        );
+        assert!(
+            test_process::wait_dead(grandchild, Duration::from_secs(2)),
+            "孙进程未被进程组终止"
+        );
+    }
+
+    #[test]
+    fn reproduction_baseline_comes_from_failed_agent_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = test_process::script(
+            dir.path(),
+            "repro.sh",
+            "echo '{\"type\":\"thread.started\",\"thread_id\":\"t\"}'\necho '{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"command_execution\",\"command\":\"cargo test\",\"aggregated_output\":\"assert failed\",\"exit_code\":1,\"status\":\"completed\"}}'",
+        );
+        let mut exec = CodexExecExecutor::new(dir.path());
+        exec.codex_bin = helper.display().to_string();
+        let task =
+            TaskSpec::new("复现问题", "investigator", Access::Read).reproduction_baseline("repro");
+        let mut sink = CollectingSink::default();
+        let outcome = exec.execute_task(&task, &[], &mut sink).unwrap();
+        let baseline = outcome
+            .evidence
+            .checks
+            .iter()
+            .find(|check| check.check_id == "repro")
+            .expect("真实适配器应产出复现基线");
+        assert_eq!(baseline.phase, CheckPhase::Before);
+        assert!(!baseline.passed, "失败命令应形成失败基线");
+        assert_eq!(baseline.reproduction_command.as_deref(), Some("cargo test"));
+    }
+
+    /// TERM/KILL 都失败时，适配器必须有界返回错误，不能卡在无输出的子进程上。
+    #[test]
+    fn cancellation_signal_failures_do_not_hang_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let helper = test_process::script(
+            dir.path(),
+            "resident.sh",
+            &format!(
+                "echo $$ > '{}'\ntrap '' TERM\nwhile :; do sleep 1; done",
+                pidfile.display()
+            ),
+        );
+        let mut exec = CodexExecExecutor::new(dir.path());
+        exec.codex_bin = helper.display().to_string();
+        exec.test_terminate = |_pid| Err("模拟 TERM/KILL 均 EPERM".into());
+        let cancel = crate::executor::CancelToken::new();
+        let cancel_from_test = cancel.clone();
+        let task = TaskSpec::new("信号失败", "dev", Access::Read);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = exec.execute_full(
+                &task,
+                &[],
+                &mut crate::runtime::NoopSink,
+                &cancel,
+                crate::executor::MailboxRegistry::default()
+                    .register(crate::domain::RunId::new(), task.id, false)
+                    .receiver(),
+            );
+            tx.send(result).unwrap();
+        });
+        let pid = test_process::wait_pid(&pidfile, Duration::from_secs(2)).unwrap();
+        assert!(test_process::alive(pid));
+        cancel_from_test.cancel();
+        let result = wait_result(&rx, Duration::from_secs(4), pid).unwrap_err();
+        assert!(
+            result.0.contains("未回收") || result.0.contains("EPERM"),
+            "{result}"
+        );
+        worker.join().unwrap();
+        test_process::kill_group(pid);
+        assert!(test_process::wait_dead(pid, Duration::from_secs(2)));
     }
 
     /// 真实进程测试：需要本机安装并登录 codex，否则跳过（明确输出原因）。

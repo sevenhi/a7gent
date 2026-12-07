@@ -41,6 +41,15 @@ pub fn serve_with_mailbox(
     shutdown: Arc<AtomicBool>,
     mailbox: crate::executor::MailboxRegistry,
 ) -> std::io::Result<()> {
+    serve_with_registries(config, shutdown, mailbox, Default::default())
+}
+
+pub fn serve_with_registries(
+    config: ServerConfig,
+    shutdown: Arc<AtomicBool>,
+    mailbox: crate::executor::MailboxRegistry,
+    cancels: crate::executor::CancelRegistry,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(&config.bind)?;
     listener.set_nonblocking(true)?;
 
@@ -56,6 +65,7 @@ pub fn serve_with_mailbox(
         allow_remote_writes: config.allow_remote_writes,
         bind_is_loopback,
         mailbox,
+        cancels,
     });
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -103,6 +113,7 @@ pub struct ServerCtx {
     /// bind 是否为回环地址。
     pub bind_is_loopback: bool,
     pub mailbox: crate::executor::MailboxRegistry,
+    pub cancels: crate::executor::CancelRegistry,
 }
 
 impl ServerCtx {
@@ -327,7 +338,7 @@ fn write_action(
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("用户在 UI 取消");
-            crate::control::cancel(&mut store, run_id, reason)
+            crate::control::cancel(&mut store, run_id, reason, &ctx.cancels)
         }
         "pause" => crate::control::pause(&mut store, run_id),
         "resume" => crate::control::resume(&mut store, run_id),
