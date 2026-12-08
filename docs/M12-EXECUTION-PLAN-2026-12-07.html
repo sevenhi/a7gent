@@ -194,7 +194,7 @@ fn settle(&amp;mut self, job: Job, result: TaskResult, replay_to_sink: bool,
 <p><strong>目标：</strong>把 <code>engine.rs</code> 里的测试模块原样搬到独立文件。放在最前面，是因为之后每一片的 diff 里，评审者都不必再翻几千行测试代码。</p>
 <p><strong>涉及：</strong><code>src/engine.rs</code>，新建目录 <code>src/engine/tests/</code>。</p>
 <ol>
-<li>把每个 <code>#[cfg(test)] mod … { … }</code> 的花括号内部（从 <code>use super::*;</code> 到模块最后一行）逐字复制到 <code>src/engine/tests/&lt;模块名&gt;.rs</code>。模块名与模块间的先后顺序不变。</li>
+<li>把每个 <code>#[cfg(test)] mod … { … }</code> 的花括号内部（从 <code>use super::*;</code> 到模块最后一行）复制到 <code>src/engine/tests/&lt;模块名&gt;.rs</code>：内容逐字不变，但整体去掉一层模块体的 4 空格缩进——<code>#[path]</code> 引入的文件本身就是模块体，不再有外层花括号，保留缩进过不了 rustfmt。模块名与模块间的先后顺序不变。<em>（2026-12-08 裁决：原文写“逐字复制”，与 rustfmt 冲突，coder 按停止规则停下后由派发方裁定为“内容逐字、缩进去一层”。）</em></li>
 <li>在 <code>engine.rs</code> 末尾用下面的写法逐个声明，替代原来的内联模块：<pre>#[cfg(test)]
 #[path = "engine/tests/mailbox_tests.rs"]
 mod mailbox_tests;</pre></li>
@@ -206,7 +206,7 @@ mod mailbox_tests;</pre></li>
 <li>lib 测试的用例数与切片 0 记录的一致。</li>
 <li>生产部分逐字节不变：<code>git show HEAD:src/engine.rs | awk '/^\#\[cfg\(test\)\]$/{exit} {print}'</code> 的输出，与对当前文件执行同一条命令的输出完全相同。</li>
 <li><code>git status --short</code> 只出现 <code>src/engine.rs</code> 与新目录下的文件。</li>
-<li>移动是否“原样”可以这样核对：新旧两边去掉首尾的花括号与声明行后分别拼接，<code>diff</code> 为空。</li>
+<li>移动是否“原样”可以这样核对：旧侧取花括号内部、去掉声明行后整体去除一层 4 空格缩进（如 <code>sed 's/^    //'</code>）再拼接；新侧文件原样拼接；两侧 <code>diff</code> 为空。<code>cargo fmt --check</code> 必须通过。</li>
 </ul>
 <p><strong>提交信息：</strong><code>refactor(engine): M12-1 测试模块外移到 engine/tests</code></p></div>
 
@@ -411,8 +411,8 @@ mod mailbox_tests;</pre></li>
 <section id="record"><h2>8. 执行记录</h2>
 <p>由 coder 在每个切片结束时填写。“生产代码行数”用第 2 节里的 <code>awk</code> 命令测量。</p>
 <div class="scroll"><table><thead><tr><th>切片</th><th>提交</th><th>生产代码行数</th><th>测试结果</th><th>备注</th></tr></thead><tbody>
-<tr><td>0 冻结基线</td><td>基线提交：</td><td>P0 = </td><td></td><td>内嵌测试模块数：</td></tr>
-<tr><td>1 测试外移</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>0 冻结基线</td><td>基线提交：a68d745</td><td>P0 = 2710</td><td>312 通过 / 0 失败 / 3 忽略（server 16 项需绑定本地端口，沙箱外运行；其余默认测试通过）</td><td>内嵌测试模块数：13；各测试二进制用例数：lib 237+3、bin 0、acceptance 34、adapter_contract 15、adapter_security 5、server 16、server_security 5、doctest 0</td></tr>
+<tr><td>1 测试外移</td><td>待提交（本行在提交时记录当前提交）</td><td>2710</td><td>lib 237+3；全量 312+3；fmt、clippy、cargo test、differential、repro_ 全部通过</td><td>13 个模块均按 2026-12-08 裁决注记核对：7 个完全一致，6 个仅 rustfmt 纯格式重排；生产部分逐字节一致。停止规则触发过一次：rustfmt 与“逐字复制”冲突，已由派发方裁决为去一层缩进</td></tr>
 <tr><td>2 差分测试</td><td></td><td></td><td></td><td>被忽略的场景：</td></tr>
 <tr><td>3a</td><td></td><td></td><td></td><td></td></tr>
 <tr><td>3b</td><td></td><td></td><td></td><td></td></tr>
