@@ -157,6 +157,64 @@ struct TimeoutExecutor {
     delay: Duration,
 }
 
+#[derive(Clone, Default)]
+struct CancelDuringCheckFactory {
+    log: ExecutionLog,
+}
+
+impl ExecutorFactory for CancelDuringCheckFactory {
+    fn create(&self) -> Box<dyn Executor + Send> {
+        Box::new(CancelDuringCheckExecutor {
+            log: Some(self.log.clone()),
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct CancelDuringCheckExecutor {
+    log: Option<ExecutionLog>,
+}
+
+impl Executor for CancelDuringCheckExecutor {
+    fn execute_task(
+        &mut self,
+        _task: &TaskSpec,
+        _upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
+        Ok(TaskOutcome::default())
+    }
+
+    fn supports_cancel(&self) -> bool {
+        true
+    }
+
+    fn execute_full(
+        &mut self,
+        _task: &TaskSpec,
+        _upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+        cancel: &crate::executor::CancelToken,
+        _mailbox: &crate::executor::MailboxReceiver,
+    ) -> Result<TaskOutcome, ExecError> {
+        if let Some(log) = &self.log {
+            let attempt = log.lock().unwrap().len() + 1;
+            log.lock().unwrap().push(ExecutionRecord {
+                title: _task.title.clone(),
+                attempt,
+                upstream: _upstream
+                    .iter()
+                    .flat_map(|input| input.artifacts.iter().map(|(kind, _)| kind.clone()))
+                    .collect(),
+            });
+        }
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(ExecError("Agent 执行已取消".into()))
+    }
+}
+
 impl Executor for TimeoutExecutor {
     fn execute_task(
         &mut self,
@@ -374,10 +432,13 @@ fn assert_snapshot_matches_serial(
     };
     let redispatched: BTreeSet<&str> = serial_counts
         .keys()
+        .chain(actual_counts.keys())
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .filter(|title| {
             actual_counts.get(*title).unwrap_or(&0) > serial_counts.get(*title).unwrap_or(&0)
         })
-        .copied()
         .collect();
 
     let event_is_comparable = |event: &NormalizedEvent| {
@@ -447,11 +508,15 @@ fn assert_snapshot_matches_serial(
     }
 
     for (expected_task, actual_task) in serial.tasks.iter().zip(actual.tasks.iter()) {
-        let extra_attempts = actual_counts
+        let serial_count = serial_counts
             .get(expected_task.title.as_str())
-            .zip(serial_counts.get(expected_task.title.as_str()))
-            .map(|(actual, serial)| (actual - serial) as u32)
+            .copied()
             .unwrap_or(0);
+        let actual_count = actual_counts
+            .get(expected_task.title.as_str())
+            .copied()
+            .unwrap_or(0);
+        let extra_attempts = (actual_count - serial_count) as u32;
         if redispatched.contains(expected_task.title.as_str()) {
             assert_eq!(
                 actual_task.attempt,
@@ -596,7 +661,6 @@ fn compare_scenario(
     workspace: Option<&std::path::Path>,
     serial_script: SharedScript,
     parallel_scripts: [SharedScript; 2],
-    _cancel: impl Fn(&Store, &Plan, RunId) + Clone + Send + 'static,
     validate: impl Fn(&str, &RunSnapshot),
 ) {
     let serial = run_serial(plan, workspace, serial_script.fresh(), |_, _| {});
@@ -663,7 +727,6 @@ fn differential_a_normal_templates_are_equivalent() {
             Some(workspace.path()),
             serial,
             [one, four],
-            |_, _, _| {},
             |_, _| {},
         );
     }
@@ -700,7 +763,6 @@ fn differential_b_rework_is_equivalent() {
         None,
         serial,
         [one, four],
-        |_, _, _| {},
         assert_b_explicit_rework,
     );
 }
@@ -978,7 +1040,6 @@ fn differential_b_retry_is_equivalent() {
         Some(workspace.path()),
         serial,
         [one, four],
-        |_, _, _| {},
         |_, _| {},
     );
 }
@@ -1040,6 +1101,133 @@ fn differential_c_cancel_before_dispatch_is_equivalent() {
             &format!("并发 {threads}"),
             &serial,
             &parallel,
+        );
+    }
+}
+
+fn run_cancel_during_check(
+    plan: &Plan,
+    workspace: &std::path::Path,
+    marker: &std::path::Path,
+    db: &std::path::Path,
+    parallel: bool,
+    threads: usize,
+) -> RunSnapshot {
+    let _ = std::fs::remove_file(marker);
+    let run = RunId::new();
+    Store::open(db)
+        .unwrap()
+        .create_run(run, plan, RunState::Draft)
+        .unwrap();
+    let registry = crate::executor::CancelRegistry::default();
+    let canceller_db = db.to_path_buf();
+    let canceller_registry = registry.clone();
+    let canceller_marker = marker.to_path_buf();
+    let canceller = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !canceller_marker.exists() {
+            assert!(Instant::now() < deadline, "引擎检查应在 5 秒内写出 marker");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        crate::control::cancel(
+            &mut Store::open(&canceller_db).unwrap(),
+            run,
+            "differential D",
+            &canceller_registry,
+        )
+        .unwrap();
+    });
+
+    let mut store = Store::open(db).unwrap();
+    let mut engine = Engine::recover_stale(&mut store, run, None)
+        .unwrap()
+        .with_cancel_registry(registry)
+        .with_cancellation_db(db)
+        .with_workspace(workspace);
+    engine.approve_plan().unwrap();
+    let log: ExecutionLog = Arc::new(Mutex::new(Vec::new()));
+    let report = if parallel {
+        let factory = CancelDuringCheckFactory { log: log.clone() };
+        engine
+            .step_parallel(&factory, &mut crate::runtime::NoopSink, threads)
+            .unwrap()
+    } else {
+        let mut executor = CancelDuringCheckExecutor {
+            log: Some(log.clone()),
+        };
+        engine.step(&mut executor).unwrap()
+    };
+    assert_eq!(report.run_state, RunState::Cancelled);
+    canceller.join().unwrap();
+    drop(engine);
+    snapshot(&store, plan, run, log)
+}
+
+/// 场景 D：检查期间取消。脚本先写 marker 再长睡，读任务等待取消；
+/// 控制线程看到 marker 后取消 Run，串行与并行的任务终态必须一致且不触发返工。
+#[test]
+fn differential_d_cancel_during_check_is_equivalent() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("check-started");
+    let script = TaskSpec::new("checked", "dev", Access::Read)
+        .script(&format!("touch {:?}; sleep 60", marker), &[]);
+    let reader = TaskSpec::new("reader", "dev", Access::Read);
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![script, reader],
+        max_parallel: 2,
+    };
+
+    let serial_dir = tempfile::tempdir().unwrap();
+    let serial_ws = serial_dir.path().join("ws");
+    std::fs::create_dir_all(&serial_ws).unwrap();
+    let serial = run_cancel_during_check(
+        &plan,
+        &serial_ws,
+        &marker,
+        &serial_dir.path().join("serial.db"),
+        false,
+        1,
+    );
+
+    for threads in [1, 4] {
+        let run_dir = tempfile::tempdir().unwrap();
+        let run_ws = run_dir.path().join("ws");
+        std::fs::create_dir_all(&run_ws).unwrap();
+        let parallel = run_cancel_during_check(
+            &plan,
+            &run_ws,
+            &marker,
+            &run_dir.path().join(format!("parallel-{threads}.db")),
+            true,
+            threads,
+        );
+        assert_snapshot_matches_serial(
+            "场景 D 检查期间取消",
+            &plan,
+            &format!("并发 {threads}"),
+            &serial,
+            &parallel,
+        );
+    }
+
+    for snapshot in [&serial] {
+        assert_eq!(snapshot.run_state, RunState::Cancelled);
+        assert!(
+            snapshot
+                .events
+                .iter()
+                .all(|event| !event.kind.starts_with("rework.")),
+            "检查期间取消不得触发返工"
+        );
+        assert!(
+            snapshot
+                .tasks
+                .iter()
+                .all(|task| task.state == TaskState::Cancelled),
+            "检查期间取消后的任务终态应全部为 Cancelled"
         );
     }
 }
