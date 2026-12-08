@@ -43,6 +43,8 @@ pub struct UpstreamInput {
     pub role: String,
     /// 上游产物：种类 → 内容引用。
     pub artifacts: Vec<(String, String)>,
+    /// 该上游曾发生过返工：它当前的产物来自返工后的重新执行，旧结论已作废。
+    pub reworked: bool,
 }
 
 /// 带独立内容引用的上游产物。必需产物按切片中的声明顺序处理。
@@ -119,6 +121,9 @@ pub fn render_request(
             budget,
         );
         out.push_str(&rendered);
+        if upstream.iter().any(|item| item.reworked) {
+            out.push_str("\n注意：上游曾返工，旧结论已作废；请只以这里给出的最新产物为准。\n");
+        }
         if truncated {
             out.push_str(
                 "\n（注：上游内容为控制上下文长度已部分截断，需要细节时请自行读取相关文件。）\n",
@@ -198,6 +203,7 @@ pub fn select_required_artifacts(
                     task_title: item.task_title.clone(),
                     role: item.role.clone(),
                     artifacts,
+                    reworked: item.reworked,
                 })
             }
         })
@@ -648,12 +654,19 @@ pub(crate) fn spawn_stderr_drain(
 /// 用独立的 finished 标志而不是 cancel token 来停止——否则正常完成的任务会被误判取消。
 pub(crate) struct DeadlineWatch {
     finished: Arc<AtomicBool>,
+    /// 看门狗自己触发了取消（而不是被外部取消）：失败原因据此标注超时。
+    timed_out: Arc<AtomicBool>,
     monitor: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DeadlineWatch {
     pub(crate) fn disarm(&self) {
         self.finished.store(true, Ordering::SeqCst);
+    }
+
+    /// 是否由看门狗触发了超时取消。
+    pub(crate) fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::SeqCst)
     }
 }
 
@@ -668,7 +681,9 @@ impl Drop for DeadlineWatch {
 
 pub(crate) fn spawn_deadline_watch(cancel: CancelToken, timeout_secs: u64) -> DeadlineWatch {
     let finished = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let monitor_finished = finished.clone();
+    let monitor_timed_out = timed_out.clone();
     let timeout = std::time::Duration::from_secs(timeout_secs.max(1));
     let monitor = std::thread::Builder::new()
         .name("a7-deadline".into())
@@ -679,6 +694,7 @@ pub(crate) fn spawn_deadline_watch(cancel: CancelToken, timeout_secs: u64) -> De
                     return;
                 }
                 if started.elapsed() >= timeout {
+                    monitor_timed_out.store(true, Ordering::SeqCst);
                     cancel.cancel();
                     return;
                 }
@@ -686,7 +702,11 @@ pub(crate) fn spawn_deadline_watch(cancel: CancelToken, timeout_secs: u64) -> De
             }
         })
         .ok();
-    DeadlineWatch { finished, monitor }
+    DeadlineWatch {
+        finished,
+        timed_out,
+        monitor,
+    }
 }
 
 /// 取消监视器只按 PID 给进程组发信号，不持有 `Child`，也不参与 wait/reap。
@@ -1226,6 +1246,7 @@ mod budget_tests {
             task_title: title.into(),
             role: "dev".into(),
             artifacts: vec![(kind.into(), content.into())],
+            reworked: false,
         }
     }
 
@@ -1471,6 +1492,7 @@ mod budget_tests {
                 ("contract".into(), "contract".into()),
                 ("design".into(), "design".into()),
             ],
+            reworked: false,
         }];
         let (required, dependencies) =
             select_required_artifacts(&upstream, &["design", "contract", "missing"]);

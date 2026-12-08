@@ -130,7 +130,7 @@ pub struct TaskSpec {
 }
 
 fn default_task_timeout() -> u64 {
-    600
+    1800
 }
 
 fn default_max_reworks() -> u32 {
@@ -279,6 +279,12 @@ impl Plan {
             if task.max_attempts == 0 {
                 return Err(PlanError(format!(
                     "任务 {} 的 max_attempts 必须大于 0",
+                    task.title
+                )));
+            }
+            if task.timeout_secs == 0 {
+                return Err(PlanError(format!(
+                    "任务 {} 的 timeout_secs 必须大于 0",
                     task.title
                 )));
             }

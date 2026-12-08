@@ -396,6 +396,7 @@ mod tests {
             task_title: "调查".into(),
             role: "investigator".into(),
             artifacts: vec![("report".into(), "x".repeat(50_000))],
+            reworked: false,
         }];
         let prompt = exec.prompt(&task, &upstream);
         assert!(prompt.contains("来自「调查」"));

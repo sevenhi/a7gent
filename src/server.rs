@@ -10,8 +10,15 @@ use crate::store::{Store, StoreError};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// 并发连接数上限：超限的连接直接拒绝。
+const MAX_CONNECTIONS: usize = 64;
+
+/// 单次读 / 写的超时：按**单次系统调用**计，不是整条连接的总时长，
+/// 因此空闲的 SSE 事件流不会被断开。
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct ServerConfig {
     pub bind: String,
@@ -54,7 +61,7 @@ pub fn serve_with_registries(
     listener.set_nonblocking(true)?;
 
     let host = config.bind.rsplit_once(':').map(|(h, _)| h).unwrap_or("");
-    let bind_is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    let bind_is_loopback = host_is_loopback_or_bind(host, "");
     if !bind_is_loopback && !config.allow_remote_writes {
         println!("注意: 监听非回环地址 {host}，写操作已禁用（加 --allow-remote-writes 开启）");
     }
@@ -64,8 +71,10 @@ pub fn serve_with_registries(
         db_path: config.db_path,
         allow_remote_writes: config.allow_remote_writes,
         bind_is_loopback,
+        bind_host: host.to_string(),
         mailbox,
         cancels,
+        connections: Arc::new(AtomicUsize::new(0)),
     });
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -73,8 +82,15 @@ pub fn serve_with_registries(
         }
         match listener.accept() {
             Ok((stream, _peer)) => {
+                if ctx.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                    // 直接拒绝：读完请求再回 503 会继续占用资源，这里立即关闭。
+                    drop(stream);
+                    continue;
+                }
+                ctx.connections.fetch_add(1, Ordering::Relaxed);
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
+                    let _guard = ConnectionGuard(&ctx);
                     if let Err(e) = handle(stream, &ctx) {
                         eprintln!("请求处理失败: {e}");
                     }
@@ -87,6 +103,15 @@ pub fn serve_with_registries(
         }
     }
     Ok(())
+}
+
+/// 连接计数守卫：线程结束时递减，无论请求是否正常处理。
+struct ConnectionGuard<'a>(&'a ServerCtx);
+
+impl Drop for ConnectionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// 一次请求解析后的结果。
@@ -121,8 +146,12 @@ pub struct ServerCtx {
     pub allow_remote_writes: bool,
     /// bind 是否为回环地址。
     pub bind_is_loopback: bool,
+    /// `--bind` 的主机部分（不含端口），用于校验写请求的 Host。
+    pub bind_host: String,
     pub mailbox: crate::executor::MailboxRegistry,
     pub cancels: crate::executor::CancelRegistry,
+    /// 当前并发连接数。
+    pub connections: Arc<AtomicUsize>,
 }
 
 impl ServerCtx {
@@ -133,6 +162,10 @@ impl ServerCtx {
 }
 
 fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
+    // 读写超时按单次系统调用计：慢速或失联的客户端不会永久占住线程，
+    // 而空闲的 SSE 流只是"暂时没数据可写"，不会被这个超时断开。
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let request = match read_request(&mut stream) {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
@@ -310,6 +343,17 @@ fn write_action(
             );
         }
     }
+    // 回环绑定（默认本地模式）：Host 还必须是回环主机名/地址或与 `--bind` 的主机一致。
+    // 只比较 Origin == Host 挡不住 DNS rebinding——恶意页面把自己的域名解析到
+    // 127.0.0.1 时两者相同，写端点就对浏览器开放了。
+    // 非回环绑定 + `--allow-remote-writes` 时无法用回环规则判断，保持上面的 Origin == Host 校验。
+    if ctx.bind_is_loopback && !host_is_loopback_or_bind(&request_host(request), &ctx.bind_host) {
+        return respond_json_status(
+            stream,
+            403,
+            serde_json::json!({ "ok": false, "error": "写请求的 Host 不是本机地址" }),
+        );
+    }
     // 内容类型必须是 JSON：浏览器"简单请求"（text/plain）不允许触发写操作。
     let is_json = request
         .content_type
@@ -458,6 +502,27 @@ fn origin_is_same(origin: &str, host: &str) -> bool {
         .trim_start_matches("http://")
         .trim_start_matches("https://")
         == host
+}
+
+/// 去掉端口后的 Host 是否是回环主机名/地址，或与 `--bind` 的主机一致。
+fn host_is_loopback_or_bind(host: &str, bind_host: &str) -> bool {
+    let bare = strip_port(host);
+    if bare == strip_port(bind_host) {
+        return true;
+    }
+    if bare == "localhost" || bare == "::1" {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// 去掉 Host / bind 地址的端口；IPv6 字面量 `[::1]:7777` → `::1`。
+fn strip_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').map_or(rest, |(h, _)| h);
+    }
+    host.rsplit_once(':').map_or(host, |(h, _)| h)
 }
 
 fn respond_control_error(

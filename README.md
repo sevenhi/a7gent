@@ -182,6 +182,7 @@ ProcessEvent { seq, activity, summary, detail }
 - **中间人工门禁放行后运行无法继续** —— `run` 进程退出后经 Web 放行，后续任务一直停在 Pending；
   `bug-fix` 与 `feature` 模板必然如此，只有 `investigation` 模板能经 Web 走完
 - **没有执行所有权** —— `run` 不获取租约，不要用两个进程同时操作同一个数据库里的同一个 Run
+- **并行任务共享同一工作区** —— 兄弟任务在某任务执行期间写入的改动，可能被算入该任务的 diff
 - **未知参数被静默忽略** —— 例如把 `--parallel` 拼错，命令照常以串行执行
 - **`--approve` 是演示语义** —— 它自动放行全部人工门禁并直接验收，不是人工在环
 
@@ -190,6 +191,13 @@ ProcessEvent { seq, activity, summary, detail }
 超时；写端点校验来源与内容类型，请求有大小上限；未投递的 mailbox 消息不再被误删；
 串行返工后不再派发本轮过期快照；下游只取上游当前有效代的产物；终态 Run 拒绝返工；
 Script 与 Agent 共用并发上限。
+
+S0.5 收尾补丁进一步关闭了以下缺口：带 diff 门禁的任务在执行前后比较工作区指纹，
+用户原有的未提交改动不再被当作 Agent 的 diff；
+任务超时可通过 `--task-timeout <秒>` 配置，默认从 600 秒改为 1800 秒，超时失败原因写明时限，
+并行路径的任务目前不受 `--task-timeout` 约束；
+回环绑定的写端点拒绝非回环 Host（防 DNS rebinding），连接有读写超时与并发上限；
+上游返工后下游 prompt 提示"上游曾返工，旧结论已作废"。
 
 ## 开发
 
@@ -201,12 +209,15 @@ cargo fmt --check
 
 `cargo test` 默认不访问任何模型。3 项真实模型测试标了 `#[ignore]`，
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
+当前全量结果为：lib 237 通过、3 忽略；acceptance 34 通过；adapter_contract 15 通过；
+cli_timeout 5 通过；server 16 通过；server_security 5 通过；合计 312 通过、3 忽略。
 
 ### 文档
 
 | 文档 | 内容 |
 | --- | --- |
 | [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html) | 当前代码深度评审与后续路线：缺陷清单、补丁批、里程碑 |
+| [`docs/M12-EXECUTION-PLAN-2026-12-07.html`](docs/M12-EXECUTION-PLAN-2026-12-07.html) | M12' 单一执行循环收敛的执行流程：切片顺序、语义对照表、差分测试方案 |
 | [`docs/PLAN-v1.html`](docs/PLAN-v1.html) | 架构总纲（v1 草案） |
 | [`docs/PLAN-v1-REVIEW.html`](docs/PLAN-v1-REVIEW.html) | 总纲的评审记录 |
 | [`docs/ANALYSIS-loopforge-codexhost.html`](docs/ANALYSIS-loopforge-codexhost.html) | 外部项目分析与取舍依据 |
@@ -216,7 +227,8 @@ README 是仓库里唯一的 Markdown 文档，其余文档一律用 HTML。`PLA
 
 ### Roadmap
 
-先打一批补丁修复上面的已知缺陷，然后依次收敛为单一执行循环、补上执行所有权与续跑命令、
+S0 止血补丁与 S0.5 收尾已完成，下一步是 M12'：把串行与并行两条执行路径收敛为单一执行循环
+（并行路径的每任务超时也留在这一步统一）。之后依次补上执行所有权与续跑命令、
 做常驻执行与可信交付、完成开箱与发布。规划器、设备 Fleet、通用 Agent 适配层排在其后。
 里程碑内容与验收标准见 [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html)。
 

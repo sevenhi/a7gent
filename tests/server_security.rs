@@ -156,3 +156,44 @@ fn oversized_body_is_rejected() {
     let (code, _) = raw_request(port, &request);
     assert_eq!(code, 413, "超限请求体应返回 413");
 }
+
+/// S0.5-D：绑定回环地址时，写端点的 Host 不能是任意域名。
+/// 恶意页面把域名解析到 127.0.0.1 时 Origin 与 Host 一致，仍必须被拒绝。
+#[test]
+fn loopback_bind_rejects_non_loopback_host_even_when_origin_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    a7gent::store::Store::open(&db).unwrap();
+    let port = start_server(&db);
+    let request = "POST /runs/00000000-0000-0000-0000-000000000000/cancel HTTP/1.1\r\n\
+                   Host: evil.example\r\nOrigin: http://evil.example\r\n\
+                   Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    let (code, _) = raw_request(port, request);
+    assert_eq!(
+        code, 403,
+        "回环绑定下非回环 Host 的写请求应被拒绝（DNS rebinding）"
+    );
+}
+
+/// 64 个空闲连接占满上限后，第 65 个连接应被立即关闭。
+#[test]
+fn sixty_fifth_connection_is_closed_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    a7gent::store::Store::open(&db).unwrap();
+    let port = start_server(&db);
+    let idle: Vec<_> = (0..64)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut excess = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    excess
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let read = excess
+        .read(&mut byte)
+        .expect("第 65 个连接读取失败或超时：并发上限未被触发");
+    assert_eq!(read, 0, "超过并发上限的连接应读到 EOF");
+    drop(idle);
+}

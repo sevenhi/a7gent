@@ -152,6 +152,7 @@ fn usage() -> ExitCode {
     eprintln!("  --real --cwd <path>  用真实 Codex 执行（默认演示执行器）");
     eprintln!("  --claude --cwd <path> 用真实 Claude Code 执行");
     eprintln!("  --parallel <n>       并行执行（默认 1，即串行）");
+    eprintln!("  --task-timeout <秒>  每个任务的整体执行时限（默认 1800；并行路径暂不生效）");
     eprintln!("  --db <path>          持久化到该数据库（默认内存，仅本次有效）");
     eprintln!();
     eprintln!("可用模板: investigation | bug-fix | feature");
@@ -199,16 +200,39 @@ fn main() -> ExitCode {
     let objective = &args[2];
     let auto_approve = args.iter().any(|a| a == "--approve");
     let real = args.iter().any(|a| a == "--real");
+    let task_timeout = if let Some(index) = args.iter().position(|a| a == "--task-timeout") {
+        let value = args.get(index + 1);
+        let Some(value) = value else {
+            eprintln!("--task-timeout 缺少参数；应为正整数秒");
+            return ExitCode::FAILURE;
+        };
+        let Ok(secs) = value.parse::<u64>() else {
+            eprintln!("--task-timeout 的值“{value}”不合法；应为正整数秒");
+            return ExitCode::FAILURE;
+        };
+        if secs == 0 {
+            eprintln!("--task-timeout 的值“{value}”不合法；应为正整数秒");
+            return ExitCode::FAILURE;
+        }
+        Some(secs)
+    } else {
+        None
+    };
     let cwd = args
         .iter()
         .position(|a| a == "--cwd")
         .and_then(|i| args.get(i + 1))
         .cloned();
 
-    let Some(plan) = workflow::by_name(template, objective) else {
+    let Some(mut plan) = workflow::by_name(template, objective) else {
         eprintln!("未知模板: {template}");
         return usage();
     };
+    if let Some(secs) = task_timeout {
+        for task in &mut plan.tasks {
+            task.timeout_secs = secs;
+        }
+    }
     if let Err(e) = plan.validate() {
         eprintln!("模板生成的计划不合法: {e}");
         return ExitCode::FAILURE;

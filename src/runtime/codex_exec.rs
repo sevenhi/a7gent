@@ -522,6 +522,7 @@ mod tests {
             task_title: "调查".into(),
             role: "investigator".into(),
             artifacts: vec![("report".into(), "必须完整保留的结论".into())],
+            reworked: false,
         }];
         let prompt = exec.prompt(&task, &upstream);
         assert!(prompt.contains("必须完整保留的结论"));
@@ -867,6 +868,7 @@ mod provenance_probe {
             task_title: "上游调查".into(),
             role: "investigator".into(),
             artifacts: vec![("report".into(), "UPSTREAM_MARKER_12345".into())],
+            reworked: false,
         }];
 
         let mut sink = CollectingSink::default();

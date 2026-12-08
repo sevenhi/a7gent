@@ -9,6 +9,7 @@ use crate::gate;
 use crate::plan::Plan;
 use crate::scheduler::{self, ScheduleInput};
 use crate::store::{EventEnvelope, Store};
+use std::io::Read;
 use std::process::Command;
 
 /// 并行 step 收尾时等待执行线程退出的有界回收窗口。
@@ -52,6 +53,76 @@ impl From<rusqlite::Error> for EngineError {
     fn from(e: rusqlite::Error) -> Self {
         EngineError::Store(e.to_string())
     }
+}
+
+/// 工作区指纹：已跟踪文件的工作区改动 + 暂存区改动 + 未跟踪文件及其内容。
+///
+/// 只比较"内容是否变化"：用户原有的未提交改动在执行前后指纹一致，
+/// 不会被误认为 Agent 的 diff。目录不是 git 仓库时返回 `None`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceFingerprint {
+    worktree: u64,
+    staged: u64,
+    untracked: Vec<(String, u64)>,
+}
+
+/// diff 判定窗口：指纹未变，或需要回退到 Git 状态判断。
+enum DiffWindow {
+    Unchanged,
+    Fallback,
+}
+
+impl WorkspaceFingerprint {
+    fn try_capture(ws: &std::path::Path) -> Option<Self> {
+        let git = |args: &[&str]| -> Option<Vec<u8>> {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(ws)
+                .output()
+                .ok()?;
+            out.status.success().then_some(out.stdout)
+        };
+        let worktree = hash_bytes(&git(&["diff"])?);
+        let staged = hash_bytes(&git(&["diff", "--cached"])?);
+        let mut untracked = Vec::new();
+        for path_bytes in git(&["ls-files", "--others", "--exclude-standard", "-z"])?
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            let path = String::from_utf8_lossy(path_bytes).into_owned();
+            let mut hash = 0xcbf2_9ce4_8422_2325;
+            let mut file = std::fs::File::open(ws.join(&path)).ok()?;
+            let mut buffer = [0u8; 8192];
+            loop {
+                let read = file.read(&mut buffer).ok()?;
+                if read == 0 {
+                    break;
+                }
+                hash_bytes_into(&mut hash, &buffer[..read]);
+            }
+            untracked.push((path, hash));
+        }
+        untracked.sort();
+        Some(Self {
+            worktree,
+            staged,
+            untracked,
+        })
+    }
+}
+
+fn hash_bytes_into(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// FNV-1a：只为指纹比较服务，不用于安全用途。
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    hash_bytes_into(&mut hash, bytes);
+    hash
 }
 
 /// 存储层的可恢复错误（损坏、schema 不匹配）转成引擎错误，保留原因。
@@ -394,6 +465,7 @@ impl<'a> Engine<'a> {
                     .iter()
                     .map(|message| ("mailbox".into(), message.text.clone()))
                     .collect(),
+                reworked: false,
             }]
         };
         Ok((messages, upstream))
@@ -464,39 +536,59 @@ impl<'a> Engine<'a> {
             .collect())
     }
 
-    /// Core 自己采集任务要求的 diff 工件：`git status --porcelain` + `git diff`。
-    /// Agent 的最终回复只是自述，不能当作 diff；零变更时不产出 diff 工件，
-    /// `ArtifactRequired { kind: "diff" }` 门禁随之失败。
-    fn core_diff_evidence(
-        &self,
-        task: &crate::plan::TaskSpec,
-        exec: &crate::domain::ExecutionId,
-    ) -> Result<crate::domain::AgentEvidence, EngineError> {
-        let wants_diff = task.gates.iter().any(|gate| {
+    /// 任务要求 diff 工件时，记录执行前的工作区指纹，供执行后比较。
+    /// 不要求 diff 的任务返回 `None`，执行后也不采集。
+    fn diff_baseline(&self, task: &crate::plan::TaskSpec) -> Option<WorkspaceFingerprint> {
+        self.workspace
+            .as_ref()
+            .filter(|_| Self::wants_diff(task))
+            .and_then(|ws| WorkspaceFingerprint::try_capture(ws))
+    }
+
+    /// 任务是否要求 diff 工件。
+    fn wants_diff(task: &crate::plan::TaskSpec) -> bool {
+        task.gates.iter().any(|gate| {
             matches!(
                 gate,
                 crate::plan::Gate::ArtifactRequired { kind } if kind == "diff"
             )
-        });
-        if !wants_diff {
-            return Ok(crate::domain::AgentEvidence::default());
-        }
-        // 没有 workspace 就无法采集：视作没有 diff 产物，门禁会以"缺少必需产物"失败。
-        let Some(ws) = &self.workspace else {
+        })
+    }
+
+    /// Core 自己采集任务要求的 diff 工件：`git status --porcelain` + `git diff`。
+    /// Agent 的最终回复只是自述，不能当作 diff。
+    ///
+    /// 指纹可比且未变化时不产出；指纹不同或不可比时，回退到
+    /// `git status --porcelain` 非空才产出。两条执行路径共用该规则。
+    fn core_diff_evidence(
+        &self,
+        task: &crate::plan::TaskSpec,
+        exec: &crate::domain::ExecutionId,
+        diff_window: Option<DiffWindow>,
+    ) -> Result<crate::domain::AgentEvidence, EngineError> {
+        let Some(window) = diff_window.filter(|_| Self::wants_diff(task)) else {
             return Ok(crate::domain::AgentEvidence::default());
         };
+        let Some(ws) = self.workspace.as_ref() else {
+            return Ok(crate::domain::AgentEvidence::default());
+        };
+        if matches!(window, DiffWindow::Unchanged) {
+            return Ok(crate::domain::AgentEvidence::default());
+        }
         let status = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(ws)
             .output();
         let diff = Command::new("git").args(["diff"]).current_dir(ws).output();
-        // git 不可用或目录不是仓库：视作无法产出 diff，门禁会以"缺少必需产物"失败。
         let (Ok(status), Ok(diff)) = (status, diff) else {
             return Ok(crate::domain::AgentEvidence::default());
         };
         let status_text = String::from_utf8_lossy(&status.stdout).into_owned();
+        if status_text.trim().is_empty() {
+            return Ok(crate::domain::AgentEvidence::default());
+        }
         let mut evidence = crate::domain::AgentEvidence::default();
-        if !status_text.trim().is_empty() {
+        if status.status.success() && diff.status.success() {
             evidence.artifacts.push(crate::domain::Artifact {
                 id: crate::domain::ArtifactId::new(),
                 task_id: exec.task_id,
@@ -714,6 +806,7 @@ impl<'a> Engine<'a> {
                 String,
             >,
             Vec<crate::store::MailboxMessage>,
+            Option<DiffWindow>,
         )>();
         let permits = std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1)));
         // 每个在跑的任务一个取消令牌：决定 rework 时可以立刻通知下游。
@@ -772,7 +865,7 @@ impl<'a> Engine<'a> {
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 *available += 1;
                             }
-                            let _ = tx.send((id, exec_id, Err("脚本已取消".into()), mailbox));
+                            let _ = tx.send((id, exec_id, Err("脚本已取消".into()), mailbox, None));
                             return;
                         }
                         let run = crate::runner::run_script_cancellable(
@@ -810,7 +903,7 @@ impl<'a> Engine<'a> {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             *available += 1;
                         }
-                        let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox));
+                        let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox, None));
                     })
                     .map_err(|e| EngineError::Store(format!("无法创建脚本线程: {e}")))?;
                 threads.push((id, thread));
@@ -818,6 +911,7 @@ impl<'a> Engine<'a> {
             }
             let exec = factory.create();
             let supports_cancel = exec.supports_cancel();
+            let diff_ws = self.workspace.clone().filter(|_| Self::wants_diff(&task));
             let mailbox_session = self
                 .mailbox
                 .register(self.run_id, id, exec.supports_mailbox());
@@ -844,6 +938,11 @@ impl<'a> Engine<'a> {
                     let mut exec = exec;
                     let mut buf = crate::runtime::CollectingSink::default();
                     let cancel_inner = cancel.clone();
+                    // 执行前记录工作区指纹：diff 门禁只认本次执行带来的变化。
+                    // 必须在本任务线程内采集，不能留在整波收尾处——那会混入同波其他写任务的改动。
+                    let diff_before = diff_ws
+                        .as_deref()
+                        .and_then(WorkspaceFingerprint::try_capture);
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         exec.execute_full(
                             &task,
@@ -858,12 +957,26 @@ impl<'a> Engine<'a> {
                         Ok(Err(e)) => Err(e.to_string()),
                         Err(_) => Err("任务执行 panic".to_string()),
                     };
+                    let diff_after = diff_ws
+                        .as_deref()
+                        .and_then(WorkspaceFingerprint::try_capture);
+                    let diff_required = diff_ws.is_some();
+                    let diff_window = if diff_required {
+                        match (diff_before, diff_after) {
+                            (Some(before), Some(after)) if before == after => {
+                                Some(DiffWindow::Unchanged)
+                            }
+                            _ => Some(DiffWindow::Fallback),
+                        }
+                    } else {
+                        None
+                    };
                     // 先释放槽位，再回传结果。
                     {
                         let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
                         *p += 1;
                     }
-                    let _ = tx.send((id, exec_id, payload, mailbox));
+                    let _ = tx.send((id, exec_id, payload, mailbox, diff_window));
                     drop(poller);
                 })
                 .map_err(|e| EngineError::Store(format!("无法创建执行线程: {e}")))?;
@@ -913,7 +1026,7 @@ impl<'a> Engine<'a> {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'stream,
             };
-            let (id, exec_id, payload, mailbox) = next;
+            let (id, exec_id, payload, mailbox, diff_window) = next;
             if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
                 for token in cancels.values() {
                     token.cancel();
@@ -926,7 +1039,7 @@ impl<'a> Engine<'a> {
                 let _ = id;
                 break 'stream;
             }
-            results.insert(id, (exec_id, payload, mailbox));
+            results.insert(id, (exec_id, payload, mailbox, diff_window));
             if (self.clock)() > deadline {
                 deadline_exceeded = true;
                 break 'stream;
@@ -947,7 +1060,8 @@ impl<'a> Engine<'a> {
                 .collect();
             while let Some(task_id) = order.iter().copied().find(|id| pending.contains(id)) {
                 // 前面还有未处理的任务？且它已经到齐？按顺序必须先处理前面的。
-                let Some((exec_id, payload, mailbox)) = results.remove(&task_id) else {
+                let Some((exec_id, payload, mailbox, diff_window)) = results.remove(&task_id)
+                else {
                     break;
                 };
                 let task = self.plan.task(task_id).expect("task id from plan").clone();
@@ -1006,7 +1120,7 @@ impl<'a> Engine<'a> {
                                 .iter()
                                 .any(|artifact| artifact.kind == "diff")
                         {
-                            let core = self.core_diff_evidence(&task, &exec_id)?;
+                            let core = self.core_diff_evidence(&task, &exec_id, diff_window)?;
                             engine_increment.artifacts.extend(core.artifacts);
                         }
                         if is_script {
@@ -1239,7 +1353,7 @@ impl<'a> Engine<'a> {
         let mut unfinished: Vec<(TaskId, crate::domain::ExecutionId)> = results
             .into_iter()
             .filter(|(id, _)| pending.contains(id))
-            .map(|(id, (exec_id, _, _))| (id, exec_id))
+            .map(|(id, (exec_id, ..))| (id, exec_id))
             .collect();
         if deadline_exceeded {
             for id in &pending {
@@ -1376,6 +1490,9 @@ impl<'a> Engine<'a> {
             // 用独立的 finished 标志停止看门狗，而不是 cancel token——
             // 否则正常完成的任务会在"执行返回 → 看门狗停止"之间被误判取消。
             let deadline = crate::executor::spawn_deadline_watch(cancel.clone(), task.timeout_secs);
+            // 执行前记录工作区指纹：diff 门禁只认本次执行带来的变化。
+            let diff_baseline = self.diff_baseline(&task);
+            let diff_required = self.workspace.is_some() && Self::wants_diff(&task);
 
             // Script 节点：引擎直接执行，**不经过 Executor**（M7）。
             let outcome = if let crate::plan::TaskKind::Script {
@@ -1431,25 +1548,47 @@ impl<'a> Engine<'a> {
             };
             // 执行已返回：停掉 deadline 看门狗。
             deadline.disarm();
+            // 执行返回后立即重新采集工作区指纹，赶在引擎检查改动工作区之前。
+            let diff_after = if diff_required {
+                self.workspace
+                    .as_deref()
+                    .and_then(WorkspaceFingerprint::try_capture)
+            } else {
+                None
+            };
+            let diff_window = if diff_required {
+                match (diff_baseline, diff_after) {
+                    (Some(before), Some(after)) if before == after => Some(DiffWindow::Unchanged),
+                    _ => Some(DiffWindow::Fallback),
+                }
+            } else {
+                None
+            };
             // `registration` 与 `_poller` 在此仍存活，覆盖下面的引擎检查；
             // 本次循环迭代结束时自然 drop。
             self.record_prefix_delivery(id, &mailbox)?;
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
+                    // 看门狗触发的取消是超时：失败原因必须写明时限，不能只留执行器报错原文。
+                    let reason = if deadline.timed_out() {
+                        format!("超过 {} 秒任务时限；{e}", task.timeout_secs)
+                    } else {
+                        e.to_string()
+                    };
                     if !self.commit_task_parts(
                         &exec_id,
                         TaskState::Failed,
                         &crate::domain::AgentEvidence::default(),
                         &crate::domain::AgentEvidence::default(),
                         &reproduction_links,
-                        &e.to_string(),
+                        &reason,
                         &mut report,
                     )? {
                         continue;
                     }
                     self.attempt_or_fail(&exec_id, &mut report)?;
-                    report.failed.push((id, e.to_string()));
+                    report.failed.push((id, reason));
                     continue;
                 }
             };
@@ -1495,7 +1634,7 @@ impl<'a> Engine<'a> {
             self.merge_reproduction_links_into(&mut merged, &reproduction_links)?;
             // diff 等需要真实来源的产物由 Core 采集，不信 Agent 自述。
             if !outcome.evidence.artifacts.iter().any(|a| a.kind == "diff") {
-                let core_artifacts = self.core_diff_evidence(&task, &exec_id)?;
+                let core_artifacts = self.core_diff_evidence(&task, &exec_id, diff_window)?;
                 engine_evidence.artifacts.extend(core_artifacts.artifacts);
             }
             let empty = crate::domain::AgentEvidence::default();
@@ -2085,10 +2224,14 @@ impl<'a> Engine<'a> {
             if artifacts.is_empty() {
                 continue;
             }
+            // 上游被重新执行过（返工或重试）就意味着它旧的结论已作废：
+            // 下游 prompt 必须明确提示，避免 Agent 沿用记忆里的旧结论。
+            let reworked = current_attempt > 1;
             inputs.push(UpstreamInput {
                 task_title: spec.title.clone(),
                 role: spec.role.clone(),
                 artifacts,
+                reworked,
             });
         }
         Ok(inputs)

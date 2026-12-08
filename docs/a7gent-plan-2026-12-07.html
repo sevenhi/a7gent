@@ -109,7 +109,7 @@
     <span>仓库 <code>a7gent</code></span>
     <span>HEAD <code>3079865</code></span>
     <span>全库 17,501 行 · Rust</span>
-    <span>284 项测试通过（3 项真实模型测试不计入）</span>
+    <span>312 项测试通过（3 项真实模型测试不计入）</span>
   </div>
 </header>
 
@@ -190,7 +190,7 @@
       <tr><th>工作区</th><td>评审开始时干净；评审过程只读，未修改业务代码</td></tr>
       <tr><th>规模</th><td>全库 17,501 行；<code>engine.rs</code> 7,312 行，其中约 4,780 行为内嵌测试，生产代码约 2,530 行（占全库生产代码约 28%）</td></tr>
       <tr><th>依赖</th><td>仅 <code>rusqlite</code> / <code>serde</code> / <code>uuid</code>；无异步运行时、无 HTTP 框架、无 CLI 框架</td></tr>
-      <tr><th>测试</th><td>238 项 lib（默认跳过 3 项真实模型测试，实际通过 235）+ 33 acceptance + 16 server = <strong>284 通过</strong>；<code>fmt</code> / <code>clippy -D warnings</code> / release 构建均通过。<strong>验收口径固定为 284</strong>：那 3 项是普通 <code>#[test]</code>，缺 CLI 或调用失败时打印 SKIP 后 return（<code>codex_exec.rs:830/843/928/948</code>），它们的“通过”不构成证据（C3，补丁 #1）</td></tr>
+      <tr><th>测试</th><td>240 项 lib（237 通过、3 忽略）+ 34 acceptance + 15 adapter_contract + 5 cli_timeout + 16 server + 5 server_security = <strong>312 通过、3 忽略</strong>；<code>fmt</code> / <code>clippy -D warnings</code> 构建均通过。<strong>验收口径固定为 312</strong>：那 3 项是 <code>#[ignore]</code> 的真实模型测试，默认不运行，它们的“通过”不构成证据（C3，补丁 #1）</td></tr>
       <tr><th>索引</th><td>CodeGraph <code>READY</code>，解析错误 0；自动同步因历史磁盘满被禁用，定位以当前源码复核为准</td></tr>
     </tbody>
   </table>
@@ -484,6 +484,16 @@ SQLite 游标查询 → SSE → UI（状态、当前 owner、证据、待处理�
 
   <h3>5.1 立即补丁：S0 止血（建议 1–2 周，小 PR 分批）</h3>
   <p>原则：不夹带大重构；每项先写失败用例，再把探针反转为期望行为；保持现有 284 项测试断言不变。</p>
+  <div class="callout ok">
+    <p><strong>完成状态（2026-12-07）：</strong>#1–#10 已在 S0 止血补丁批完成（提交 <code>fea5477</code>）。S0.5 收尾补丁进一步关闭四个遗留缺口，均先写失败用例再修：</p>
+    <ul>
+      <li><strong>#3 补充（diff 基线指纹）</strong>——带 diff 门禁的任务在执行前记录工作区指纹（已跟踪改动 + 暂存区 + 未跟踪文件内容），执行后立即重新采集比较；用户预存的未提交改动不再被当作 Agent 的 diff。串行与并行两条路径都在<strong>该任务自己的执行前后</strong>采集，并行路径不再在整波收尾处采集。测试：<code>dirty_workspace_without_agent_change_fails_diff_gate</code>、<code>dirty_workspace_with_agent_change_passes_diff_gate</code>、<code>parallel_diff_gate_ignores_sibling_changes</code>。</li>
+      <li><strong>#4 补充（超时可配置并标注）</strong>——CLI 新增 <code>--task-timeout &lt;秒&gt;</code>，写入模板生成的全部任务；默认从 600 秒改为 1800 秒；串行路径超时失败原因写明“超过 N 秒任务时限”。<strong>并行路径的每任务超时不在本次范围，留给 M12'。</strong>测试：<code>cli_task_timeout_bounds_hung_agent_and_labels_failure</code>、<code>template_task_timeout_defaults_to_1800</code>、<code>timeout_failure_reason_mentions_task_deadline</code>。</li>
+      <li><strong>#5 补充（HTTP 边界收尾）</strong>——回环绑定时写端点要求 Host（去端口）为回环主机名/地址或与 <code>--bind</code> 主机一致，否则 403（防 DNS rebinding）；连接有单次读写超时（不按整条连接计，空闲 SSE 不断开）与并发连接数上限。<strong>#5 的会话令牌仍留给后续里程碑。</strong>测试：<code>loopback_bind_rejects_non_loopback_host_even_when_origin_matches</code>、<code>sixty_fifth_connection_is_closed_immediately</code>。读写超时未配用例，原因是用例至少耗时 30 秒。</li>
+      <li><strong>#8 补充（上游返工提示）</strong>——<code>upstream_inputs</code> 识别出直接上游被重新执行过（当前 attempt &gt; 1）时标记 <code>reworked</code>，<code>render_request</code> 据此在 prompt 加一行“上游曾返工，旧结论已作废”。测试：<code>downstream_prompt_warns_after_upstream_rework</code>、<code>downstream_prompt_has_no_rework_hint_without_rework</code>。</li>
+    </ul>
+    <p><strong>仍未做：</strong>#5 的会话令牌；#4 的并行路径每任务超时——两者都归入 M12' 及其后。全量测试现为 <strong>312 通过、3 忽略</strong>（原 296 + 本次新增 16），3 项真实模型测试仍为 <code>#[ignore]</code>。</p>
+  </div>
   <table>
     <thead><tr><th style="width:52px">顺序</th><th style="width:170px">补丁</th><th>内容</th><th style="width:250px">验收（可观察）</th><th style="width:110px">对应缺陷</th></tr></thead>
     <tbody>
@@ -667,6 +677,8 @@ SQLite 游标查询 → SSE → UI（状态、当前 owner、证据、待处理�
   <p class="lede">每个里程碑以“退出标准”定义完成；不按“再做几个模块”计完成。</p>
 
   <h3>6.1 M12' · 单一执行循环收敛</h3>
+  <p class="lede">切片级执行流程（设计决策、语义对照表、差分测试方案）见
+  <a href="M12-EXECUTION-PLAN-2026-12-07.html"><code>docs/M12-EXECUTION-PLAN-2026-12-07.html</code></a>。</p>
   <table>
     <tbody>
       <tr><th style="width:110px">内容</th><td>
