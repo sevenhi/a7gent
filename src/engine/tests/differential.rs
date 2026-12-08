@@ -349,17 +349,25 @@ fn assert_snapshot_matches_serial(
     serial: &RunSnapshot,
     actual: &RunSnapshot,
 ) {
-    for (index, (expected, actual_event)) in serial
+    let expected_events: Vec<_> = serial
         .events
         .iter()
         .filter(|event| event.kind != "run.cancelled")
-        .zip(
-            actual
-                .events
-                .iter()
-                .filter(|event| event.kind != "run.cancelled"),
-        )
-        .enumerate()
+        .collect();
+    let actual_events: Vec<_> = actual
+        .events
+        .iter()
+        .filter(|event| event.kind != "run.cancelled")
+        .collect();
+    assert_eq!(
+        expected_events.len(),
+        actual_events.len(),
+        "{scenario}（{mode}）事件数量不一致：串行 {} 条，并行 {} 条",
+        expected_events.len(),
+        actual_events.len()
+    );
+    for (index, (expected, actual_event)) in
+        expected_events.into_iter().zip(actual_events).enumerate()
     {
         if expected != actual_event {
             panic!(
@@ -499,6 +507,7 @@ fn compare_scenario(
 #[test]
 fn differential_a_normal_templates_are_equivalent() {
     for plan in [
+        workflow::bug_fix("差分正常"),
         workflow::investigation("差分正常"),
         workflow::feature("差分正常"),
     ] {
