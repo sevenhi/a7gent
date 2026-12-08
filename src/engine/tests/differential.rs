@@ -1288,21 +1288,19 @@ fn differential_d_cancel_during_check_is_equivalent() {
         );
     }
 
-    for snapshot in [&serial] {
-        assert_eq!(snapshot.run_state, RunState::Cancelled);
-        assert!(
-            snapshot
-                .events
-                .iter()
-                .all(|event| !event.kind.starts_with("rework.")),
-            "检查期间取消不得触发返工"
-        );
-        assert!(
-            snapshot
-                .tasks
-                .iter()
-                .all(|task| task.state == TaskState::Cancelled),
-            "检查期间取消后的任务终态应全部为 Cancelled"
-        );
-    }
+    assert_eq!(serial.run_state, RunState::Cancelled);
+    assert!(
+        serial
+            .events
+            .iter()
+            .all(|event| !event.kind.starts_with("rework.")),
+        "检查期间取消不得触发返工"
+    );
+    assert!(
+        serial
+            .tasks
+            .iter()
+            .all(|task| task.state == TaskState::Cancelled),
+        "检查期间取消后的任务终态应全部为 Cancelled"
+    );
 }
