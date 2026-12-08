@@ -185,15 +185,42 @@ fn sixty_fifth_connection_is_closed_immediately() {
     let idle: Vec<_> = (0..64)
         .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
         .collect();
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let mut excess = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    excess
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
-    let mut byte = [0u8; 1];
-    let read = excess
-        .read(&mut byte)
-        .expect("第 65 个连接读取失败或超时：并发上限未被触发");
-    assert_eq!(read, 0, "超过并发上限的连接应读到 EOF");
+    // 服务端 accept 到 64 个连接并非同一瞬间完成，直接用单次读取会依赖固定 sleep
+    // 的时序假设；这里改为有总预算的重试等待，避免高负载下的偶发失败。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut eof = false;
+    while std::time::Instant::now() < deadline {
+        let mut excess = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        excess
+            .set_read_timeout(Some(std::time::Duration::from_millis(250)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        match excess.read(&mut byte) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(_) => {
+                panic!("超过并发上限的连接应被服务端关闭，实际读到了数据");
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                drop(excess);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
+            Err(e) => {
+                panic!("第 65 个连接读取失败，但并非等待超时: {e}");
+            }
+        }
+    }
+    assert!(
+        eof,
+        "并发上限未被触发：在总预算内第 65 个连接始终未被服务端关闭"
+    );
     drop(idle);
 }
