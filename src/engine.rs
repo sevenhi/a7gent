@@ -1137,6 +1137,12 @@ impl<'a> Engine<'a> {
                     .remove(&task.id)
                     .expect("registration retained until settle");
                 let cancel = cancels.remove(&task.id).expect("cancel registered");
+                // 跨进程取消兜底：并行路径在跑引擎检查前同步一次取消状态并挂
+                // poller，让外部控制面直接写 DB 的取消能打断检查进程；同进程取消
+                // 由 registry 直接通知。串行路径已有 poller 且一直活到 settle
+                // 结束，不要在这里重复。
+                self.sync_cancellation(&cancel);
+                let _check_poller = self.spawn_cancellation_poller(cancel.clone());
                 let links = links_by_task.remove(&task.id).unwrap_or_default();
                 match self.settle(
                     Job {
