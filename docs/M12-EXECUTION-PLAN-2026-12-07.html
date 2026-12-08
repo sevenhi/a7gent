@@ -194,7 +194,7 @@ fn settle(&amp;mut self, job: Job, result: TaskResult, replay_to_sink: bool,
 <p><strong>目标：</strong>把 <code>engine.rs</code> 里的测试模块原样搬到独立文件。放在最前面，是因为之后每一片的 diff 里，评审者都不必再翻几千行测试代码。</p>
 <p><strong>涉及：</strong><code>src/engine.rs</code>，新建目录 <code>src/engine/tests/</code>。</p>
 <ol>
-<li>把每个 <code>#[cfg(test)] mod … { … }</code> 的花括号内部（从 <code>use super::*;</code> 到模块最后一行）复制到 <code>src/engine/tests/&lt;模块名&gt;.rs</code>：内容逐字不变，但整体去掉一层模块体的 4 空格缩进——<code>#[path]</code> 引入的文件本身就是模块体，不再有外层花括号，保留缩进过不了 rustfmt。模块名与模块间的先后顺序不变。<em>（2026-12-08 裁决：原文写“逐字复制”，与 rustfmt 冲突，coder 按停止规则停下后由派发方裁定为“内容逐字、缩进去一层”。）</em></li>
+<li>把每个 <code>#[cfg(test)] mod … { … }</code> 的花括号内部（从 <code>use super::*;</code> 到模块最后一行）复制到 <code>src/engine/tests/&lt;模块名&gt;.rs</code>：内容逐字不变，但整体去掉一层模块体的 4 空格缩进——<code>#[path]</code> 引入的文件本身就是模块体，不再有外层花括号，保留缩进过不了 rustfmt。模块名不变；模块间先后顺序语义不变——声明顺序由 rustfmt 的 <code>reorder_modules</code>（默认开启）排为字母序，见下方裁决注记。<em>（2026-12-08 裁决：原文写“逐字复制”，与 rustfmt 冲突，coder 按停止规则停下后由派发方裁定为“内容逐字、缩进去一层”。声明顺序同理裁定：字母序是 <code>cargo fmt</code> 的产物，模块互不依赖、无语义影响，接受，不与 fmt 对抗。）</em></li>
 <li>在 <code>engine.rs</code> 末尾用下面的写法逐个声明，替代原来的内联模块：<pre>#[cfg(test)]
 #[path = "engine/tests/mailbox_tests.rs"]
 mod mailbox_tests;</pre></li>
@@ -412,7 +412,7 @@ mod mailbox_tests;</pre></li>
 <p>由 coder 在每个切片结束时填写。“生产代码行数”用第 2 节里的 <code>awk</code> 命令测量。</p>
 <div class="scroll"><table><thead><tr><th>切片</th><th>提交</th><th>生产代码行数</th><th>测试结果</th><th>备注</th></tr></thead><tbody>
 <tr><td>0 冻结基线</td><td>基线提交：a68d745</td><td>P0 = 2710</td><td>312 通过 / 0 失败 / 3 忽略（server 16 项需绑定本地端口，沙箱外运行；其余默认测试通过）</td><td>内嵌测试模块数：13；各测试二进制用例数：lib 237+3、bin 0、acceptance 34、adapter_contract 15、adapter_security 5、server 16、server_security 5、doctest 0</td></tr>
-<tr><td>1 测试外移</td><td>a047741</td><td>2710</td><td>lib 237+3；全量 312+3；fmt、clippy、cargo test、differential、repro_ 全部通过</td><td>13 个模块均按 2026-12-08 裁决注记核对：7 个完全一致，6 个仅 rustfmt 纯格式重排；生产部分逐字节一致。停止规则触发过一次：rustfmt 与“逐字复制”冲突，已由派发方裁决为去一层缩进</td></tr>
+<tr><td>1 测试外移</td><td>a047741</td><td>2710</td><td>lib 237+3；全量 312+3；fmt、clippy、cargo test、differential、repro_ 全部通过</td><td>6 个去缩进后逐字节一致、7 个有 rustfmt 重排；重排中 5 个为纯空白调整，fence_tests（多行签名合并删形参表尾逗号）与 reproduction_link_tests（单表达式 match 臂去花括号）各含一处语义等价的 token 级变形；13 个模块字符串字面量序列逐字一致。生产部分逐字节一致。停止规则触发过一次：rustfmt 与“逐字复制”冲突，已由派发方裁决为去一层缩进</td></tr>
 <tr><td>2 差分测试</td><td></td><td></td><td></td><td>被忽略的场景：</td></tr>
 <tr><td>3a</td><td></td><td></td><td></td><td></td></tr>
 <tr><td>3b</td><td></td><td></td><td></td><td></td></tr>
