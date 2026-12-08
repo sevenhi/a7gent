@@ -486,6 +486,43 @@ fn differential_b_rework_is_equivalent() {
 }
 
 #[test]
+fn parallel_step_after_cancelled_run_with_failed_upstream_emits_no_transitions() {
+    let upstream = TaskSpec::new("upstream", "dev", Access::Read);
+    let downstream = TaskSpec::new("downstream", "dev", Access::Read).depends_on(upstream.id);
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![upstream, downstream],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let registry = crate::executor::CancelRegistry::default();
+    let script = SharedScript::default();
+    let factory = DifferentialFactory {
+        script: script.clone(),
+    };
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_cancel_registry(registry.clone());
+    engine.approve_plan().unwrap();
+    engine
+        .set_task_state_stub(plan.tasks[0].id, TaskState::Failed)
+        .unwrap();
+    let before = engine.store_mut().events(run).unwrap().len();
+    crate::control::cancel(engine.store_mut(), run, "test", &registry).unwrap();
+    let report = engine
+        .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+        .unwrap();
+    assert_eq!(report.run_state, RunState::Cancelled);
+    assert!(report.started.is_empty());
+    assert!(report.skipped.is_empty());
+    assert_eq!(engine.store_mut().events(run).unwrap().len(), before + 2);
+}
+
+#[test]
 #[ignore = "对照表 S2：待切片 3 对齐"]
 fn differential_b_retry_is_equivalent() {
     let mut plan = workflow::bug_fix("差分返工");

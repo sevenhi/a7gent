@@ -731,6 +731,10 @@ impl<'a> Engine<'a> {
             report.run_state = current;
             return Ok(report);
         }
+        if current.is_terminal() {
+            report.run_state = current;
+            return Ok(report);
+        }
 
         let states = self.store.task_states(self.run_id)?;
         for id in scheduler::tasks_to_skip(&self.plan, &states) {
