@@ -152,7 +152,7 @@ fn usage() -> ExitCode {
     eprintln!("  --real --cwd <path>  用真实 Codex 执行（默认演示执行器）");
     eprintln!("  --claude --cwd <path> 用真实 Claude Code 执行");
     eprintln!("  --parallel <n>       并行执行（默认 1，即串行）");
-    eprintln!("  --task-timeout <秒>  每个任务的整体执行时限（默认 1800；并行路径暂不生效）");
+    eprintln!("  --task-timeout <秒>  每个任务的整体执行时限（默认 1800；串行与并行均生效）");
     eprintln!("  --db <path>          持久化到该数据库（默认内存，仅本次有效）");
     eprintln!();
     eprintln!("可用模板: investigation | bug-fix | feature");
