@@ -628,6 +628,63 @@ fn parallel_agent_task_timeout_fails_promptly() {
         .any(|(id, reason)| *id == plan.tasks[0].id && reason.contains("超过 1 秒任务时限")));
 }
 
+/// S4：Script 节点的自述文本两条路径必须相同（串行写法含“缺失产出 N 项”）。
+#[test]
+fn script_self_report_is_identical_in_serial_and_parallel() {
+    let task = TaskSpec::new("build", "dev", Access::Read).script("true", &["missing.txt"]);
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![task],
+        max_parallel: 2,
+    };
+    let workspace = tempfile::tempdir().unwrap();
+    let report_of = |store: &Store, run: RunId| -> String {
+        store
+            .events(run)
+            .unwrap()
+            .iter()
+            .find(|event| event.kind == "task.self_report")
+            .and_then(|event| event.payload["text"].as_str().map(str::to_string))
+            .expect("script task writes a self report")
+    };
+    let run = RunId::new();
+    let mut store = Store::open_in_memory().unwrap();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let mut exec = DifferentialExecutor {
+        script: SharedScript::default(),
+    };
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(workspace.path());
+    engine.approve_plan().unwrap();
+    engine.step(&mut exec).unwrap();
+    drop(engine);
+    let serial = report_of(&store, run);
+
+    let run = RunId::new();
+    let mut store = Store::open_in_memory().unwrap();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let factory = DifferentialFactory {
+        script: SharedScript::default(),
+    };
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(workspace.path());
+    engine.approve_plan().unwrap();
+    engine
+        .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+        .unwrap();
+    drop(engine);
+    let parallel = report_of(&store, run);
+    assert_eq!(serial, parallel, "Script 自述文本两条路径不一致");
+    assert!(
+        serial.contains("缺失产出 1 项"),
+        "自述文本应写明缺失产出数：{serial}"
+    );
+}
+
 /// 用例二（S2）：同波兄弟任务不受影响，照常成功。
 #[test]
 fn parallel_agent_task_timeout_does_not_cancel_sibling() {
@@ -661,7 +718,6 @@ fn parallel_agent_task_timeout_does_not_cancel_sibling() {
 }
 
 #[test]
-#[ignore = "对照表 S4：待切片 3 对齐"]
 fn differential_b_retry_is_equivalent() {
     let mut plan = workflow::bug_fix("差分返工");
     let fix = plan

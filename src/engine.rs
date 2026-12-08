@@ -603,6 +603,15 @@ impl<'a> Engine<'a> {
         Ok(evidence)
     }
 
+    /// Script 节点的自述文本。串行与并行两条路径共用，保证写法一致。
+    fn script_self_report(run: &crate::runner::ScriptRun) -> String {
+        format!(
+            "脚本执行完成（exit={:?}，缺失产出 {} 项）",
+            run.exit_code,
+            run.missing_outputs.len()
+        )
+    }
+
     /// 脚本体自身成败对应的 Engine After 记录：`check_id` 固定为 `"script"`；
     /// 需要按声明的 check_id 落证时，由 `script_outcome` 改写。
     fn script_check(run: &crate::runner::ScriptRun) -> crate::domain::CheckResult {
@@ -898,7 +907,7 @@ impl<'a> Engine<'a> {
                             &run,
                             &outputs,
                             &rerun,
-                            format!("脚本执行完成（exit={:?}）", run.exit_code),
+                            Self::script_self_report(&run),
                         );
                         // 先释放槽位，再回传结果：与 Agent 线程一致。
                         {
@@ -1549,11 +1558,7 @@ impl<'a> Engine<'a> {
                     &run,
                     outputs,
                     &rerun,
-                    format!(
-                        "脚本执行完成（exit={:?}，缺失产出 {} 项）",
-                        run.exit_code,
-                        run.missing_outputs.len()
-                    ),
+                    Self::script_self_report(&run),
                 ))
             } else {
                 let mailbox_session =
