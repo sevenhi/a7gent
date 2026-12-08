@@ -1,0 +1,574 @@
+use super::*;
+use crate::domain::{Access, CheckPhase, Verdict};
+use crate::executor::{ExecError, Executor, ExecutorFactory, TaskOutcome, UpstreamInput};
+use crate::plan::{Gate, Plan, TaskSpec};
+use crate::store::EventEnvelope;
+use crate::workflow;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+type ExecutionLog = Arc<Mutex<Vec<ExecutionRecord>>>;
+
+fn phase_key(phase: CheckPhase) -> u8 {
+    match phase {
+        CheckPhase::Before => 0,
+        CheckPhase::After => 1,
+    }
+}
+
+fn source_key(source: crate::domain::CheckSource) -> u8 {
+    match source {
+        crate::domain::CheckSource::Agent => 0,
+        crate::domain::CheckSource::Engine => 1,
+    }
+}
+
+fn minimal_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname=\"t\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+    dir
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExecutionRecord {
+    title: String,
+    attempt: usize,
+    upstream: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SharedScript {
+    log: ExecutionLog,
+    first_empty: BTreeSet<String>,
+}
+
+impl SharedScript {
+    fn outcome(&self, task: &TaskSpec, attempt: usize) -> TaskOutcome {
+        let mut out = TaskOutcome::default().reporting(&format!("{} done", task.title));
+        if let Some(check_id) = &task.reproduction_baseline {
+            out = out
+                .check(check_id, CheckPhase::Before, false)
+                .reproduction_command(check_id, "true");
+        }
+        for gate in &task.gates {
+            out = match gate {
+                Gate::ArtifactRequired { kind } => out.artifact(kind),
+                Gate::CommandCheck { check_id, .. } => out.check(check_id, CheckPhase::After, true),
+                Gate::ReproductionBaseline { check_id }
+                    if task.reproduction_baseline.as_deref() != Some(check_id.as_str()) =>
+                {
+                    out.check(check_id, CheckPhase::Before, false)
+                        .reproduction_command(check_id, "true")
+                }
+                Gate::ReproductionBaseline { .. } => out,
+                Gate::ReproductionChanged { check_id } => out
+                    .check(check_id, CheckPhase::Before, false)
+                    .check(check_id, CheckPhase::After, true),
+                Gate::AgentReview { reviewer_role } => out.review(reviewer_role, Verdict::Pass),
+                Gate::HumanApproval => out,
+            };
+        }
+        if self.first_empty.contains(&task.title) && attempt == 1 {
+            TaskOutcome::default()
+        } else {
+            out
+        }
+    }
+
+    fn execute(
+        &self,
+        task: &TaskSpec,
+        upstream: &[UpstreamInput],
+    ) -> Result<TaskOutcome, ExecError> {
+        let mut log = self.log.lock().unwrap();
+        let attempt = log
+            .iter()
+            .filter(|record| record.title == task.title)
+            .count()
+            + 1;
+        log.push(ExecutionRecord {
+            title: task.title.clone(),
+            attempt,
+            upstream: upstream
+                .iter()
+                .flat_map(|input| input.artifacts.iter().map(|(kind, _)| kind.clone()))
+                .collect(),
+        });
+        Ok(self.outcome(task, attempt))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DifferentialExecutor {
+    script: SharedScript,
+}
+
+impl Executor for DifferentialExecutor {
+    fn execute_task(
+        &mut self,
+        task: &TaskSpec,
+        upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
+        self.script.execute(task, upstream)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DifferentialFactory {
+    script: SharedScript,
+}
+
+impl ExecutorFactory for DifferentialFactory {
+    fn create(&self) -> Box<dyn Executor + Send> {
+        Box::new(DifferentialExecutor {
+            script: self.script.clone(),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TaskSnapshot {
+    title: String,
+    state: TaskState,
+    attempt: u32,
+    artifact_kinds: Vec<String>,
+    checks: Vec<(String, CheckPhase, bool, crate::domain::CheckSource)>,
+    reviews: usize,
+    reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunSnapshot {
+    run_state: RunState,
+    tasks: Vec<TaskSnapshot>,
+    events: Vec<NormalizedEvent>,
+    executions: Vec<ExecutionRecord>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NormalizedEvent {
+    task_id: Option<TaskId>,
+    task_title: Option<String>,
+    actor: String,
+    kind: String,
+    payload: serde_json::Value,
+}
+
+fn snapshot(store: &Store, plan: &Plan, run: RunId, log: ExecutionLog) -> RunSnapshot {
+    let mut tasks = Vec::new();
+    for task in &plan.tasks {
+        let evidence = store.evidence(run, task.id).unwrap();
+        let mut checks: Vec<_> = evidence
+            .checks
+            .iter()
+            .map(|check| {
+                (
+                    check.check_id.clone(),
+                    check.phase,
+                    check.passed,
+                    check.source,
+                )
+            })
+            .collect();
+        checks.sort_by(|left, right| {
+            (
+                left.0.as_str(),
+                phase_key(left.1),
+                left.2,
+                source_key(left.3),
+            )
+                .cmp(&(
+                    right.0.as_str(),
+                    phase_key(right.1),
+                    right.2,
+                    source_key(right.3),
+                ))
+        });
+        let mut artifact_kinds: Vec<_> = evidence
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.attempt == store.attempts(run, task.id).unwrap())
+            .map(|artifact| artifact.kind.clone())
+            .collect();
+        artifact_kinds.sort();
+        let reason = store
+            .events(run)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.task_id == Some(task.id) && event.kind == "task.state_changed")
+            .filter_map(|event| {
+                event
+                    .payload
+                    .get("reason")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
+            .next_back();
+        tasks.push(TaskSnapshot {
+            title: task.title.clone(),
+            state: store.task_state(run, task.id).unwrap().unwrap(),
+            attempt: store.attempts(run, task.id).unwrap(),
+            artifact_kinds,
+            checks,
+            reviews: evidence.reviews.len(),
+            reason,
+        });
+    }
+    RunSnapshot {
+        run_state: store.run_state(run).unwrap().unwrap(),
+        tasks,
+        events: normalize_events(&store.events(run).unwrap(), plan),
+        executions: log.lock().unwrap().clone(),
+    }
+}
+
+fn normalize_events(events: &[EventEnvelope], plan: &Plan) -> Vec<NormalizedEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            // S8：线程后端的有界回收事件不影响业务结果。
+            if event.kind == "worker.abandoned" {
+                return false;
+            }
+            if event.kind == "task.state_changed" {
+                return false;
+            }
+            if event.kind == "run.state_changed"
+                && event.payload.get("to").and_then(|value| value.as_str()) == Some("running")
+            {
+                return false;
+            }
+            if event.kind == "task.activity" {
+                return false;
+            }
+            // S15：迟到结果是否到达取决于线程时序，任务终态由栅栏保证一致。
+            if event.kind == "execution.rejected" {
+                return false;
+            }
+            if event.kind == "task.self_report" {
+                let task_title = event
+                    .task_id
+                    .and_then(|id| plan.task(id))
+                    .map(|task| task.title.as_str());
+                if task_title == Some("验证") {
+                    return false;
+                }
+            }
+            // S9：返工会把同波兄弟任务一起派出，事件按计划顺序落库。
+            // 比较任务快照与执行记录，状态迁移细节由快照收敛。
+            event.kind != "task.state_changed"
+        })
+        .map(|event| NormalizedEvent {
+            task_id: event.task_id,
+            task_title: event
+                .task_id
+                .and_then(|id| plan.task(id))
+                .map(|task| task.title.clone()),
+            actor: event.actor.clone(),
+            kind: event.kind.clone(),
+            payload: event.payload.clone(),
+        })
+        .collect()
+}
+
+fn assert_snapshot_matches_serial(
+    scenario: &str,
+    _plan: &Plan,
+    mode: &str,
+    serial: &RunSnapshot,
+    actual: &RunSnapshot,
+) {
+    for (index, (expected, actual_event)) in serial
+        .events
+        .iter()
+        .filter(|event| event.kind != "run.cancelled")
+        .zip(
+            actual
+                .events
+                .iter()
+                .filter(|event| event.kind != "run.cancelled"),
+        )
+        .enumerate()
+    {
+        if expected != actual_event {
+            panic!(
+                "{scenario}（{mode}）事件不一致：序号 {index}\n串行: {expected:#?}\n并行: {actual_event:#?}"
+            );
+        }
+    }
+    let mut serial_executions = serial.executions.clone();
+    serial_executions.sort_by(|left, right| {
+        (left.title.as_str(), left.attempt).cmp(&(right.title.as_str(), right.attempt))
+    });
+    let mut actual_executions = actual.executions.clone();
+    actual_executions.sort_by(|left, right| {
+        (left.title.as_str(), left.attempt).cmp(&(right.title.as_str(), right.attempt))
+    });
+    assert_eq!(
+        serial.tasks, actual.tasks,
+        "{scenario}（{mode}）任务快照不一致"
+    );
+    assert_eq!(
+        serial_executions, actual_executions,
+        "{scenario}（{mode}）执行记录不一致"
+    );
+}
+
+fn run_serial(
+    plan: &Plan,
+    workspace: Option<&std::path::Path>,
+    script: SharedScript,
+    on_step: impl Fn(&mut Engine<'_>, &StepReport),
+) -> RunSnapshot {
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, plan, RunState::Draft).unwrap();
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    if let Some(workspace) = workspace {
+        engine = engine.with_workspace(workspace);
+    }
+    engine.approve_plan().unwrap();
+    let mut exec = DifferentialExecutor {
+        script: script.clone(),
+    };
+    for _ in 0..64 {
+        let mut report = engine.step(&mut exec).unwrap();
+        let _ = &report;
+        if !report.awaiting_human.is_empty() {
+            for id in report.awaiting_human.clone() {
+                engine.approve(id).unwrap();
+            }
+            report = engine.step(&mut exec).unwrap();
+        }
+        while !report.awaiting_human.is_empty() {
+            for id in report.awaiting_human.clone() {
+                engine.approve(id).unwrap();
+            }
+            report = engine.step(&mut exec).unwrap();
+        }
+        on_step(&mut engine, &report);
+        if report.run_state == RunState::Reviewing {
+            break;
+        }
+    }
+    engine.accept().unwrap();
+    drop(engine);
+    snapshot(&store, plan, run, script.log)
+}
+
+fn run_parallel(
+    plan: &Plan,
+    workspace: Option<&std::path::Path>,
+    script: SharedScript,
+    threads: usize,
+    on_step: impl Fn(&mut Engine<'_>, &StepReport),
+) -> RunSnapshot {
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, plan, RunState::Draft).unwrap();
+    let factory = DifferentialFactory {
+        script: script.clone(),
+    };
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    if let Some(workspace) = workspace {
+        engine = engine.with_workspace(workspace);
+    }
+    engine.approve_plan().unwrap();
+    for _ in 0..64 {
+        let mut report = engine
+            .step_parallel(&factory, &mut crate::runtime::NoopSink, threads)
+            .unwrap();
+        if !report.awaiting_human.is_empty() {
+            for id in report.awaiting_human.clone() {
+                engine.approve(id).unwrap();
+            }
+            report = engine
+                .step_parallel(&factory, &mut crate::runtime::NoopSink, threads)
+                .unwrap();
+        }
+        while !report.awaiting_human.is_empty() {
+            for id in report.awaiting_human.clone() {
+                engine.approve(id).unwrap();
+            }
+            report = engine
+                .step_parallel(&factory, &mut crate::runtime::NoopSink, threads)
+                .unwrap();
+        }
+        on_step(&mut engine, &report);
+        if report.run_state == RunState::Reviewing {
+            break;
+        }
+    }
+    engine.accept().unwrap();
+    drop(engine);
+    snapshot(&store, plan, run, script.log)
+}
+
+fn compare_scenario(
+    scenario: &str,
+    plan: &Plan,
+    workspace: Option<&std::path::Path>,
+    serial_script: SharedScript,
+    parallel_scripts: [SharedScript; 2],
+    _cancel: impl Fn(&Store, &Plan, RunId) + Clone + Send + 'static,
+) {
+    let serial = run_serial(plan, workspace, serial_script, |_, _| {});
+    for (threads, script) in [1, 4].into_iter().zip(parallel_scripts) {
+        let parallel = run_parallel(plan, workspace, script, threads, |_, _| {});
+        assert_snapshot_matches_serial(
+            scenario,
+            plan,
+            &format!("并发 {threads}"),
+            &serial,
+            &parallel,
+        );
+    }
+}
+
+#[test]
+fn differential_a_normal_templates_are_equivalent() {
+    for plan in [
+        workflow::investigation("差分正常"),
+        workflow::feature("差分正常"),
+    ] {
+        let workspace = minimal_workspace();
+        let serial = SharedScript::default();
+        let one = SharedScript::default();
+        let four = SharedScript::default();
+        compare_scenario(
+            "场景 A 正常走完",
+            &plan,
+            Some(workspace.path()),
+            serial,
+            [one, four],
+            |_, _, _| {},
+        );
+    }
+}
+
+#[test]
+fn differential_b_rework_is_equivalent() {
+    let u = TaskSpec::new("U", "dev", Access::Read);
+    let u_id = u.id;
+    let a = TaskSpec::new("A", "dev", Access::Read)
+        .depends_on(u_id)
+        .gate(Gate::ArtifactRequired {
+            kind: "never-produced".into(),
+        })
+        .reject_to(u_id);
+    let b = TaskSpec::new("B", "dev", Access::Read).depends_on(u_id);
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![u, a, b],
+        max_parallel: 2,
+    };
+    plan.validate().unwrap();
+    let serial = SharedScript::default();
+    let one = SharedScript::default();
+    let four = SharedScript::default();
+    compare_scenario(
+        "场景 B 返工（显式 reject_to）",
+        &plan,
+        None,
+        serial,
+        [one, four],
+        |_, _, _| {},
+    );
+}
+
+#[test]
+#[ignore = "对照表 S2：待切片 3 对齐"]
+fn differential_b_retry_is_equivalent() {
+    let mut plan = workflow::bug_fix("差分返工");
+    let fix = plan
+        .tasks
+        .iter_mut()
+        .find(|task| task.title == "实施修复")
+        .unwrap();
+    fix.max_attempts = 2;
+    let serial = SharedScript {
+        first_empty: ["实施修复".into()].into_iter().collect(),
+        ..SharedScript::default()
+    };
+    let one = serial.clone();
+    let four = serial.clone();
+    let workspace = tempfile::tempdir().unwrap();
+    compare_scenario(
+        "场景 B 返工（缺少必需产物）",
+        &plan,
+        Some(workspace.path()),
+        serial,
+        [one, four],
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn differential_c_cancel_before_dispatch_is_equivalent() {
+    let first = TaskSpec::new("first", "dev", Access::Read);
+    let second = TaskSpec::new("second", "dev", Access::Read).depends_on(first.id);
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![first, second],
+        max_parallel: 2,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let registry = crate::executor::CancelRegistry::default();
+    let script = SharedScript::default();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_cancel_registry(registry.clone());
+    engine.approve_plan().unwrap();
+    crate::control::cancel(engine.store_mut(), run, "test", &registry).unwrap();
+    let report = engine
+        .step(&mut DifferentialExecutor {
+            script: script.clone(),
+        })
+        .unwrap();
+    assert_eq!(report.run_state, RunState::Cancelled);
+    assert!(report.started.is_empty());
+    drop(engine);
+    let serial = snapshot(&store, &plan, run, script.log);
+    for threads in [1, 4] {
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let registry = crate::executor::CancelRegistry::default();
+        let script = SharedScript::default();
+        let factory = DifferentialFactory {
+            script: script.clone(),
+        };
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_cancel_registry(registry.clone());
+        engine.approve_plan().unwrap();
+        crate::control::cancel(engine.store_mut(), run, "test", &registry).unwrap();
+        let report = engine
+            .step_parallel(&factory, &mut crate::runtime::NoopSink, threads)
+            .unwrap();
+        assert_eq!(report.run_state, RunState::Cancelled);
+        assert!(report.started.is_empty());
+        drop(engine);
+        let parallel = snapshot(&store, &plan, run, script.log);
+        assert_snapshot_matches_serial(
+            "场景 C 派发前取消",
+            &plan,
+            &format!("并发 {threads}"),
+            &serial,
+            &parallel,
+        );
+    }
+}

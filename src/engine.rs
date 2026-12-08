@@ -2785,6 +2785,9 @@ pub fn drive_parallel_with_sink(
 #[path = "engine/tests/check_source_tests.rs"]
 mod check_source_tests;
 #[cfg(test)]
+#[path = "engine/tests/differential.rs"]
+mod differential;
+#[cfg(test)]
 #[path = "engine/tests/fence_tests.rs"]
 mod fence_tests;
 #[cfg(test)]
