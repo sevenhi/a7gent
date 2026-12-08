@@ -6,7 +6,7 @@
 use crate::domain::{RunId, RunState, TaskId, TaskState};
 use crate::executor::{CancelRegistry, Executor, MailboxRegistry, UpstreamInput};
 use crate::gate;
-use crate::plan::Plan;
+use crate::plan::{Plan, TaskSpec};
 use crate::scheduler::{self, ScheduleInput};
 use crate::store::{EventEnvelope, Store};
 use std::io::Read;
@@ -70,6 +70,33 @@ struct WorkspaceFingerprint {
 enum DiffWindow {
     Unchanged,
     Fallback,
+}
+
+/// 一个已做好派发准备、等待执行的任务。
+struct Job {
+    task: TaskSpec,
+    exec_id: crate::domain::ExecutionId,
+    links: Vec<crate::domain::ReproductionLink>,
+    mailbox: Vec<crate::store::MailboxMessage>,
+    cancel: crate::executor::CancelToken,
+    diff_window: Option<DiffWindow>,
+}
+
+/// 执行器返回的任务结果：成功带过程事件，失败带提交原因。
+type TaskResult = Result<
+    (
+        crate::executor::TaskOutcome,
+        Vec<(TaskId, crate::runtime::ProcessEvent)>,
+    ),
+    String,
+>;
+
+/// 一个任务结果的落库结论；循环据此决定继续、返工或停止。
+enum Settled {
+    Committed,
+    Dropped,
+    Rework(TaskId),
+    Aborted,
 }
 
 impl WorkspaceFingerprint {
@@ -1096,221 +1123,37 @@ impl<'a> Engine<'a> {
                 };
                 let task = self.plan.task(task_id).expect("task id from plan").clone();
                 pending.remove(&task_id);
-                self.record_prefix_delivery(task_id, &mailbox)?;
-
-                match payload {
-                    Ok((outcome, events)) => {
-                        let reproduction_links = links_by_task.remove(&task.id).unwrap_or_default();
-                        let mut merged = self.store.evidence(self.run_id, task.id)?;
-                        self.merge_reproduction_links_into(&mut merged, &reproduction_links)?;
-                        // 引擎自己跑声明过的检查（M2）。
-                        self.sync_cancellation(&cancels[&task.id]);
-                        let _check_poller =
-                            self.spawn_cancellation_poller(cancels[&task.id].clone());
-                        let mut engine_evidence = crate::domain::AgentEvidence::default();
-                        for run in self.run_task_checks(
-                            &task,
-                            &exec_id,
-                            &reproduction_links,
-                            &cancels[&task.id],
-                        )? {
-                            sink.on_event(
-                                task.id,
-                                &crate::runtime::ProcessEvent::new(
-                                    0,
-                                    crate::runtime::Activity::RunningCommand,
-                                    format!(
-                                        "验证: {} · {}",
-                                        run.spec.command,
-                                        if run.result.passed {
-                                            "通过"
-                                        } else {
-                                            "失败"
-                                        }
-                                    ),
-                                ),
-                            );
-                            engine_evidence.checks.push(run.result);
-                        }
-                        // 检查期间 Run 可能被取消：被 kill 的检查会被记为失败，
-                        // 不能再据此判门禁、更不能触发返工级联重置已终态的任务。
-                        if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
-                            for token in cancels.values() {
+                let cancel = cancels.remove(&task.id).expect("cancel registered");
+                let links = links_by_task.remove(&task.id).unwrap_or_default();
+                match self.settle(
+                    Job {
+                        task,
+                        exec_id,
+                        links,
+                        mailbox,
+                        cancel,
+                        diff_window,
+                    },
+                    payload,
+                    true,
+                    sink,
+                    &mut report,
+                )? {
+                    Settled::Committed | Settled::Dropped => {}
+                    Settled::Rework(upstream) => {
+                        rework_upstream = Some(upstream);
+                        for (other, token) in &cancels {
+                            if pending.contains(other) {
                                 token.cancel();
                             }
-                            break 'stream;
                         }
-                        let empty = crate::domain::AgentEvidence::default();
-                        let mut engine_increment = engine_evidence;
-                        let is_script = matches!(task.kind, crate::plan::TaskKind::Script { .. });
-                        if !is_script
-                            && !outcome
-                                .evidence
-                                .artifacts
-                                .iter()
-                                .any(|artifact| artifact.kind == "diff")
-                        {
-                            let core = self.core_diff_evidence(&task, &exec_id, diff_window)?;
-                            engine_increment.artifacts.extend(core.artifacts);
-                        }
-                        if is_script {
-                            engine_increment
-                                .artifacts
-                                .extend(outcome.evidence.artifacts.iter().cloned());
-                            engine_increment
-                                .checks
-                                .extend(outcome.evidence.checks.iter().cloned());
-                            engine_increment
-                                .reviews
-                                .extend(outcome.evidence.reviews.iter().cloned());
-                            merged.merge_engine_at(&engine_increment, exec_id);
-                        } else {
-                            merged.merge_agent_at(&outcome.evidence, exec_id);
-                            merged.merge_engine_at(&engine_increment, exec_id);
-                        }
-                        let (agent_increment, engine_increment) = if is_script {
-                            (&empty, &engine_increment)
-                        } else {
-                            (&outcome.evidence, &engine_increment)
-                        };
-
-                        for (_tid, ev) in &events {
-                            sink.on_event(task.id, ev);
-                            self.store.append_event(
-                                self.run_id,
-                                Some(task.id),
-                                "agent",
-                                "task.activity",
-                                serde_json::json!({
-                                    "seq": ev.seq,
-                                    "activity": ev.activity,
-                                    "summary": ev.summary,
-                                    "detail": ev.detail,
-                                }),
-                                (self.clock)(),
-                            )?;
-                        }
-                        self.store.append_event(
-                            self.run_id,
-                            Some(task.id),
-                            "executor",
-                            "task.self_report",
-                            serde_json::json!({ "text": outcome.self_report }),
-                            (self.clock)(),
-                        )?;
-
-                        match gate::evaluate(&task.gates, &merged, exec_id) {
-                            Ok(()) => {
-                                if self.commit_task_parts(
-                                    &exec_id,
-                                    TaskState::Succeeded,
-                                    agent_increment,
-                                    engine_increment,
-                                    &reproduction_links,
-                                    "门禁通过",
-                                    &mut report,
-                                )? {
-                                    report.succeeded.push(task.id);
-                                    self.store.clear_mailbox_for_task(self.run_id, task.id)?;
-                                }
-                            }
-                            Err(failures) => {
-                                let only_human = failures.len() == 1 && failures[0].gate == "human";
-                                if only_human {
-                                    self.commit_task_parts(
-                                        &exec_id,
-                                        TaskState::AwaitingInput,
-                                        agent_increment,
-                                        engine_increment,
-                                        &reproduction_links,
-                                        "等待用户确认",
-                                        &mut report,
-                                    )?;
-                                    report.awaiting_human.push(task.id);
-                                    self.set_run_state(RunState::Blocked, &mut report)?;
-                                } else {
-                                    let reason = failures
-                                        .iter()
-                                        .map(|f| f.to_string())
-                                        .collect::<Vec<_>>()
-                                        .join("; ");
-
-                                    // 有 reject_to：打回上游（M6）。
-                                    if let Some(upstream) = task.reject_to {
-                                        rework_upstream = Some(upstream);
-                                        self.commit_task_parts(
-                                            &exec_id,
-                                            TaskState::Failed,
-                                            agent_increment,
-                                            engine_increment,
-                                            &reproduction_links,
-                                            &reason,
-                                            &mut report,
-                                        )?;
-                                        // 先取消仍在跑的兄弟任务，再级联重置。
-                                        for (other, token) in &cancels {
-                                            if pending.contains(other) {
-                                                token.cancel();
-                                            }
-                                        }
-                                        let applied = self.rework_from(
-                                            task.id,
-                                            upstream,
-                                            &reason,
-                                            &mut report,
-                                        )?;
-                                        self.store.append_event(
-                                            self.run_id,
-                                            Some(task.id),
-                                            "core",
-                                            if applied {
-                                                "rework.triggered"
-                                            } else {
-                                                "rework.budget_exhausted"
-                                            },
-                                            serde_json::json!({
-                                                "task": task.id.to_string(),
-                                                "upstream": upstream.to_string(),
-                                                "reason": reason,
-                                            }),
-                                            (self.clock)(),
-                                        )?;
-                                        report.failed.push((task.id, reason));
-                                        // 返工已决定：立即停止处理本轮剩余结果。
-                                        // 继续按（已过期的）顺序处理会撞上提交栅栏。
-                                        break 'stream;
-                                    }
-
-                                    self.commit_task_parts(
-                                        &exec_id,
-                                        TaskState::Failed,
-                                        agent_increment,
-                                        engine_increment,
-                                        &reproduction_links,
-                                        &reason,
-                                        &mut report,
-                                    )?;
-                                    self.attempt_or_fail(&exec_id, &mut report)?;
-                                    report.failed.push((task.id, reason));
-                                }
-                            }
-                        }
+                        break 'stream;
                     }
-                    Err(e) => {
-                        let reproduction_links = links_by_task.remove(&task.id).unwrap_or_default();
-                        if !self.commit_task_parts(
-                            &exec_id,
-                            TaskState::Failed,
-                            &crate::domain::AgentEvidence::default(),
-                            &crate::domain::AgentEvidence::default(),
-                            &reproduction_links,
-                            &e,
-                            &mut report,
-                        )? {
-                            continue;
+                    Settled::Aborted => {
+                        for token in cancels.values() {
+                            token.cancel();
                         }
-                        self.attempt_or_fail(&exec_id, &mut report)?;
-                        report.failed.push((task.id, e));
+                        break 'stream;
                     }
                 }
             }
@@ -1416,6 +1259,214 @@ impl<'a> Engine<'a> {
 
         // 事件回放给 sink，顺序与落盘一致。
         self.finish_step(report)
+    }
+
+    /// 处理一个任务的结果并落库。所有 Store 写入都在这里完成；
+    /// 循环只根据返回值决定继续、返工或停止。
+    fn settle(
+        &mut self,
+        job: Job,
+        result: TaskResult,
+        replay_to_sink: bool,
+        sink: &mut dyn crate::runtime::ProcessSink,
+        report: &mut StepReport,
+    ) -> Result<Settled, EngineError> {
+        self.record_prefix_delivery(job.task.id, &job.mailbox)?;
+        let (outcome, events) = match result {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                if !self.commit_task_parts(
+                    &job.exec_id,
+                    TaskState::Failed,
+                    &crate::domain::AgentEvidence::default(),
+                    &crate::domain::AgentEvidence::default(),
+                    &job.links,
+                    &reason,
+                    report,
+                )? {
+                    return Ok(Settled::Dropped);
+                }
+                self.attempt_or_fail(&job.exec_id, report)?;
+                report.failed.push((job.task.id, reason));
+                return Ok(Settled::Committed);
+            }
+        };
+
+        if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+            return Ok(Settled::Aborted);
+        }
+
+        let mut engine_evidence = crate::domain::AgentEvidence::default();
+        let check_runs = self.run_task_checks(&job.task, &job.exec_id, &job.links, &job.cancel)?;
+        if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
+            return Ok(Settled::Aborted);
+        }
+        for run in check_runs {
+            sink.on_event(
+                job.task.id,
+                &crate::runtime::ProcessEvent::new(
+                    0,
+                    crate::runtime::Activity::RunningCommand,
+                    format!(
+                        "验证: {} · {}",
+                        run.spec.command,
+                        if run.result.passed {
+                            "通过"
+                        } else {
+                            "失败"
+                        }
+                    ),
+                ),
+            );
+            engine_evidence.checks.push(run.result);
+        }
+
+        let mut merged = self.store.evidence(self.run_id, job.task.id)?;
+        self.merge_reproduction_links_into(&mut merged, &job.links)?;
+        let is_script = matches!(job.task.kind, crate::plan::TaskKind::Script { .. });
+        let mut engine_increment = engine_evidence;
+        if !is_script
+            && !outcome
+                .evidence
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.kind == "diff")
+        {
+            let core = self.core_diff_evidence(&job.task, &job.exec_id, job.diff_window)?;
+            engine_increment.artifacts.extend(core.artifacts);
+        }
+        if is_script {
+            engine_increment
+                .artifacts
+                .extend(outcome.evidence.artifacts.iter().cloned());
+            engine_increment
+                .checks
+                .extend(outcome.evidence.checks.iter().cloned());
+            engine_increment
+                .reviews
+                .extend(outcome.evidence.reviews.iter().cloned());
+            merged.merge_engine_at(&engine_increment, job.exec_id);
+        } else {
+            merged.merge_agent_at(&outcome.evidence, job.exec_id);
+            merged.merge_engine_at(&engine_increment, job.exec_id);
+        }
+        let empty = crate::domain::AgentEvidence::default();
+        let (agent_increment, engine_increment) = if is_script {
+            (&empty, &engine_increment)
+        } else {
+            (&outcome.evidence, &engine_increment)
+        };
+
+        for (_task_id, event) in &events {
+            if replay_to_sink {
+                sink.on_event(job.task.id, event);
+            }
+            self.store.append_event(
+                self.run_id,
+                Some(job.task.id),
+                "agent",
+                "task.activity",
+                serde_json::json!({
+                    "seq": event.seq,
+                    "activity": event.activity,
+                    "summary": event.summary,
+                    "detail": event.detail,
+                }),
+                (self.clock)(),
+            )?;
+        }
+        self.store.append_event(
+            self.run_id,
+            Some(job.task.id),
+            "executor",
+            "task.self_report",
+            serde_json::json!({ "text": outcome.self_report }),
+            (self.clock)(),
+        )?;
+
+        match gate::evaluate(&job.task.gates, &merged, job.exec_id) {
+            Ok(()) => {
+                if self.commit_task_parts(
+                    &job.exec_id,
+                    TaskState::Succeeded,
+                    agent_increment,
+                    engine_increment,
+                    &job.links,
+                    "门禁通过",
+                    report,
+                )? {
+                    report.succeeded.push(job.task.id);
+                    self.store
+                        .clear_mailbox_for_task(self.run_id, job.task.id)?;
+                }
+            }
+            Err(failures) => {
+                let only_human = failures.len() == 1 && failures[0].gate == "human";
+                if only_human {
+                    self.commit_task_parts(
+                        &job.exec_id,
+                        TaskState::AwaitingInput,
+                        agent_increment,
+                        engine_increment,
+                        &job.links,
+                        "等待用户确认",
+                        report,
+                    )?;
+                    report.awaiting_human.push(job.task.id);
+                    self.set_run_state(RunState::Blocked, report)?;
+                } else {
+                    let reason = failures
+                        .iter()
+                        .map(|failure| failure.to_string())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+
+                    if let Some(upstream) = job.task.reject_to {
+                        self.commit_task_parts(
+                            &job.exec_id,
+                            TaskState::Failed,
+                            agent_increment,
+                            engine_increment,
+                            &job.links,
+                            &reason,
+                            report,
+                        )?;
+                        let applied = self.rework_from(job.task.id, upstream, &reason, report)?;
+                        self.store.append_event(
+                            self.run_id,
+                            Some(job.task.id),
+                            "core",
+                            if applied {
+                                "rework.triggered"
+                            } else {
+                                "rework.budget_exhausted"
+                            },
+                            serde_json::json!({
+                                "task": job.task.id.to_string(),
+                                "upstream": upstream.to_string(),
+                                "reason": reason,
+                            }),
+                            (self.clock)(),
+                        )?;
+                        report.failed.push((job.task.id, reason));
+                        return Ok(Settled::Rework(upstream));
+                    }
+
+                    self.commit_task_parts(
+                        &job.exec_id,
+                        TaskState::Failed,
+                        agent_increment,
+                        engine_increment,
+                        &job.links,
+                        &reason,
+                        report,
+                    )?;
+                    self.attempt_or_fail(&job.exec_id, report)?;
+                    report.failed.push((job.task.id, reason));
+                }
+            }
+        }
+        Ok(Settled::Committed)
     }
 
     pub fn step_with_sink(
@@ -1580,211 +1631,40 @@ impl<'a> Engine<'a> {
             };
             // `registration` 与 `_poller` 在此仍存活，覆盖下面的引擎检查；
             // 本次循环迭代结束时自然 drop。
-            self.record_prefix_delivery(id, &mailbox)?;
-            let outcome = match outcome {
-                Ok(o) => o,
-                Err(e) => {
-                    // 看门狗触发的取消是超时：失败原因必须写明时限，不能只留执行器报错原文。
-                    let reason = if deadline.timed_out() {
-                        format!("超过 {} 秒任务时限；{e}", task.timeout_secs)
+            let result = outcome
+                .map(|outcome| {
+                    let events = outcome
+                        .process_events
+                        .iter()
+                        .cloned()
+                        .map(|event| (id, event))
+                        .collect::<Vec<_>>();
+                    (outcome, events)
+                })
+                .map_err(|error| {
+                    if deadline.timed_out() {
+                        format!("超过 {} 秒任务时限；{error}", task.timeout_secs)
                     } else {
-                        e.to_string()
-                    };
-                    if !self.commit_task_parts(
-                        &exec_id,
-                        TaskState::Failed,
-                        &crate::domain::AgentEvidence::default(),
-                        &crate::domain::AgentEvidence::default(),
-                        &reproduction_links,
-                        &reason,
-                        &mut report,
-                    )? {
-                        continue;
+                        error.to_string()
                     }
-                    self.attempt_or_fail(&exec_id, &mut report)?;
-                    report.failed.push((id, reason));
-                    continue;
-                }
-            };
-
-            // 执行已返回但 Run 已取消：不再执行检查与提交（finish_step 会返回 Cancelled）。
-            if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
-                continue;
-            }
-
-            // 引擎自己跑一遍任务声明的检查（P0-2）：这是 `EngineOnly` 门禁
-            // 唯一认可的来源，Agent 自报的检查不参与判定。
-            let mut engine_evidence = crate::domain::AgentEvidence::default();
-            let check_runs = self.run_task_checks(&task, &exec_id, &reproduction_links, &cancel)?;
-            // 检查期间 Run 可能被取消：不再合并证据与提交。
-            if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
-                continue;
-            }
-            for run in check_runs {
-                sink.on_event(
-                    id,
-                    &crate::runtime::ProcessEvent::new(
-                        0,
-                        crate::runtime::Activity::RunningCommand,
-                        format!(
-                            "验证: {} · {}",
-                            run.spec.command,
-                            if run.result.passed {
-                                "通过"
-                            } else {
-                                "失败"
-                            }
-                        ),
-                    ),
-                );
-                engine_evidence.checks.push(run.result);
-            }
-
-            // 证据按代归属合并；`human_approved` 只由 Core 的 approve() 写入。
-            //
-            // Script 节点由引擎执行，它的检查是 **Engine** 来源，必须用
-            // `merge_engine_at` 合并，否则会被降级成 Agent 而被 EngineOnly 门禁拒绝。
-            let mut merged = self.store.evidence(self.run_id, id)?;
-            self.merge_reproduction_links_into(&mut merged, &reproduction_links)?;
-            // diff 等需要真实来源的产物由 Core 采集，不信 Agent 自述。
-            if !outcome.evidence.artifacts.iter().any(|a| a.kind == "diff") {
-                let core_artifacts = self.core_diff_evidence(&task, &exec_id, diff_window)?;
-                engine_evidence.artifacts.extend(core_artifacts.artifacts);
-            }
-            let empty = crate::domain::AgentEvidence::default();
-            let mut engine_increment = engine_evidence;
-            let is_script = matches!(task.kind, crate::plan::TaskKind::Script { .. });
-            if is_script {
-                engine_increment
-                    .artifacts
-                    .extend(outcome.evidence.artifacts.iter().cloned());
-                engine_increment
-                    .checks
-                    .extend(outcome.evidence.checks.iter().cloned());
-                engine_increment
-                    .reviews
-                    .extend(outcome.evidence.reviews.iter().cloned());
-                merged.merge_engine_at(&engine_increment, exec_id);
-            } else {
-                merged.merge_agent_at(&outcome.evidence, exec_id);
-                merged.merge_engine_at(&engine_increment, exec_id);
-            }
-            let (agent_increment, engine_increment) = if is_script {
-                (&empty, &engine_increment)
-            } else {
-                (&outcome.evidence, &engine_increment)
-            };
-
-            for ev in &outcome.process_events {
-                self.store.append_event(
-                    self.run_id,
-                    Some(id),
-                    "agent",
-                    "task.activity",
-                    serde_json::json!({
-                        "seq": ev.seq,
-                        "activity": ev.activity,
-                        "summary": ev.summary,
-                        "detail": ev.detail,
-                    }),
-                    (self.clock)(),
-                )?;
-            }
-            self.store.append_event(
-                self.run_id,
-                Some(id),
-                "executor",
-                "task.self_report",
-                serde_json::json!({ "text": outcome.self_report }),
-                (self.clock)(),
-            )?;
-
-            match gate::evaluate(&task.gates, &merged, exec_id) {
-                Ok(()) => {
-                    if self.commit_task_parts(
-                        &exec_id,
-                        TaskState::Succeeded,
-                        agent_increment,
-                        engine_increment,
-                        &reproduction_links,
-                        "门禁通过",
-                        &mut report,
-                    )? {
-                        report.succeeded.push(id);
-                        self.store.clear_mailbox_for_task(self.run_id, id)?;
-                    }
-                }
-                Err(failures) => {
-                    let needs_human = failures.iter().any(|f| f.gate == "human");
-                    let only_human = failures.len() == 1 && needs_human;
-
-                    if only_human {
-                        // 人工门禁不是失败：任务停在等待，由 `approve` 放行。
-                        self.commit_task_parts(
-                            &exec_id,
-                            TaskState::AwaitingInput,
-                            agent_increment,
-                            engine_increment,
-                            &reproduction_links,
-                            "等待用户确认",
-                            &mut report,
-                        )?;
-                        report.awaiting_human.push(id);
-                        self.set_run_state(RunState::Blocked, &mut report)?;
-                    } else {
-                        let reason = failures
-                            .iter()
-                            .map(|f| f.to_string())
-                            .collect::<Vec<_>>()
-                            .join("; ");
-
-                        // 有 reject_to：打回上游（M6）。
-                        if let Some(up) = task.reject_to {
-                            self.commit_task_parts(
-                                &exec_id,
-                                TaskState::Failed,
-                                agent_increment,
-                                engine_increment,
-                                &reproduction_links,
-                                &reason,
-                                &mut report,
-                            )?;
-                            let applied = self.rework_from(id, up, &reason, &mut report)?;
-                            self.store.append_event(
-                                self.run_id,
-                                Some(id),
-                                "core",
-                                if applied {
-                                    "rework.triggered"
-                                } else {
-                                    "rework.budget_exhausted"
-                                },
-                                serde_json::json!({
-                                    "task": id.to_string(),
-                                    "upstream": up.to_string(),
-                                    "reason": reason,
-                                }),
-                                (self.clock)(),
-                            )?;
-                            report.failed.push((id, reason));
-                            // 返工重置了上游及其后代：本轮已构建的 ready 快照已经过期，
-                            // 兄弟任务不能再用返工前的产物执行。结束本轮，下一轮重算。
-                            break;
-                        }
-
-                        self.commit_task_parts(
-                            &exec_id,
-                            TaskState::Failed,
-                            agent_increment,
-                            engine_increment,
-                            &reproduction_links,
-                            &reason,
-                            &mut report,
-                        )?;
-                        self.attempt_or_fail(&exec_id, &mut report)?;
-                        report.failed.push((id, reason));
-                    }
-                }
+                });
+            match self.settle(
+                Job {
+                    task,
+                    exec_id,
+                    links: reproduction_links,
+                    mailbox,
+                    cancel,
+                    diff_window,
+                },
+                result,
+                false,
+                sink,
+                &mut report,
+            )? {
+                Settled::Committed | Settled::Dropped => {}
+                Settled::Rework(_) => break,
+                Settled::Aborted => continue,
             }
         }
 
