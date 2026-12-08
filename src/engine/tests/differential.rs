@@ -4,7 +4,7 @@ use crate::executor::{ExecError, Executor, ExecutorFactory, TaskOutcome, Upstrea
 use crate::plan::{Gate, Plan, TaskSpec};
 use crate::store::EventEnvelope;
 use crate::workflow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,7 @@ struct ExecutionRecord {
 struct SharedScript {
     log: ExecutionLog,
     first_empty: BTreeSet<String>,
+    generational_upstream: BTreeSet<String>,
 }
 
 impl SharedScript {
@@ -57,10 +58,16 @@ impl SharedScript {
         SharedScript {
             log: Arc::new(Mutex::new(Vec::new())),
             first_empty: self.first_empty.clone(),
+            generational_upstream: self.generational_upstream.clone(),
         }
     }
 
     fn outcome(&self, task: &TaskSpec, attempt: usize) -> TaskOutcome {
+        if self.generational_upstream.contains(&task.title) {
+            return TaskOutcome::default()
+                .reporting(&format!("{} done", task.title))
+                .artifact(&format!("u-gen-{attempt}"));
+        }
         let mut out = TaskOutcome::default().reporting(&format!("{} done", task.title));
         if let Some(check_id) = &task.reproduction_baseline {
             out = out
@@ -197,7 +204,7 @@ impl ExecutorFactory for DifferentialFactory {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TaskSnapshot {
     title: String,
     state: TaskState,
@@ -216,7 +223,7 @@ struct RunSnapshot {
     executions: Vec<ExecutionRecord>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct NormalizedEvent {
     task_id: Option<TaskId>,
     task_title: Option<String>,
@@ -344,20 +351,83 @@ fn normalize_events(events: &[EventEnvelope], plan: &Plan) -> Vec<NormalizedEven
 
 fn assert_snapshot_matches_serial(
     scenario: &str,
-    _plan: &Plan,
+    plan: &Plan,
     mode: &str,
     serial: &RunSnapshot,
     actual: &RunSnapshot,
 ) {
+    // S9：并行返工可能已派发同波兄弟任务；这次在途执行被取消且不会提交业务结果。
+    // 它带来的首次执行记录、task.self_report 以及多出的 attempt 都不是业务差异。
+    let serial_counts: BTreeMap<&str, usize> = {
+        let mut counts = BTreeMap::new();
+        for record in &serial.executions {
+            *counts.entry(record.title.as_str()).or_insert(0) += 1;
+        }
+        counts
+    };
+    let actual_counts: BTreeMap<&str, usize> = {
+        let mut counts = BTreeMap::new();
+        for record in &actual.executions {
+            *counts.entry(record.title.as_str()).or_insert(0) += 1;
+        }
+        counts
+    };
+    let redispatched: BTreeSet<&str> = serial_counts
+        .keys()
+        .filter(|title| {
+            actual_counts.get(*title).unwrap_or(&0) > serial_counts.get(*title).unwrap_or(&0)
+        })
+        .copied()
+        .collect();
+
+    let event_is_comparable = |event: &NormalizedEvent| {
+        event.kind != "run.cancelled"
+            && !(event.kind == "task.self_report"
+                && event
+                    .task_title
+                    .as_deref()
+                    .is_some_and(|title| redispatched.contains(title)))
+            && !(event.kind == "task.rework_reset"
+                && event
+                    .task_title
+                    .as_deref()
+                    .is_some_and(|title| redispatched.contains(title)))
+    };
+    let redispatched_ids: BTreeSet<TaskId> = plan
+        .tasks
+        .iter()
+        .filter(|task| redispatched.contains(task.title.as_str()))
+        .map(|task| task.id)
+        .collect();
+    let normalize_rework_payload = |event: &NormalizedEvent| {
+        let mut normalized = event.clone();
+        if normalized.kind == "rework.applied" {
+            if let Some(reset_tasks) = normalized
+                .payload
+                .get_mut("reset_tasks")
+                .and_then(|value| value.as_array_mut())
+            {
+                reset_tasks.retain(|task_id| {
+                    task_id
+                        .as_str()
+                        .and_then(|id| id.parse::<TaskId>().ok())
+                        .is_none_or(|id| !redispatched_ids.contains(&id))
+                });
+            }
+        }
+        normalized
+    };
     let expected_events: Vec<_> = serial
         .events
         .iter()
-        .filter(|event| event.kind != "run.cancelled")
+        .filter(|event| event_is_comparable(event))
+        .map(&normalize_rework_payload)
         .collect();
     let actual_events: Vec<_> = actual
         .events
         .iter()
-        .filter(|event| event.kind != "run.cancelled")
+        .filter(|event| event_is_comparable(event))
+        .map(&normalize_rework_payload)
         .collect();
     assert_eq!(
         expected_events.len(),
@@ -375,21 +445,58 @@ fn assert_snapshot_matches_serial(
             );
         }
     }
-    let mut serial_executions = serial.executions.clone();
+
+    for (expected_task, actual_task) in serial.tasks.iter().zip(actual.tasks.iter()) {
+        let extra_attempts = actual_counts
+            .get(expected_task.title.as_str())
+            .zip(serial_counts.get(expected_task.title.as_str()))
+            .map(|(actual, serial)| (actual - serial) as u32)
+            .unwrap_or(0);
+        if redispatched.contains(expected_task.title.as_str()) {
+            assert_eq!(
+                actual_task.attempt,
+                expected_task.attempt + extra_attempts,
+                "{scenario}（{mode}）任务执行次数不一致：{}",
+                expected_task.title
+            );
+            let normalized_actual = TaskSnapshot {
+                attempt: expected_task.attempt,
+                ..actual_task.clone()
+            };
+            assert_eq!(
+                expected_task, &normalized_actual,
+                "{scenario}（{mode}）任务快照不一致（已排除 S9 多出的在途执行）"
+            );
+        } else {
+            assert_eq!(
+                expected_task, actual_task,
+                "{scenario}（{mode}）任务快照不一致"
+            );
+        }
+    }
+
+    let mut serial_executions: Vec<_> = serial.executions.clone();
     serial_executions.sort_by(|left, right| {
         (left.title.as_str(), left.attempt).cmp(&(right.title.as_str(), right.attempt))
     });
-    let mut actual_executions = actual.executions.clone();
+    let mut actual_executions: Vec<_> = actual
+        .executions
+        .iter()
+        .filter(|record| !(redispatched.contains(record.title.as_str()) && record.attempt == 1))
+        .map(|record| {
+            let mut normalized = record.clone();
+            if redispatched.contains(normalized.title.as_str()) {
+                normalized.attempt -= 1;
+            }
+            normalized
+        })
+        .collect();
     actual_executions.sort_by(|left, right| {
         (left.title.as_str(), left.attempt).cmp(&(right.title.as_str(), right.attempt))
     });
     assert_eq!(
-        serial.tasks, actual.tasks,
-        "{scenario}（{mode}）任务快照不一致"
-    );
-    assert_eq!(
         serial_executions, actual_executions,
-        "{scenario}（{mode}）执行记录不一致"
+        "{scenario}（{mode}）执行记录不一致（已排除 S9 被取消的在途执行）"
     );
 }
 
@@ -490,10 +597,13 @@ fn compare_scenario(
     serial_script: SharedScript,
     parallel_scripts: [SharedScript; 2],
     _cancel: impl Fn(&Store, &Plan, RunId) + Clone + Send + 'static,
+    validate: impl Fn(&str, &RunSnapshot),
 ) {
     let serial = run_serial(plan, workspace, serial_script.fresh(), |_, _| {});
+    validate("串行", &serial);
     for (threads, script) in [1, 4].into_iter().zip(parallel_scripts) {
         let parallel = run_parallel(plan, workspace, script.fresh(), threads, |_, _| {});
+        validate(&format!("并发 {threads}"), &parallel);
         assert_snapshot_matches_serial(
             scenario,
             plan,
@@ -502,6 +612,38 @@ fn compare_scenario(
             &parallel,
         );
     }
+}
+
+fn assert_b_explicit_rework(mode: &str, snapshot: &RunSnapshot) {
+    assert_eq!(
+        snapshot.run_state,
+        RunState::Accepted,
+        "{mode} 场景 B① 应正常验收"
+    );
+    let u_attempts: Vec<usize> = snapshot
+        .executions
+        .iter()
+        .filter(|record| record.title == "U")
+        .map(|record| record.attempt)
+        .collect();
+    assert_eq!(u_attempts, vec![1, 2], "{mode} U 应被返工重跑一次");
+    let a_attempts: Vec<usize> = snapshot
+        .executions
+        .iter()
+        .filter(|record| record.title == "A")
+        .map(|record| record.attempt)
+        .collect();
+    assert_eq!(a_attempts, vec![1, 2], "{mode} A 应重试一次");
+    assert!(
+        snapshot
+            .executions
+            .iter()
+            .find(|record| record.title == "A" && record.attempt == 2)
+            .expect("A 第二次执行应被记录")
+            .upstream
+            .contains(&"u-gen-2".to_string()),
+        "{mode} A 第二次执行必须看到上游新一代产物"
+    );
 }
 
 #[test]
@@ -522,6 +664,7 @@ fn differential_a_normal_templates_are_equivalent() {
             serial,
             [one, four],
             |_, _, _| {},
+            |_, _| {},
         );
     }
 }
@@ -530,12 +673,13 @@ fn differential_a_normal_templates_are_equivalent() {
 fn differential_b_rework_is_equivalent() {
     let u = TaskSpec::new("U", "dev", Access::Read);
     let u_id = u.id;
-    let a = TaskSpec::new("A", "dev", Access::Read)
+    let mut a = TaskSpec::new("A", "dev", Access::Read)
         .depends_on(u_id)
         .gate(Gate::ArtifactRequired {
             kind: "never-produced".into(),
         })
         .reject_to(u_id);
+    a.max_attempts = 2;
     let b = TaskSpec::new("B", "dev", Access::Read).depends_on(u_id);
     let plan = Plan {
         objective: "o".into(),
@@ -545,9 +689,11 @@ fn differential_b_rework_is_equivalent() {
         max_parallel: 2,
     };
     plan.validate().unwrap();
-    let serial = SharedScript::default();
-    let one = SharedScript::default();
-    let four = SharedScript::default();
+    let mut serial = SharedScript::default();
+    serial.generational_upstream.insert("U".into());
+    serial.first_empty.insert("A".into());
+    let one = serial.clone();
+    let four = serial.clone();
     compare_scenario(
         "场景 B 返工（显式 reject_to）",
         &plan,
@@ -555,6 +701,7 @@ fn differential_b_rework_is_equivalent() {
         serial,
         [one, four],
         |_, _, _| {},
+        assert_b_explicit_rework,
     );
 }
 
@@ -832,6 +979,7 @@ fn differential_b_retry_is_equivalent() {
         serial,
         [one, four],
         |_, _, _| {},
+        |_, _| {},
     );
 }
 
