@@ -757,42 +757,9 @@ impl<'a> Engine<'a> {
         use std::sync::mpsc;
 
         let mut report = self.empty_report();
-        self.ensure_running(&mut report)?;
-        let current = self
-            .store
-            .run_state(self.run_id)?
-            .unwrap_or(RunState::Draft);
-        if current == RunState::Pausing {
-            self.update_run_state(&mut report)?;
+        let Some(ready) = self.begin_wave(&mut report)? else {
             return Ok(report);
-        }
-        if current == RunState::Paused {
-            report.run_state = current;
-            return Ok(report);
-        }
-        if current.is_terminal() {
-            report.run_state = current;
-            return Ok(report);
-        }
-
-        let states = self.store.task_states(self.run_id)?;
-        for id in scheduler::tasks_to_skip(&self.plan, &states) {
-            self.transition_task(id, TaskState::Skipped, "上游任务失败", &mut report)?;
-            report.skipped.push(id);
-        }
-
-        let states = self.store.task_states(self.run_id)?;
-        let ready = scheduler::ready_tasks(
-            &self.plan,
-            &ScheduleInput {
-                states,
-                running: Vec::new(),
-            },
-        );
-        if ready.is_empty() {
-            self.update_run_state(&mut report)?;
-            return Ok(report);
-        }
+        };
 
         // 先把它们全部标记为 Ready/Running，再并行执行。
         let mut jobs = Vec::new();
@@ -1180,6 +1147,83 @@ impl<'a> Engine<'a> {
             }
         }
 
+        // 事件回放给 sink，顺序与落盘一致。
+        self.end_wave(
+            pending,
+            results,
+            executions,
+            links_by_task,
+            cancels,
+            threads,
+            rework_upstream,
+            deadline_exceeded,
+            report,
+        )
+    }
+
+    fn begin_wave(&mut self, report: &mut StepReport) -> Result<Option<Vec<TaskId>>, EngineError> {
+        self.ensure_running(report)?;
+        let current = self
+            .store
+            .run_state(self.run_id)?
+            .unwrap_or(RunState::Draft);
+        if current == RunState::Pausing {
+            self.update_run_state(report)?;
+            return Ok(None);
+        }
+        if current == RunState::Paused {
+            report.run_state = current;
+            return Ok(None);
+        }
+        if current.is_terminal() {
+            report.run_state = current;
+            return Ok(None);
+        }
+
+        let states = self.store.task_states(self.run_id)?;
+        for id in scheduler::tasks_to_skip(&self.plan, &states) {
+            self.transition_task(id, TaskState::Skipped, "上游任务失败", report)?;
+            report.skipped.push(id);
+        }
+
+        let states = self.store.task_states(self.run_id)?;
+        let ready = scheduler::ready_tasks(
+            &self.plan,
+            &ScheduleInput {
+                states,
+                running: Vec::new(),
+            },
+        );
+        if ready.is_empty() {
+            self.update_run_state(report)?;
+            return Ok(None);
+        }
+        Ok(Some(ready))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn end_wave(
+        &mut self,
+        mut pending: std::collections::BTreeSet<TaskId>,
+        mut results: std::collections::BTreeMap<
+            TaskId,
+            (
+                crate::domain::ExecutionId,
+                TaskResult,
+                Vec<crate::store::MailboxMessage>,
+                Option<DiffWindow>,
+            ),
+        >,
+        executions: std::collections::BTreeMap<TaskId, crate::domain::ExecutionId>,
+        mut links_by_task: std::collections::BTreeMap<TaskId, Vec<crate::domain::ReproductionLink>>,
+        cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken>,
+        mut threads: Vec<(TaskId, std::thread::JoinHandle<()>)>,
+        rework_upstream: Option<TaskId>,
+        deadline_exceeded: bool,
+        mut report: StepReport,
+    ) -> Result<StepReport, EngineError> {
+        use std::sync::mpsc;
+
         // 截止或返工时先取消所有未完成任务，再等执行线程真正退出。
         // 不能把“数据库里已失败”当成“执行已经停止”。
         if rework_upstream.is_some() || deadline_exceeded {
@@ -1538,48 +1582,10 @@ impl<'a> Engine<'a> {
         exec: &mut dyn Executor,
         sink: &mut dyn crate::runtime::ProcessSink,
     ) -> Result<StepReport, EngineError> {
-        let mut report = StepReport {
-            started: Vec::new(),
-            succeeded: Vec::new(),
-            failed: Vec::new(),
-            skipped: Vec::new(),
-            awaiting_human: Vec::new(),
-            run_state: RunState::Draft,
-            events: Vec::new(),
+        let mut report = self.empty_report();
+        let Some(ready) = self.begin_wave(&mut report)? else {
+            return Ok(report);
         };
-
-        self.ensure_running(&mut report)?;
-        let current = self
-            .store
-            .run_state(self.run_id)?
-            .unwrap_or(RunState::Draft);
-        if current == RunState::Pausing {
-            self.update_run_state(&mut report)?;
-            return Ok(report);
-        }
-        if current == RunState::Paused {
-            report.run_state = current;
-            return Ok(report);
-        }
-        if current.is_terminal() {
-            report.run_state = current;
-            return Ok(report);
-        }
-
-        // 1. 依赖失败的下游直接跳过，避免无限等待。
-        let states = self.store.task_states(self.run_id)?;
-        for id in scheduler::tasks_to_skip(&self.plan, &states) {
-            self.transition_task(id, TaskState::Skipped, "上游任务失败", &mut report)?;
-            report.skipped.push(id);
-        }
-
-        // 2. 计算就绪任务（此时还没有任务在跑，写串行由逐个执行保证）。
-        let states = self.store.task_states(self.run_id)?;
-        let input = ScheduleInput {
-            states,
-            running: Vec::new(),
-        };
-        let ready = scheduler::ready_tasks(&self.plan, &input);
 
         for id in ready {
             // 上一轮迭代期间 Run 可能已被取消：不能再把任务迁到 Ready/Running。
