@@ -30,25 +30,68 @@ fn start_server(db: &std::path::Path) -> u16 {
     port
 }
 
+fn connect_ready(port: u16) -> TcpStream {
+    for _ in 0..100 {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+            return stream;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("server should listen on {port}");
+}
+
 fn raw_request(port: u16, request: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    // 超限请求：服务端可能读完头部就关闭连接，客户端写入失败是预期行为。
-    let _ = stream.write_all(request.as_bytes());
-    let _ = stream.flush();
+    let stream = connect_ready(port);
+    let mut writer = stream.try_clone().unwrap();
+
+    // 先解析 Content-Length：超长请求只发头部即可让服务端凭声明长度拒绝。
+    let header_end = request
+        .find("\r\n\r\n")
+        .map(|pos| pos + 4)
+        .unwrap_or(request.len());
+    let declared_length = request[..header_end]
+        .lines()
+        .find_map(|line| {
+            let line = line.to_ascii_lowercase();
+            line.strip_prefix("content-length:").map(str::to_owned)
+        })
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| request.len() - header_end);
+    writer.write_all(&request.as_bytes()[..header_end]).unwrap();
+    writer.flush().unwrap();
+    let oversized = declared_length > 1024 * 1024;
+
+    // 客户端继续写未被服务端读取的大请求体会触发 RST，导致状态行读不到。
+    let body = request.as_bytes()[header_end..].to_vec();
+    let write_thread = if oversized || body.is_empty() {
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = writer.write_all(&body);
+            let _ = writer.flush();
+        }))
+    };
+
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
     if reader.read_line(&mut status).unwrap_or(0) == 0 {
+        if let Some(thread) = write_thread {
+            let _ = thread.join();
+        }
         return (0, String::new());
     }
+
     let code = status
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
             break;
         }
         if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
@@ -57,7 +100,10 @@ fn raw_request(port: u16, request: &str) -> (u16, String) {
     }
     let mut buf = vec![0u8; content_length];
     if content_length > 0 {
-        reader.read_exact(&mut buf).unwrap();
+        let _ = reader.read_exact(&mut buf);
+    }
+    if let Some(thread) = write_thread {
+        let _ = thread.join();
     }
     (code, String::from_utf8_lossy(&buf).into_owned())
 }
