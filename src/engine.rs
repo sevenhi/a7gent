@@ -849,6 +849,7 @@ impl<'a> Engine<'a> {
                 let timeout_secs = *timeout_secs;
                 let cancel = cancels[&id].clone();
                 let title = task.title.clone();
+                let task_timeout_secs = task.timeout_secs;
                 let rerun = Self::rerun_check_ids(
                     &task,
                     links_by_task.get(&id).map(Vec::as_slice).unwrap_or(&[]),
@@ -881,6 +882,10 @@ impl<'a> Engine<'a> {
                             let _ = tx.send((id, exec_id, Err("脚本已取消".into()), mailbox, None));
                             return;
                         }
+                        let deadline = crate::executor::spawn_deadline_watch(
+                            cancel.clone(),
+                            task_timeout_secs,
+                        );
                         let run = crate::runner::run_script_cancellable(
                             &body,
                             timeout_secs,
@@ -888,6 +893,7 @@ impl<'a> Engine<'a> {
                             &ws,
                             Some(&cancel),
                         );
+                        deadline.disarm();
                         drop(poller);
                         sink_events.push((
                             id,

@@ -984,6 +984,83 @@ fn parallel_rework_emits_only_rework_triggered() {
     );
 }
 
+/// S2：Script 线程也必须尊重任务级 timeout_secs；失败原因与串行路径一致。
+#[test]
+fn parallel_script_task_timeout_matches_serial_failure() {
+    let mut task = TaskSpec::new("slow-script", "dev", Access::Read).script("sleep 10", &[]);
+    if let crate::plan::TaskKind::Script {
+        timeout_secs: script_timeout_secs,
+        ..
+    } = &mut task.kind
+    {
+        *script_timeout_secs = 10;
+    }
+    task.timeout_secs = 1;
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![task],
+        max_parallel: 1,
+    };
+    let workspace = tempfile::tempdir().unwrap();
+
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(workspace.path());
+    engine.approve_plan().unwrap();
+    let serial = engine
+        .step(&mut DifferentialExecutor {
+            script: SharedScript::default(),
+        })
+        .unwrap();
+    drop(engine);
+    let serial_reason = serial
+        .failed
+        .iter()
+        .find(|(id, _)| *id == plan.tasks[0].id)
+        .map(|(_, reason)| reason.clone())
+        .expect("串行 Script 超时应失败");
+
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(workspace.path());
+    engine.approve_plan().unwrap();
+    let started = Instant::now();
+    let parallel = engine
+        .step_parallel(
+            &DifferentialFactory {
+                script: SharedScript::default(),
+            },
+            &mut crate::runtime::NoopSink,
+            1,
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    drop(engine);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "并行 Script 任务超时应及时返回，实际耗时 {elapsed:?}"
+    );
+    assert_eq!(
+        store.task_state(run, plan.tasks[0].id).unwrap(),
+        Some(TaskState::Failed)
+    );
+    let parallel_reason = parallel
+        .failed
+        .iter()
+        .find(|(id, _)| *id == plan.tasks[0].id)
+        .map(|(_, reason)| reason.clone())
+        .expect("并行 Script 超时应失败");
+    assert_eq!(parallel_reason, serial_reason);
+}
+
 /// 用例二（S2）：同波兄弟任务不受影响，照常成功。
 #[test]
 fn parallel_agent_task_timeout_does_not_cancel_sibling() {
