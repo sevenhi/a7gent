@@ -686,6 +686,89 @@ fn script_self_report_is_identical_in_serial_and_parallel() {
 }
 
 /// 用例二（S2）：同波兄弟任务不受影响，照常成功。
+/// 永远不给证据的执行器：用于让 ArtifactRequired 门禁确定性地失败。
+#[derive(Clone, Copy, Default)]
+struct EmptyOutcomeFactory;
+
+impl ExecutorFactory for EmptyOutcomeFactory {
+    fn create(&self) -> Box<dyn Executor + Send> {
+        Box::new(EmptyOutcomeExecutor)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EmptyOutcomeExecutor;
+
+impl Executor for EmptyOutcomeExecutor {
+    fn execute_task(
+        &mut self,
+        _task: &TaskSpec,
+        _upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
+        Ok(TaskOutcome::default())
+    }
+}
+
+/// S10：并行路径触发返工时，只写 rework.triggered，不再多写一条 rework.requested。
+#[test]
+fn parallel_rework_emits_only_rework_triggered() {
+    let upstream = TaskSpec::new("U", "dev", Access::Read);
+    let upstream_id = upstream.id;
+    let downstream = TaskSpec::new("A", "dev", Access::Read)
+        .depends_on(upstream_id)
+        .gate(Gate::ArtifactRequired {
+            kind: "never-produced".into(),
+        })
+        .reject_to(upstream_id);
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![upstream, downstream],
+        max_parallel: 2,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    // 不给证据的执行器：A 的门禁必然失败，从而打回 U。
+    let factory = EmptyOutcomeFactory;
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    engine.approve_plan().unwrap();
+    // 第一波执行 U；第二波执行 A，门禁失败并打回 U。
+    engine
+        .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+        .unwrap();
+    let report = engine
+        .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+        .unwrap();
+    assert!(
+        report.failed.iter().any(|(id, _)| *id == plan.tasks[1].id),
+        "第二波应由 A 触发返工并记为失败"
+    );
+    drop(engine);
+    let rework_kinds: Vec<String> = store
+        .events(run)
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind.starts_with("rework."))
+        .map(|event| event.kind.clone())
+        .collect();
+    // rework.applied 由 rework_from 写入，两条路径都有；并行独有的只有 rework.requested。
+    assert_eq!(
+        rework_kinds
+            .iter()
+            .filter(|kind| *kind == "rework.triggered")
+            .count(),
+        1
+    );
+    assert!(
+        !rework_kinds.iter().any(|kind| kind == "rework.requested"),
+        "并行路径不应再写 rework.requested：{rework_kinds:?}"
+    );
+}
+
+/// 用例二（S2）：同波兄弟任务不受影响，照常成功。
 #[test]
 fn parallel_agent_task_timeout_does_not_cancel_sibling() {
     let plan = Plan {

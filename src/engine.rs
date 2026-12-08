@@ -1408,18 +1408,6 @@ impl<'a> Engine<'a> {
             pending.remove(&id);
         }
 
-        // 返工：把上游重置（真正的级联在 M6 实现，这里先记录意图）。
-        if let Some(upstream) = rework_upstream {
-            self.store.append_event(
-                self.run_id,
-                Some(upstream),
-                "core",
-                "rework.requested",
-                serde_json::json!({ "upstream": upstream.to_string() }),
-                (self.clock)(),
-            )?;
-        }
-
         // 事件回放给 sink，顺序与落盘一致。
         self.finish_step(report)
     }
