@@ -187,6 +187,7 @@ pub struct Engine<'a> {
 }
 
 type ReadyWork = Vec<Job>;
+type ReadyIds = Vec<TaskId>;
 
 struct FinishedJob {
     job: Job,
@@ -196,16 +197,20 @@ struct FinishedJob {
 }
 
 trait ExecutionBackend {
+    type Work;
+
     fn launch(
         &mut self,
         engine: &mut Engine<'_>,
-        work: ReadyWork,
+        work: Self::Work,
         _report: &mut StepReport,
     ) -> Result<(), EngineError>;
 
     fn next_finished(
         &mut self,
         engine: &mut Engine<'_>,
+        sink: &mut dyn crate::runtime::ProcessSink,
+        report: &mut StepReport,
     ) -> Result<Option<FinishedJob>, EngineError>;
 
     fn cancel_pending(&mut self, rework: Option<TaskId>);
@@ -251,6 +256,243 @@ struct ThreadBackend<'factory> {
     results: std::collections::BTreeMap<TaskId, ThreadPayload>,
     rework_upstream: Option<TaskId>,
     deadline_exceeded: bool,
+}
+
+struct InlineBackend<'exec> {
+    ready: Vec<TaskId>,
+    exec: &'exec mut dyn Executor,
+}
+
+impl<'exec> InlineBackend<'exec> {
+    fn new(exec: &'exec mut dyn Executor) -> Self {
+        Self {
+            ready: Vec::new(),
+            exec,
+        }
+    }
+
+    fn execute(
+        &mut self,
+        engine: &mut Engine<'_>,
+        sink: &mut dyn crate::runtime::ProcessSink,
+        job: InlineJob,
+    ) -> Result<FinishedJob, EngineError> {
+        let task = job.task;
+        let id = task.id;
+        let exec_id = job.exec_id;
+        let reproduction_links = job.links;
+        let mailbox = job.mailbox;
+        let upstream = job.upstream;
+        let cancel = job.cancel;
+        // 取消轮询器覆盖整个可取消区间：执行 + 引擎检查。
+        // 与 `registration` 一样保留到 settle 返回，负责取消清理。
+        let _poller = engine.spawn_cancellation_poller(cancel.clone());
+        // 每任务整体 deadline：到点触发取消，由统一的取消路径回收进程并判失败。
+        let deadline = crate::executor::spawn_deadline_watch(cancel.clone(), task.timeout_secs);
+        // 执行前记录工作区指纹：diff 门禁只认本次执行带来的变化。
+        let diff_baseline = engine.diff_baseline(&task);
+        let diff_required = engine.workspace.is_some() && Engine::wants_diff(&task);
+
+        // Script 节点：引擎直接执行，**不经过 Executor**（M7）。
+        let outcome = if let crate::plan::TaskKind::Script {
+            body,
+            timeout_secs,
+            outputs,
+        } = &task.kind
+        {
+            let Some(ws) = engine.workspace.clone() else {
+                return Err(EngineError::Store(format!(
+                    "任务「{}」是脚本节点，但未指定 workspace；\
+                     用 Engine::with_workspace() 明确脚本在哪执行",
+                    task.title
+                )));
+            };
+            let body = body.clone();
+            let outputs = outputs.clone();
+            let title = task.title.clone();
+            let rerun = Engine::rerun_check_ids(&task, &reproduction_links);
+            let run = crate::runner::run_script_cancellable(
+                &body,
+                *timeout_secs,
+                &outputs,
+                &ws,
+                Some(&cancel),
+            );
+            let events = vec![(
+                id,
+                crate::runtime::ProcessEvent::new(
+                    0,
+                    crate::runtime::Activity::RunningCommand,
+                    format!(
+                        "脚本: {} · {}",
+                        title,
+                        if run.passed { "通过" } else { "失败" }
+                    ),
+                ),
+            )];
+            Ok((
+                Engine::script_outcome(
+                    &task,
+                    id,
+                    &run,
+                    &outputs,
+                    &rerun,
+                    Engine::script_self_report(&run),
+                ),
+                events,
+            ))
+        } else {
+            let supports_mailbox = self.exec.supports_mailbox();
+            let supports_cancel = self.exec.supports_cancel();
+            let run_id = engine.run_id;
+            let mailbox_session = engine.mailbox.register(run_id, id, supports_mailbox);
+            let poller = (supports_cancel && !cancel.is_cancelled())
+                .then(|| engine.spawn_cancellation_poller(cancel.clone()))
+                .flatten();
+            let exec = &mut *self.exec;
+            let result =
+                exec.execute_full(&task, &upstream, sink, &cancel, mailbox_session.receiver());
+            drop(mailbox_session);
+            drop(poller);
+            result.map(|outcome| {
+                let events = outcome
+                    .process_events
+                    .iter()
+                    .cloned()
+                    .map(|event| (id, event))
+                    .collect::<Vec<_>>();
+                (outcome, events)
+            })
+        };
+        deadline.disarm();
+        // 执行返回后立即重新采集工作区指纹，赶在引擎检查改动工作区之前。
+        let diff_after = if diff_required {
+            engine
+                .workspace
+                .as_deref()
+                .and_then(WorkspaceFingerprint::try_capture)
+        } else {
+            None
+        };
+        let diff_window = if diff_required {
+            match (diff_baseline, diff_after) {
+                (Some(before), Some(after)) if before == after => Some(DiffWindow::Unchanged),
+                _ => Some(DiffWindow::Fallback),
+            }
+        } else {
+            None
+        };
+        let payload = outcome.map_err(|error| {
+            if deadline.timed_out() {
+                format!("超过 {} 秒任务时限；{error}", task.timeout_secs)
+            } else {
+                error.to_string()
+            }
+        });
+        Ok(FinishedJob {
+            job: Job {
+                task,
+                exec_id,
+                links: reproduction_links,
+                mailbox,
+                upstream,
+                registration: job.registration,
+                cancel,
+                diff_window,
+            },
+            payload,
+            _check_poller: _poller,
+        })
+    }
+}
+
+struct InlineJob {
+    task: TaskSpec,
+    exec_id: crate::domain::ExecutionId,
+    links: Vec<crate::domain::ReproductionLink>,
+    mailbox: Vec<crate::store::MailboxMessage>,
+    upstream: Vec<UpstreamInput>,
+    registration: crate::executor::CancelRegistration,
+    cancel: crate::executor::CancelToken,
+}
+
+impl From<Job> for InlineJob {
+    fn from(job: Job) -> Self {
+        Self {
+            task: job.task,
+            exec_id: job.exec_id,
+            links: job.links,
+            mailbox: job.mailbox,
+            upstream: job.upstream,
+            registration: job.registration,
+            cancel: job.cancel,
+        }
+    }
+}
+
+impl From<InlineJob> for Job {
+    fn from(job: InlineJob) -> Self {
+        Self {
+            task: job.task,
+            exec_id: job.exec_id,
+            links: job.links,
+            mailbox: job.mailbox,
+            upstream: job.upstream,
+            registration: job.registration,
+            cancel: job.cancel,
+            diff_window: None,
+        }
+    }
+}
+
+impl<'exec> ExecutionBackend for InlineBackend<'exec> {
+    type Work = ReadyIds;
+
+    fn launch(
+        &mut self,
+        _engine: &mut Engine<'_>,
+        work: ReadyIds,
+        _report: &mut StepReport,
+    ) -> Result<(), EngineError> {
+        self.ready = work;
+        Ok(())
+    }
+
+    fn next_finished(
+        &mut self,
+        engine: &mut Engine<'_>,
+        sink: &mut dyn crate::runtime::ProcessSink,
+        report: &mut StepReport,
+    ) -> Result<Option<FinishedJob>, EngineError> {
+        let Some(id) = self.ready.first().copied() else {
+            return Ok(None);
+        };
+        if engine.store.run_state(engine.run_id)? == Some(RunState::Cancelled) {
+            self.ready.clear();
+            return Ok(None);
+        }
+        let Some(job) = engine.prepare_job(id, report)? else {
+            self.ready.clear();
+            return Ok(None);
+        };
+        self.ready.remove(0);
+
+        Ok(Some(self.execute(engine, sink, InlineJob::from(job))?))
+    }
+
+    fn cancel_pending(&mut self, _rework: Option<TaskId>) {}
+
+    fn finish(
+        self,
+        engine: &mut Engine<'_>,
+        report: StepReport,
+    ) -> Result<StepReport, EngineError> {
+        engine.finish_step(report)
+    }
+
+    fn replays_events(&self) -> bool {
+        false
+    }
 }
 
 type ThreadMessage = (
@@ -528,6 +770,8 @@ impl<'factory> ThreadBackend<'factory> {
 }
 
 impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
+    type Work = ReadyWork;
+
     fn launch(
         &mut self,
         engine: &mut Engine<'_>,
@@ -572,6 +816,8 @@ impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
     fn next_finished(
         &mut self,
         engine: &mut Engine<'_>,
+        _sink: &mut dyn crate::runtime::ProcessSink,
+        _report: &mut StepReport,
     ) -> Result<Option<FinishedJob>, EngineError> {
         loop {
             let order = engine
@@ -1197,7 +1443,8 @@ impl<'a> Engine<'a> {
     /// 返回后如果 `run_state` 仍是 `Running`，应再次调用本方法直到 `is_terminal`
     /// 或 `AwaitingHuman`。
     pub fn step(&mut self, exec: &mut dyn Executor) -> Result<StepReport, EngineError> {
-        self.step_with_sink(exec, &mut crate::runtime::NoopSink)
+        let mut sink = crate::runtime::NoopSink;
+        self.step_with_sink(exec, &mut sink)
     }
 
     /// 带过程事件的推进：执行器上报的每条事件都会写进时间线。
@@ -1242,13 +1489,13 @@ impl<'a> Engine<'a> {
     fn step_wave<B: ExecutionBackend>(
         &mut self,
         mut backend: B,
-        work: ReadyWork,
+        work: B::Work,
         sink: &mut dyn crate::runtime::ProcessSink,
         mut report: StepReport,
     ) -> Result<StepReport, EngineError> {
         backend.launch(self, work, &mut report)?;
         let replay_to_sink = backend.replays_events();
-        while let Some(finished) = backend.next_finished(self)? {
+        while let Some(finished) = backend.next_finished(self, sink, &mut report)? {
             match self.settle(
                 finished.job,
                 finished.payload,
@@ -1695,143 +1942,9 @@ impl<'a> Engine<'a> {
         let Some(ready) = self.begin_wave(&mut report)? else {
             return Ok(report);
         };
-
-        for id in ready {
-            // 上一轮迭代期间 Run 可能已被取消：不能再把任务迁到 Ready/Running。
-            if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
-                break;
-            }
-            let Some(mut job) = self.prepare_job(id, &mut report)? else {
-                break;
-            };
-            let task = job.task;
-            let exec_id = job.exec_id;
-            let reproduction_links = job.links;
-            let mailbox = job.mailbox;
-            let upstream = job.upstream;
-            let _registration = job.registration;
-            let cancel = job.cancel;
-            // 取消轮询器覆盖整个可取消区间：执行 + 引擎检查。
-            // 与 `registration` 一样保留到本次循环迭代结束。
-            let _poller = self.spawn_cancellation_poller(cancel.clone());
-            // 每任务整体 deadline：到点触发取消，由统一的取消路径回收进程并判失败。
-            // 用独立的 finished 标志停止看门狗，而不是 cancel token——
-            // 否则正常完成的任务会在"执行返回 → 看门狗停止"之间被误判取消。
-            let deadline = crate::executor::spawn_deadline_watch(cancel.clone(), task.timeout_secs);
-            // 执行前记录工作区指纹：diff 门禁只认本次执行带来的变化。
-            let diff_baseline = self.diff_baseline(&task);
-            let diff_required = self.workspace.is_some() && Self::wants_diff(&task);
-
-            // Script 节点：引擎直接执行，**不经过 Executor**（M7）。
-            let outcome = if let crate::plan::TaskKind::Script {
-                body,
-                timeout_secs,
-                outputs,
-            } = &task.kind
-            {
-                let Some(ws) = &self.workspace else {
-                    return Err(EngineError::Store(format!(
-                        "任务「{}」是脚本节点，但未指定 workspace；\
-                         用 Engine::with_workspace() 明确脚本在哪执行",
-                        task.title
-                    )));
-                };
-                let run = crate::runner::run_script_cancellable(
-                    body,
-                    *timeout_secs,
-                    outputs,
-                    ws,
-                    Some(&cancel),
-                );
-                sink.on_event(
-                    id,
-                    &crate::runtime::ProcessEvent::new(
-                        0,
-                        crate::runtime::Activity::RunningCommand,
-                        format!(
-                            "脚本: {} · {}",
-                            task.title,
-                            if run.passed { "通过" } else { "失败" }
-                        ),
-                    ),
-                );
-                let rerun = Self::rerun_check_ids(&task, &reproduction_links);
-                Ok(Self::script_outcome(
-                    &task,
-                    id,
-                    &run,
-                    outputs,
-                    &rerun,
-                    Self::script_self_report(&run),
-                ))
-            } else {
-                let mailbox_session =
-                    self.mailbox
-                        .register(self.run_id, id, exec.supports_mailbox());
-                exec.execute_full(&task, &upstream, sink, &cancel, mailbox_session.receiver())
-            };
-            // 执行已返回：停掉 deadline 看门狗。
-            deadline.disarm();
-            // 执行返回后立即重新采集工作区指纹，赶在引擎检查改动工作区之前。
-            let diff_after = if diff_required {
-                self.workspace
-                    .as_deref()
-                    .and_then(WorkspaceFingerprint::try_capture)
-            } else {
-                None
-            };
-            let diff_window = if diff_required {
-                match (diff_baseline, diff_after) {
-                    (Some(before), Some(after)) if before == after => Some(DiffWindow::Unchanged),
-                    _ => Some(DiffWindow::Fallback),
-                }
-            } else {
-                None
-            };
-            // `registration` 与 `_poller` 在此仍存活，覆盖下面的引擎检查；
-            // 本次循环迭代结束时自然 drop。
-            let result = outcome
-                .map(|outcome| {
-                    let events = outcome
-                        .process_events
-                        .iter()
-                        .cloned()
-                        .map(|event| (id, event))
-                        .collect::<Vec<_>>();
-                    (outcome, events)
-                })
-                .map_err(|error| {
-                    if deadline.timed_out() {
-                        format!("超过 {} 秒任务时限；{error}", task.timeout_secs)
-                    } else {
-                        error.to_string()
-                    }
-                });
-            job.registration = _registration;
-            match self.settle(
-                Job {
-                    task,
-                    exec_id,
-                    links: reproduction_links,
-                    mailbox,
-                    upstream,
-                    registration: job.registration,
-                    cancel,
-                    diff_window,
-                },
-                result,
-                false,
-                sink,
-                &mut report,
-            )? {
-                Settled::Committed | Settled::Dropped => {}
-                Settled::Rework(_) => break,
-                Settled::Aborted => continue,
-            }
-        }
-
-        // 3. 收尾：全部结束则进入 Reviewing / Failed。
-        self.finish_step(report)
+        let backend = InlineBackend::new(exec);
+        let work = ready;
+        self.step_wave(backend, work, sink, report)
     }
 
     /// 显式批准计划：Draft/Planning -> AwaitingApproval -> Ready。
