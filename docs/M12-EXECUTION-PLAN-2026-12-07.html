@@ -413,9 +413,9 @@ mod mailbox_tests;</pre></li>
 <div class="scroll"><table><thead><tr><th>切片</th><th>提交</th><th>生产代码行数</th><th>测试结果</th><th>备注</th></tr></thead><tbody>
 <tr><td>0 冻结基线</td><td>基线提交：a68d745</td><td>P0 = 2710</td><td>312 通过 / 0 失败 / 3 忽略（server 16 项需绑定本地端口，沙箱外运行；其余默认测试通过）</td><td>内嵌测试模块数：13；各测试二进制用例数：lib 237+3、bin 0、acceptance 34、adapter_contract 15、adapter_security 5、server 16、server_security 5、doctest 0</td></tr>
 <tr><td>1 测试外移</td><td>a047741</td><td>2710</td><td>lib 237+3；全量 312+3；fmt、clippy、cargo test、differential、repro_ 全部通过</td><td>6 个去缩进后逐字节一致、7 个有 rustfmt 重排；重排中 5 个为纯空白调整，fence_tests（多行签名合并删形参表尾逗号）与 reproduction_link_tests（单表达式 match 臂去花括号）各含一处语义等价的 token 级变形；13 个模块字符串字面量序列逐字一致。生产部分逐字节一致。停止规则触发过一次：rustfmt 与“逐字复制”冲突，已由派发方裁决为去一层缩进</td></tr>
-<tr><td>2 差分测试</td><td></td><td></td><td></td><td>被忽略的场景：</td></tr>
-<tr><td>3a</td><td></td><td></td><td></td><td></td></tr>
-<tr><td>3b</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>2 差分测试</td><td>5d30261</td><td>2710（生产代码未变）</td><td>differential：6 通过 / 1 忽略；fmt、clippy、全量 test 通过</td><td>被忽略的场景：differential_b_retry_is_equivalent（标为对照表 S2）。2026-12-08 切片 3 时发现该归类不实：解除忽略后的第一处差异是“实施修复”的 task.self_report 文本（串行 ""、并行 "实施修复 done"），与超时无关；根因是脚手架的 compare_scenario 让串行与并行共享同一个 ExecutionLog（Arc），SharedScript::outcome 按日志计数判定第几次尝试，串行写入的记录污染了并行的 attempt。见切片 3b 行</td></tr>
+<tr><td>3a</td><td>11b711e</td><td>2714</td><td>新增用例 parallel_step_after_cancelled_run_with_failed_upstream_emits_no_transitions 通过（旧代码下失败）；fmt、clippy、全量 test 通过</td><td>step_parallel_until 在 Pausing/Paused 分支后补 current.is_terminal() 判断，与串行一致</td></tr>
+<tr><td>3b</td><td>未提交（按停止规则 1 停止）</td><td>工作树 2725（HEAD 2714，本项 +11）</td><td>新增两个用例（超时任务及时 Failed、兄弟任务不受影响）均通过，旧代码下均失败；工作树上 fmt、clippy、全量 test（318 通过 / 4 忽略）、differential（6 通过 / 1 忽略）、repro_（14+1 通过）通过</td><td>停止规则 1：differential_b_retry_is_equivalent 解除忽略后仍失败，差异对不上对照表（见切片 2 行）。修法有两种且都不在 3b 范围内：改 compare_scenario 让串行与并行各用独立的 ExecutionLog，或改该用例的 ignore 原因。等派发方裁决后再提交 3b</td></tr>
 <tr><td>3c</td><td></td><td></td><td></td><td></td></tr>
 <tr><td>3d</td><td></td><td></td><td></td><td></td></tr>
 <tr><td>4a 提取 settle</td><td></td><td></td><td></td><td></td></tr>
