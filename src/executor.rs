@@ -807,6 +807,18 @@ impl Drop for CancelRegistration {
     }
 }
 
+impl CancelRegistration {
+    /// 供调用方保存真实注册对象的占位对象；线程后端把真实注册对象放在
+    /// `registrations` 中，直到 settle 结束才 drop。
+    pub(crate) fn no_op() -> Self {
+        Self {
+            registry: CancelRegistry::default(),
+            key: (crate::domain::RunId::new(), TaskId::new()),
+            token: CancelToken::new(),
+        }
+    }
+}
+
 impl CancelRegistry {
     pub(crate) fn register(
         &self,

@@ -78,6 +78,9 @@ struct Job {
     exec_id: crate::domain::ExecutionId,
     links: Vec<crate::domain::ReproductionLink>,
     mailbox: Vec<crate::store::MailboxMessage>,
+    upstream: Vec<UpstreamInput>,
+    /// 注册对象必须活到 settle 结束：引擎检查期间仍要通过它响应取消。
+    registration: crate::executor::CancelRegistration,
     cancel: crate::executor::CancelToken,
     diff_window: Option<DiffWindow>,
 }
@@ -793,7 +796,10 @@ impl<'a> Engine<'a> {
 
         // 先把它们全部标记为 Ready/Running，再并行执行。
         let mut jobs = Vec::new();
-        let mut registrations = Vec::new();
+        let mut registrations: std::collections::BTreeMap<
+            TaskId,
+            crate::executor::CancelRegistration,
+        > = std::collections::BTreeMap::new();
         let mut cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken> =
             std::collections::BTreeMap::new();
         let mut links_by_task: std::collections::BTreeMap<
@@ -801,35 +807,33 @@ impl<'a> Engine<'a> {
             Vec<crate::domain::ReproductionLink>,
         > = std::collections::BTreeMap::new();
         for id in ready {
-            let task = self
-                .plan
-                .task(id)
-                .expect("scheduler returns ids from plan")
-                .clone();
-            let (mailbox, mut upstream) = self.mailbox_prefix(id)?;
-            upstream.extend(self.upstream_inputs(&task)?);
-            self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
-            let exec_id = self.begin_execution(id)?;
-            let cancel = crate::executor::CancelToken::new();
-            self.sync_cancellation(&cancel);
-            #[cfg(test)]
-            self.pause_before_registration();
-            registrations.push(self.cancels.register(self.run_id, id, cancel.clone()));
-            // 同串行：注册后再同步一次，覆盖“首读取消状态”与“注册”之间的窗口。
-            self.sync_cancellation(&cancel);
-            if cancel.is_cancelled() {
-                // 控制面已取消：任务已被置为 Cancelled，不能再生效 Running 迁移。
+            let Some(job) = self.prepare_job(id, &mut report)? else {
                 break;
-            }
-            cancels.insert(id, cancel);
-            self.transition_task(id, TaskState::Running, "派发", &mut report)?;
-            #[cfg(test)]
-            self.pause_after_registration();
-            report.started.push(id);
-            // 派发时分配执行代（M1）；代际在提交时与 Run 的当前代比较。
-            self.freeze_review_subject(&task)?;
-            links_by_task.insert(id, self.link_reproduction(&task)?);
-            jobs.push((id, task, upstream, exec_id, mailbox));
+            };
+            let id = job.task.id;
+            let Job {
+                task,
+                exec_id,
+                links,
+                mailbox,
+                upstream,
+                registration,
+                cancel,
+                diff_window,
+            } = job;
+            registrations.insert(id, registration);
+            cancels.insert(id, cancel.clone());
+            links_by_task.insert(id, links);
+            jobs.push(Job {
+                task,
+                exec_id,
+                links: Vec::new(),
+                mailbox,
+                upstream,
+                registration: crate::executor::CancelRegistration::no_op(),
+                cancel,
+                diff_window,
+            });
         }
 
         // 每个任务一个线程；用信号量限制同时在跑的数量。
@@ -854,7 +858,13 @@ impl<'a> Engine<'a> {
             std::collections::BTreeMap::new();
         let mut threads = Vec::new();
 
-        for (id, task, upstream, exec_id, mailbox) in jobs {
+        for job in jobs {
+            let id = job.task.id;
+            let task = job.task;
+            let upstream = job.upstream;
+            let exec_id = job.exec_id;
+            let mailbox = job.mailbox;
+            let job_cancel = job.cancel;
             executions.insert(id, exec_id);
             let tx = tx.clone();
             let permits = permits.clone();
@@ -874,7 +884,7 @@ impl<'a> Engine<'a> {
                 let body = body.clone();
                 let outputs = outputs.clone();
                 let timeout_secs = *timeout_secs;
-                let cancel = cancels[&id].clone();
+                let cancel = job_cancel.clone();
                 let title = task.title.clone();
                 let task_timeout_secs = task.timeout_secs;
                 let rerun = Self::rerun_check_ids(
@@ -961,7 +971,7 @@ impl<'a> Engine<'a> {
             let mailbox_session = self
                 .mailbox
                 .register(self.run_id, id, exec.supports_mailbox());
-            let cancel = cancels.get(&id).cloned().expect("registered above");
+            let cancel = job_cancel.clone();
             let task_timeout_secs = task.timeout_secs;
             let poller = if supports_cancel && !cancel.is_cancelled() {
                 self.spawn_cancellation_poller(cancel.clone())
@@ -1123,6 +1133,9 @@ impl<'a> Engine<'a> {
                 };
                 let task = self.plan.task(task_id).expect("task id from plan").clone();
                 pending.remove(&task_id);
+                let registration = registrations
+                    .remove(&task.id)
+                    .expect("registration retained until settle");
                 let cancel = cancels.remove(&task.id).expect("cancel registered");
                 let links = links_by_task.remove(&task.id).unwrap_or_default();
                 match self.settle(
@@ -1131,6 +1144,8 @@ impl<'a> Engine<'a> {
                         exec_id,
                         links,
                         mailbox,
+                        upstream: Vec::new(),
+                        registration,
                         cancel,
                         diff_window,
                     },
@@ -1263,6 +1278,49 @@ impl<'a> Engine<'a> {
 
     /// 处理一个任务的结果并落库。所有 Store 写入都在这里完成；
     /// 循环只根据返回值决定继续、返工或停止。
+    fn prepare_job(
+        &mut self,
+        id: TaskId,
+        report: &mut StepReport,
+    ) -> Result<Option<Job>, EngineError> {
+        let task = self
+            .plan
+            .task(id)
+            .expect("scheduler returns ids from plan")
+            .clone();
+        self.transition_task(id, TaskState::Ready, "依赖满足", report)?;
+        let exec_id = self.begin_execution(id)?;
+        let cancel = crate::executor::CancelToken::new();
+        self.sync_cancellation(&cancel);
+        #[cfg(test)]
+        self.pause_before_registration();
+        let registration = self.cancels.register(self.run_id, id, cancel.clone());
+        // 注册后再同步一次，覆盖“首读取消状态”与“注册”之间的窗口。
+        self.sync_cancellation(&cancel);
+        if cancel.is_cancelled() {
+            // 控制面已取消：任务已被置为 Cancelled，不能再生效 Running 迁移。
+            return Ok(None);
+        }
+        self.transition_task(id, TaskState::Running, "派发", report)?;
+        #[cfg(test)]
+        self.pause_after_registration();
+        report.started.push(id);
+        self.freeze_review_subject(&task)?;
+        let links = self.link_reproduction(&task)?;
+        let (mailbox, mut upstream) = self.mailbox_prefix(id)?;
+        upstream.extend(self.upstream_inputs(&task)?);
+        Ok(Some(Job {
+            task,
+            exec_id,
+            links,
+            mailbox,
+            upstream,
+            registration,
+            cancel,
+            diff_window: None,
+        }))
+    }
+
     fn settle(
         &mut self,
         job: Job,
@@ -1522,36 +1580,16 @@ impl<'a> Engine<'a> {
             if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
                 break;
             }
-            let task = self
-                .plan
-                .task(id)
-                .expect("scheduler returns ids from plan")
-                .clone();
-
-            self.transition_task(id, TaskState::Ready, "依赖满足", &mut report)?;
-            let exec_id = self.begin_execution(id)?;
-            let cancel = crate::executor::CancelToken::new();
-            self.sync_cancellation(&cancel);
-            #[cfg(test)]
-            self.pause_before_registration();
-            let _registration = self.cancels.register(self.run_id, id, cancel.clone());
-            // 控制面可能在“首次读取取消状态”与“注册 token”之间取消：注册后
-            // 再同步一次，保证这个窗口里的取消意图不会丢失。
-            self.sync_cancellation(&cancel);
-            if cancel.is_cancelled() {
-                // 控制面已取消：任务已被置为 Cancelled，不能再生效 Running 迁移。
+            let Some(mut job) = self.prepare_job(id, &mut report)? else {
                 break;
-            }
-            self.transition_task(id, TaskState::Running, "派发", &mut report)?;
-            #[cfg(test)]
-            self.pause_after_registration();
-            report.started.push(id);
-
-            // 派发时分配执行代（M1）：后续提交必须携带它。
-            self.freeze_review_subject(&task)?;
-            let reproduction_links = self.link_reproduction(&task)?;
-            let (mailbox, mut upstream) = self.mailbox_prefix(id)?;
-            upstream.extend(self.upstream_inputs(&task)?);
+            };
+            let task = job.task;
+            let exec_id = job.exec_id;
+            let reproduction_links = job.links;
+            let mailbox = job.mailbox;
+            let upstream = job.upstream;
+            let _registration = job.registration;
+            let cancel = job.cancel;
             // 取消轮询器覆盖整个可取消区间：执行 + 引擎检查。
             // 与 `registration` 一样保留到本次循环迭代结束。
             let _poller = self.spawn_cancellation_poller(cancel.clone());
@@ -1648,12 +1686,15 @@ impl<'a> Engine<'a> {
                         error.to_string()
                     }
                 });
+            job.registration = _registration;
             match self.settle(
                 Job {
                     task,
                     exec_id,
                     links: reproduction_links,
                     mailbox,
+                    upstream,
+                    registration: job.registration,
                     cancel,
                     diff_window,
                 },
