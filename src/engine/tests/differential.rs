@@ -781,27 +781,36 @@ fn parallel_step_after_cancelled_run_with_failed_upstream_emits_no_transitions()
     let mut store = Store::open_in_memory().unwrap();
     let run = RunId::new();
     store.create_run(run, &plan, RunState::Draft).unwrap();
-    let registry = crate::executor::CancelRegistry::default();
     let script = SharedScript::default();
     let factory = DifferentialFactory {
         script: script.clone(),
     };
-    let mut engine = Engine::new(&mut store, run)
-        .unwrap()
-        .with_cancel_registry(registry.clone());
+    let mut engine = Engine::new(&mut store, run).unwrap();
     engine.approve_plan().unwrap();
     engine
         .set_task_state_stub(plan.tasks[0].id, TaskState::Failed)
         .unwrap();
+    // 不经 cancel_run_atomic：它会把 Pending 任务一并改成 Cancelled，
+    // 掩盖“Run 已终态但 step_parallel 仍继续派发/跳过任务”的差异。
+    engine
+        .store_mut()
+        .transition_run_atomic(
+            run,
+            RunState::Cancelled,
+            "test",
+            "run.cancelled",
+            serde_json::json!({ "reason": "run terminal" }),
+            0,
+        )
+        .unwrap();
     let before = engine.store_mut().events(run).unwrap().len();
-    crate::control::cancel(engine.store_mut(), run, "test", &registry).unwrap();
     let report = engine
         .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
         .unwrap();
     assert_eq!(report.run_state, RunState::Cancelled);
     assert!(report.started.is_empty());
     assert!(report.skipped.is_empty());
-    assert_eq!(engine.store_mut().events(run).unwrap().len(), before + 2);
+    assert_eq!(engine.store_mut().events(run).unwrap().len(), before);
 }
 
 fn timeout_task(id: &str, timeout_secs: u64) -> TaskSpec {
