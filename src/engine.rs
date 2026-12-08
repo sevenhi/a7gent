@@ -186,6 +186,38 @@ pub struct Engine<'a> {
     cancels: CancelRegistry,
 }
 
+type ReadyWork = Vec<Job>;
+
+struct FinishedJob {
+    job: Job,
+    payload: TaskResult,
+    // 跨进程取消兜底：覆盖引擎检查，settle 返回前必须保持存活。
+    _check_poller: Option<std::sync::mpsc::Sender<()>>,
+}
+
+trait ExecutionBackend {
+    fn launch(
+        &mut self,
+        engine: &mut Engine<'_>,
+        work: ReadyWork,
+        _report: &mut StepReport,
+    ) -> Result<(), EngineError>;
+
+    fn next_finished(
+        &mut self,
+        engine: &mut Engine<'_>,
+    ) -> Result<Option<FinishedJob>, EngineError>;
+
+    fn cancel_pending(&mut self, rework: Option<TaskId>);
+
+    fn finish(self, engine: &mut Engine<'_>, report: StepReport)
+        -> Result<StepReport, EngineError>;
+
+    fn replays_events(&self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MailboxDelivery {
     pub delivered: bool,
@@ -202,6 +234,443 @@ pub struct StepReport {
     pub awaiting_human: Vec<TaskId>,
     pub run_state: RunState,
     pub events: Vec<EventEnvelope>,
+}
+
+struct ThreadBackend<'factory> {
+    factory: &'factory (dyn crate::executor::ExecutorFactory + Sync),
+    deadline: i64,
+    tx: Option<std::sync::mpsc::Sender<ThreadMessage>>,
+    rx: std::sync::mpsc::Receiver<ThreadMessage>,
+    permits: std::sync::Arc<std::sync::Mutex<usize>>,
+    registrations: std::collections::BTreeMap<TaskId, crate::executor::CancelRegistration>,
+    cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken>,
+    links_by_task: std::collections::BTreeMap<TaskId, Vec<crate::domain::ReproductionLink>>,
+    executions: std::collections::BTreeMap<TaskId, crate::domain::ExecutionId>,
+    threads: Vec<(TaskId, std::thread::JoinHandle<()>)>,
+    pending: std::collections::BTreeSet<TaskId>,
+    results: std::collections::BTreeMap<TaskId, ThreadPayload>,
+    rework_upstream: Option<TaskId>,
+    deadline_exceeded: bool,
+}
+
+type ThreadMessage = (
+    TaskId,
+    crate::domain::ExecutionId,
+    TaskResult,
+    Vec<crate::store::MailboxMessage>,
+    Option<DiffWindow>,
+);
+
+type ThreadPayload = ThreadMessage;
+
+impl<'factory> ThreadBackend<'factory> {
+    fn new(
+        factory: &'factory (dyn crate::executor::ExecutorFactory + Sync),
+        max_threads: usize,
+        deadline: i64,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self {
+            factory,
+            deadline,
+            tx: Some(tx),
+            rx,
+            permits: std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1))),
+            registrations: Default::default(),
+            cancels: Default::default(),
+            links_by_task: Default::default(),
+            executions: Default::default(),
+            threads: Vec::new(),
+            pending: Default::default(),
+            results: Default::default(),
+            rework_upstream: None,
+            deadline_exceeded: false,
+        }
+    }
+
+    fn spawn(&mut self, engine: &Engine<'_>, job: Job) -> Result<(), EngineError> {
+        let id = job.task.id;
+        let task = job.task;
+        let upstream = job.upstream;
+        let exec_id = job.exec_id;
+        let mailbox = job.mailbox;
+        let job_cancel = job.cancel;
+        let Some(tx) = self.tx.clone() else {
+            return Ok(());
+        };
+        let permits = self.permits.clone();
+        if let crate::plan::TaskKind::Script {
+            body,
+            timeout_secs,
+            outputs,
+        } = &task.kind
+        {
+            let Some(ws) = engine.workspace.clone() else {
+                return Err(EngineError::Store(format!(
+                    "任务「{}」是脚本节点，但未指定 workspace；\
+                     用 Engine::with_workspace() 明确脚本在哪执行",
+                    task.title
+                )));
+            };
+            let body = body.clone();
+            let outputs = outputs.clone();
+            let timeout_secs = *timeout_secs;
+            let cancel = job_cancel.clone();
+            let title = task.title.clone();
+            let task_timeout_secs = task.timeout_secs;
+            let rerun = Engine::rerun_check_ids(
+                &task,
+                self.links_by_task
+                    .get(&id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            );
+            let mut sink_events = Vec::new();
+            let poller = engine.spawn_cancellation_poller(cancel.clone());
+            let thread = std::thread::Builder::new()
+                .name(format!("a7-script-{id}"))
+                .spawn(move || {
+                    // 脚本与 Agent 共用同一并发上限：否则混合计划的并行度会超出 Plan.max_parallel。
+                    loop {
+                        {
+                            let mut available = permits
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if *available > 0 {
+                                *available -= 1;
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    if cancel.is_cancelled() {
+                        {
+                            let mut available = permits
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *available += 1;
+                        }
+                        let _ = tx.send((id, exec_id, Err("脚本已取消".into()), mailbox, None));
+                        return;
+                    }
+                    let deadline =
+                        crate::executor::spawn_deadline_watch(cancel.clone(), task_timeout_secs);
+                    let run = crate::runner::run_script_cancellable(
+                        &body,
+                        timeout_secs,
+                        &outputs,
+                        &ws,
+                        Some(&cancel),
+                    );
+                    deadline.disarm();
+                    drop(poller);
+                    sink_events.push((
+                        id,
+                        crate::runtime::ProcessEvent::new(
+                            0,
+                            crate::runtime::Activity::RunningCommand,
+                            format!(
+                                "脚本: {} · {}",
+                                title,
+                                if run.passed { "通过" } else { "失败" }
+                            ),
+                        ),
+                    ));
+                    let outcome = Engine::script_outcome(
+                        &task,
+                        id,
+                        &run,
+                        &outputs,
+                        &rerun,
+                        Engine::script_self_report(&run),
+                    );
+                    // 先释放槽位，再回传结果：与 Agent 线程一致。
+                    {
+                        let mut available = permits
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *available += 1;
+                    }
+                    let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox, None));
+                })
+                .map_err(|e| EngineError::Store(format!("无法创建脚本线程: {e}")))?;
+            self.threads.push((id, thread));
+            return Ok(());
+        }
+
+        let exec = self.factory.create();
+        let supports_cancel = exec.supports_cancel();
+        let diff_ws = engine
+            .workspace
+            .clone()
+            .filter(|_| Engine::wants_diff(&task));
+        let mailbox_session = engine
+            .mailbox
+            .register(engine.run_id, id, exec.supports_mailbox());
+        let cancel = job_cancel.clone();
+        let task_timeout_secs = task.timeout_secs;
+        let poller = if supports_cancel && !cancel.is_cancelled() {
+            engine.spawn_cancellation_poller(cancel.clone())
+        } else {
+            None
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("a7-task-{id}"))
+            .spawn(move || {
+                // 等待一个空闲槽位。
+                loop {
+                    {
+                        let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
+                        if *p > 0 {
+                            *p -= 1;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let mut exec = exec;
+                let mut buf = crate::runtime::CollectingSink::default();
+                let cancel_inner = cancel.clone();
+                let deadline =
+                    crate::executor::spawn_deadline_watch(cancel_inner.clone(), task_timeout_secs);
+                // 执行前记录工作区指纹：diff 门禁只认本次执行带来的变化。
+                // 必须在本任务线程内采集，不能留在整波收尾处——那会混入同波其他写任务的改动。
+                let diff_before = diff_ws
+                    .as_deref()
+                    .and_then(WorkspaceFingerprint::try_capture);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    exec.execute_full(
+                        &task,
+                        &upstream,
+                        &mut buf,
+                        &cancel_inner,
+                        mailbox_session.receiver(),
+                    )
+                }));
+                deadline.disarm();
+                // 看门狗触发的取消是超时：失败原因必须写明时限，写法与串行路径相同。
+                let timed_out = deadline.timed_out();
+                let payload = match result {
+                    Ok(Ok(outcome)) => Ok((outcome, buf.events)),
+                    Ok(Err(e)) if timed_out => {
+                        Err(format!("超过 {task_timeout_secs} 秒任务时限；{e}"))
+                    }
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("任务执行 panic".to_string()),
+                };
+                let diff_after = diff_ws
+                    .as_deref()
+                    .and_then(WorkspaceFingerprint::try_capture);
+                let diff_required = diff_ws.is_some();
+                let diff_window = if diff_required {
+                    match (diff_before, diff_after) {
+                        (Some(before), Some(after)) if before == after => {
+                            Some(DiffWindow::Unchanged)
+                        }
+                        _ => Some(DiffWindow::Fallback),
+                    }
+                } else {
+                    None
+                };
+                // 先释放槽位，再回传结果。
+                {
+                    let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
+                    *p += 1;
+                }
+                let _ = tx.send((id, exec_id, payload, mailbox, diff_window));
+                drop(poller);
+            })
+            .map_err(|e| EngineError::Store(format!("无法创建执行线程: {e}")))?;
+        self.threads.push((id, thread));
+        Ok(())
+    }
+
+    fn take_finished(
+        &mut self,
+        engine: &mut Engine<'_>,
+        task_id: TaskId,
+        exec_id: crate::domain::ExecutionId,
+        payload: TaskResult,
+        mailbox: Vec<crate::store::MailboxMessage>,
+        diff_window: Option<DiffWindow>,
+    ) -> Result<FinishedJob, EngineError> {
+        let task = engine
+            .plan
+            .task(task_id)
+            .expect("task id from plan")
+            .clone();
+        self.pending.remove(&task_id);
+        let registration = self
+            .registrations
+            .remove(&task_id)
+            .expect("registration retained until settle");
+        let cancel = self.cancels.remove(&task_id).expect("cancel registered");
+        // 跨进程取消兜底：覆盖引擎检查，settle 返回前必须保持存活；
+        // 串行路径已有 poller，不重复挂。
+        engine.sync_cancellation(&cancel);
+        let _check_poller = engine.spawn_cancellation_poller(cancel.clone());
+        let links = self.links_by_task.remove(&task_id).unwrap_or_default();
+        Ok(FinishedJob {
+            job: Job {
+                task,
+                exec_id,
+                links,
+                mailbox,
+                upstream: Vec::new(),
+                registration,
+                cancel,
+                diff_window,
+            },
+            payload,
+            _check_poller,
+        })
+    }
+}
+
+impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
+    fn launch(
+        &mut self,
+        engine: &mut Engine<'_>,
+        work: ReadyWork,
+        _report: &mut StepReport,
+    ) -> Result<(), EngineError> {
+        for job in work {
+            let id = job.task.id;
+            let Job {
+                task,
+                exec_id,
+                links,
+                mailbox,
+                upstream,
+                registration,
+                cancel,
+                diff_window,
+            } = job;
+            self.registrations.insert(id, registration);
+            self.cancels.insert(id, cancel.clone());
+            self.links_by_task.insert(id, links);
+            self.executions.insert(id, exec_id);
+            self.pending.insert(id);
+            self.spawn(
+                engine,
+                Job {
+                    task,
+                    exec_id,
+                    links: Vec::new(),
+                    mailbox,
+                    upstream,
+                    registration: crate::executor::CancelRegistration::no_op(),
+                    cancel,
+                    diff_window,
+                },
+            )?;
+        }
+        drop(self.tx.take());
+        Ok(())
+    }
+
+    fn next_finished(
+        &mut self,
+        engine: &mut Engine<'_>,
+    ) -> Result<Option<FinishedJob>, EngineError> {
+        loop {
+            let order = engine
+                .plan
+                .tasks
+                .iter()
+                .map(|task| task.id)
+                .filter(|id| self.pending.contains(id))
+                .collect::<Vec<_>>();
+            if let Some(&task_id) = order.first() {
+                if let Some((_, exec_id, payload, mailbox, diff_window)) =
+                    self.results.remove(&task_id)
+                {
+                    return Ok(Some(self.take_finished(
+                        engine,
+                        task_id,
+                        exec_id,
+                        payload,
+                        mailbox,
+                        diff_window,
+                    )?));
+                }
+            }
+            let next = match self.rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(value) => value,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if engine.store.run_state(engine.run_id)? == Some(RunState::Cancelled) {
+                        for token in self.cancels.values() {
+                            token.cancel();
+                        }
+                        return Ok(None);
+                    }
+                    if self.pending.is_empty() {
+                        return Ok(None);
+                    }
+                    if (engine.clock)() > self.deadline {
+                        self.deadline_exceeded = true;
+                        for token in self.cancels.values() {
+                            token.cancel();
+                        }
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            };
+            if engine.store.run_state(engine.run_id)? == Some(RunState::Cancelled) {
+                for token in self.cancels.values() {
+                    token.cancel();
+                }
+                return Ok(None);
+            }
+            self.results.insert(next.0, next);
+            if (engine.clock)() > self.deadline {
+                self.deadline_exceeded = true;
+                for token in self.cancels.values() {
+                    token.cancel();
+                }
+                return Ok(None);
+            }
+            continue;
+        }
+    }
+
+    fn cancel_pending(&mut self, rework: Option<TaskId>) {
+        self.rework_upstream = rework;
+        for (other, token) in &self.cancels {
+            if rework.is_some() {
+                if self.pending.contains(other) {
+                    token.cancel();
+                }
+            } else {
+                token.cancel();
+            }
+        }
+    }
+
+    fn finish(
+        self,
+        engine: &mut Engine<'_>,
+        report: StepReport,
+    ) -> Result<StepReport, EngineError> {
+        engine.end_wave(
+            self.pending,
+            self.results
+                .into_iter()
+                .map(|(id, (_, exec_id, payload, mailbox, diff_window))| {
+                    (id, (exec_id, payload, mailbox, diff_window))
+                })
+                .collect(),
+            self.executions,
+            self.links_by_task,
+            self.cancels,
+            self.threads,
+            self.rework_upstream,
+            self.deadline_exceeded,
+            report,
+        )
+    }
 }
 
 impl<'a> Engine<'a> {
@@ -744,421 +1213,61 @@ impl<'a> Engine<'a> {
         max_threads: usize,
     ) -> Result<StepReport, EngineError> {
         let deadline = (self.clock)().saturating_add(600_000);
-        self.step_parallel_until(factory, sink, max_threads, deadline)
+        self.step_parallel_with_deadline(factory, sink, max_threads, deadline)
     }
 
-    fn step_parallel_until(
+    fn step_parallel_with_deadline(
         &mut self,
         factory: &(dyn crate::executor::ExecutorFactory + Sync),
         sink: &mut dyn crate::runtime::ProcessSink,
         max_threads: usize,
         deadline: i64,
     ) -> Result<StepReport, EngineError> {
-        use std::sync::mpsc;
-
         let mut report = self.empty_report();
-        let Some(ready) = self.begin_wave(&mut report)? else {
-            return Ok(report);
+        let ready = match self.begin_wave(&mut report)? {
+            Some(ready) => ready,
+            None => return Ok(report),
         };
-
-        // 先把它们全部标记为 Ready/Running，再并行执行。
-        let mut jobs = Vec::new();
-        let mut registrations: std::collections::BTreeMap<
-            TaskId,
-            crate::executor::CancelRegistration,
-        > = std::collections::BTreeMap::new();
-        let mut cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken> =
-            std::collections::BTreeMap::new();
-        let mut links_by_task: std::collections::BTreeMap<
-            TaskId,
-            Vec<crate::domain::ReproductionLink>,
-        > = std::collections::BTreeMap::new();
+        let mut work = Vec::new();
         for id in ready {
             let Some(job) = self.prepare_job(id, &mut report)? else {
                 break;
             };
-            let id = job.task.id;
-            let Job {
-                task,
-                exec_id,
-                links,
-                mailbox,
-                upstream,
-                registration,
-                cancel,
-                diff_window,
-            } = job;
-            registrations.insert(id, registration);
-            cancels.insert(id, cancel.clone());
-            links_by_task.insert(id, links);
-            jobs.push(Job {
-                task,
-                exec_id,
-                links: Vec::new(),
-                mailbox,
-                upstream,
-                registration: crate::executor::CancelRegistration::no_op(),
-                cancel,
-                diff_window,
-            });
+            work.push(job);
         }
+        let backend = ThreadBackend::new(factory, max_threads, deadline);
+        self.step_wave(backend, work, sink, report)
+    }
 
-        // 每个任务一个线程；用信号量限制同时在跑的数量。
-        // 注意：不能"拿到许可就执行整个任务"，那样等于串行。
-        // 这里用 mpsc 收集结果，许可在 join 前释放。
-        let (tx, rx) = mpsc::channel::<(
-            TaskId,
-            crate::domain::ExecutionId,
-            Result<
-                (
-                    crate::executor::TaskOutcome,
-                    Vec<(TaskId, crate::runtime::ProcessEvent)>,
-                ),
-                String,
-            >,
-            Vec<crate::store::MailboxMessage>,
-            Option<DiffWindow>,
-        )>();
-        let permits = std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1)));
-        // 每个在跑的任务一个取消令牌：决定 rework 时可以立刻通知下游。
-        let mut executions: std::collections::BTreeMap<TaskId, crate::domain::ExecutionId> =
-            std::collections::BTreeMap::new();
-        let mut threads = Vec::new();
-
-        for job in jobs {
-            let id = job.task.id;
-            let task = job.task;
-            let upstream = job.upstream;
-            let exec_id = job.exec_id;
-            let mailbox = job.mailbox;
-            let job_cancel = job.cancel;
-            executions.insert(id, exec_id);
-            let tx = tx.clone();
-            let permits = permits.clone();
-            if let crate::plan::TaskKind::Script {
-                body,
-                timeout_secs,
-                outputs,
-            } = &task.kind
-            {
-                let Some(ws) = self.workspace.clone() else {
-                    return Err(EngineError::Store(format!(
-                        "任务「{}」是脚本节点，但未指定 workspace；\
-                         用 Engine::with_workspace() 明确脚本在哪执行",
-                        task.title
-                    )));
-                };
-                let body = body.clone();
-                let outputs = outputs.clone();
-                let timeout_secs = *timeout_secs;
-                let cancel = job_cancel.clone();
-                let title = task.title.clone();
-                let task_timeout_secs = task.timeout_secs;
-                let rerun = Self::rerun_check_ids(
-                    &task,
-                    links_by_task.get(&id).map(Vec::as_slice).unwrap_or(&[]),
-                );
-                let mut sink_events = Vec::new();
-                let poller = self.spawn_cancellation_poller(cancel.clone());
-                let thread = std::thread::Builder::new()
-                    .name(format!("a7-script-{id}"))
-                    .spawn(move || {
-                        // 脚本与 Agent 共用同一并发上限：否则混合计划的并行度会超出 Plan.max_parallel。
-                        loop {
-                            {
-                                let mut available = permits
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if *available > 0 {
-                                    *available -= 1;
-                                    break;
-                                }
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                        }
-                        if cancel.is_cancelled() {
-                            {
-                                let mut available = permits
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                *available += 1;
-                            }
-                            let _ = tx.send((id, exec_id, Err("脚本已取消".into()), mailbox, None));
-                            return;
-                        }
-                        let deadline = crate::executor::spawn_deadline_watch(
-                            cancel.clone(),
-                            task_timeout_secs,
-                        );
-                        let run = crate::runner::run_script_cancellable(
-                            &body,
-                            timeout_secs,
-                            &outputs,
-                            &ws,
-                            Some(&cancel),
-                        );
-                        deadline.disarm();
-                        drop(poller);
-                        sink_events.push((
-                            id,
-                            crate::runtime::ProcessEvent::new(
-                                0,
-                                crate::runtime::Activity::RunningCommand,
-                                format!(
-                                    "脚本: {} · {}",
-                                    title,
-                                    if run.passed { "通过" } else { "失败" }
-                                ),
-                            ),
-                        ));
-                        let outcome = Self::script_outcome(
-                            &task,
-                            id,
-                            &run,
-                            &outputs,
-                            &rerun,
-                            Self::script_self_report(&run),
-                        );
-                        // 先释放槽位，再回传结果：与 Agent 线程一致。
-                        {
-                            let mut available = permits
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            *available += 1;
-                        }
-                        let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox, None));
-                    })
-                    .map_err(|e| EngineError::Store(format!("无法创建脚本线程: {e}")))?;
-                threads.push((id, thread));
-                continue;
-            }
-            let exec = factory.create();
-            let supports_cancel = exec.supports_cancel();
-            let diff_ws = self.workspace.clone().filter(|_| Self::wants_diff(&task));
-            let mailbox_session = self
-                .mailbox
-                .register(self.run_id, id, exec.supports_mailbox());
-            let cancel = job_cancel.clone();
-            let task_timeout_secs = task.timeout_secs;
-            let poller = if supports_cancel && !cancel.is_cancelled() {
-                self.spawn_cancellation_poller(cancel.clone())
-            } else {
-                None
-            };
-            let thread = std::thread::Builder::new()
-                .name(format!("a7-task-{id}"))
-                .spawn(move || {
-                    // 等待一个空闲槽位。
-                    loop {
-                        {
-                            let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
-                            if *p > 0 {
-                                *p -= 1;
-                                break;
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    let mut exec = exec;
-                    let mut buf = crate::runtime::CollectingSink::default();
-                    let cancel_inner = cancel.clone();
-                    let deadline = crate::executor::spawn_deadline_watch(
-                        cancel_inner.clone(),
-                        task_timeout_secs,
-                    );
-                    // 执行前记录工作区指纹：diff 门禁只认本次执行带来的变化。
-                    // 必须在本任务线程内采集，不能留在整波收尾处——那会混入同波其他写任务的改动。
-                    let diff_before = diff_ws
-                        .as_deref()
-                        .and_then(WorkspaceFingerprint::try_capture);
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        exec.execute_full(
-                            &task,
-                            &upstream,
-                            &mut buf,
-                            &cancel_inner,
-                            mailbox_session.receiver(),
-                        )
-                    }));
-                    deadline.disarm();
-                    // 看门狗触发的取消是超时：失败原因必须写明时限，写法与串行路径相同。
-                    let timed_out = deadline.timed_out();
-                    let payload = match result {
-                        Ok(Ok(outcome)) => Ok((outcome, buf.events)),
-                        Ok(Err(e)) if timed_out => {
-                            Err(format!("超过 {task_timeout_secs} 秒任务时限；{e}"))
-                        }
-                        Ok(Err(e)) => Err(e.to_string()),
-                        Err(_) => Err("任务执行 panic".to_string()),
-                    };
-                    let diff_after = diff_ws
-                        .as_deref()
-                        .and_then(WorkspaceFingerprint::try_capture);
-                    let diff_required = diff_ws.is_some();
-                    let diff_window = if diff_required {
-                        match (diff_before, diff_after) {
-                            (Some(before), Some(after)) if before == after => {
-                                Some(DiffWindow::Unchanged)
-                            }
-                            _ => Some(DiffWindow::Fallback),
-                        }
-                    } else {
-                        None
-                    };
-                    // 先释放槽位，再回传结果。
-                    {
-                        let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
-                        *p += 1;
-                    }
-                    let _ = tx.send((id, exec_id, payload, mailbox, diff_window));
-                    drop(poller);
-                })
-                .map_err(|e| EngineError::Store(format!("无法创建执行线程: {e}")))?;
-            threads.push((id, thread));
-        }
-        drop(tx);
-
-        // 流式回收（M4）：**边收边处理**，而不是等所有线程结束。
-        //
-        // 为什么必须这样：rework 判定发生在结果处理时，
-        // 若等全部回收完再判定，"正在跑的下游"已经跑完，没有可取消的对象。
-        // 现在每收到一个结果就判定；若判定为返工，立刻通知仍在跑的任务取消。
-        // 只跟踪**本轮派发**的任务：上一轮完成的任务不会出现在 results 里，
-        // 若把它们放进 pending，按计划顺序推进时会永远卡在它们身上。
-        let mut pending: std::collections::BTreeSet<TaskId> =
-            report.started.iter().copied().collect();
-        let mut results: std::collections::BTreeMap<TaskId, _> = std::collections::BTreeMap::new();
-        let mut rework_upstream: Option<TaskId> = None;
-        let mut deadline_exceeded = false;
-
-        // 用非阻塞轮询，而不是 `for .. in rx`：
-        // `for` 会在所有发送端 drop 前一直等，而慢任务持有着 tx，
-        // 于是"取消后立即返回"仍然要等慢任务结束。
-        // 轮询允许我们在决定返工、发出取消后**立刻退出**。
-        'stream: loop {
-            let next = match rx.recv_timeout(std::time::Duration::from_millis(20)) {
-                Ok(v) => v,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
-                        for token in cancels.values() {
-                            token.cancel();
-                        }
-                        break 'stream;
-                    }
-                    // 已经决定返工：不必等剩余任务。
-                    if rework_upstream.is_some() {
-                        break 'stream;
-                    }
-                    if pending.is_empty() {
-                        break 'stream;
-                    }
-                    if (self.clock)() > deadline {
-                        deadline_exceeded = true;
-                        break 'stream;
-                    }
-                    continue;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'stream,
-            };
-            let (id, exec_id, payload, mailbox, diff_window) = next;
-            if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
-                for token in cancels.values() {
-                    token.cancel();
-                }
-                break 'stream;
-            }
-            // 若已经决定返工，剩余结果一律丢弃（由栅栏兜底），
-            // 且不再等待剩余任务——否则又退化成"等全部跑完"。
-            if rework_upstream.is_some() {
-                let _ = id;
-                break 'stream;
-            }
-            results.insert(id, (exec_id, payload, mailbox, diff_window));
-            if (self.clock)() > deadline {
-                deadline_exceeded = true;
-                break 'stream;
-            }
-
-            // 按**计划顺序**处理已到齐的任务。
-            //
-            // 关键：不能"谁先回谁先处理"——那会让事件顺序依赖线程调度，
-            // 同一输入两次运行得到不同时间线（实测 flaky）。
-            // 因此只在"计划中排在它前面、且尚未处理的任务都已处理"时才推进，
-            // 这样既保持流式（不等全部），又保证顺序确定。
-            let order: Vec<TaskId> = self
-                .plan
-                .tasks
-                .iter()
-                .map(|t| t.id)
-                .filter(|id| pending.contains(id))
-                .collect();
-            while let Some(task_id) = order.iter().copied().find(|id| pending.contains(id)) {
-                // 前面还有未处理的任务？且它已经到齐？按顺序必须先处理前面的。
-                let Some((exec_id, payload, mailbox, diff_window)) = results.remove(&task_id)
-                else {
+    fn step_wave<B: ExecutionBackend>(
+        &mut self,
+        mut backend: B,
+        work: ReadyWork,
+        sink: &mut dyn crate::runtime::ProcessSink,
+        mut report: StepReport,
+    ) -> Result<StepReport, EngineError> {
+        backend.launch(self, work, &mut report)?;
+        let replay_to_sink = backend.replays_events();
+        while let Some(finished) = backend.next_finished(self)? {
+            match self.settle(
+                finished.job,
+                finished.payload,
+                replay_to_sink,
+                sink,
+                &mut report,
+            )? {
+                Settled::Committed | Settled::Dropped => {}
+                Settled::Rework(upstream) => {
+                    backend.cancel_pending(Some(upstream));
                     break;
-                };
-                let task = self.plan.task(task_id).expect("task id from plan").clone();
-                pending.remove(&task_id);
-                let registration = registrations
-                    .remove(&task.id)
-                    .expect("registration retained until settle");
-                let cancel = cancels.remove(&task.id).expect("cancel registered");
-                // 跨进程取消兜底：并行路径在跑引擎检查前同步一次取消状态并挂
-                // poller，让外部控制面直接写 DB 的取消能打断检查进程；同进程取消
-                // 由 registry 直接通知。串行路径已有 poller 且一直活到 settle
-                // 结束，不要在这里重复。
-                self.sync_cancellation(&cancel);
-                let _check_poller = self.spawn_cancellation_poller(cancel.clone());
-                let links = links_by_task.remove(&task.id).unwrap_or_default();
-                match self.settle(
-                    Job {
-                        task,
-                        exec_id,
-                        links,
-                        mailbox,
-                        upstream: Vec::new(),
-                        registration,
-                        cancel,
-                        diff_window,
-                    },
-                    payload,
-                    true,
-                    sink,
-                    &mut report,
-                )? {
-                    Settled::Committed | Settled::Dropped => {}
-                    Settled::Rework(upstream) => {
-                        rework_upstream = Some(upstream);
-                        for (other, token) in &cancels {
-                            if pending.contains(other) {
-                                token.cancel();
-                            }
-                        }
-                        break 'stream;
-                    }
-                    Settled::Aborted => {
-                        for token in cancels.values() {
-                            token.cancel();
-                        }
-                        break 'stream;
-                    }
+                }
+                Settled::Aborted => {
+                    backend.cancel_pending(None);
+                    break;
                 }
             }
         }
-
-        // 事件回放给 sink，顺序与落盘一致。
-        self.end_wave(
-            pending,
-            results,
-            executions,
-            links_by_task,
-            cancels,
-            threads,
-            rework_upstream,
-            deadline_exceeded,
-            report,
-        )
+        backend.finish(self, report)
     }
 
     fn begin_wave(&mut self, report: &mut StepReport) -> Result<Option<Vec<TaskId>>, EngineError> {

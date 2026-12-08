@@ -217,7 +217,7 @@ fn parallel_deadline_fails_unfinished_tasks() {
         });
         engine.approve_plan().unwrap();
         engine
-            .step_parallel_until(
+            .step_parallel_with_deadline(
                 &BlockingFactory { release },
                 &mut crate::runtime::NoopSink,
                 1,
@@ -329,7 +329,7 @@ fn parallel_deadline_cancels_and_joins_workers() {
         });
         engine.approve_plan().unwrap();
         engine
-            .step_parallel_until(
+            .step_parallel_with_deadline(
                 &BlockingFactory {
                     release,
                     cancelled: cancelled.clone(),
@@ -409,7 +409,7 @@ fn parallel_deadline_abandons_uncooperative_default_execute_full() {
     engine.approve_plan().unwrap();
     let started = Instant::now();
     let report = engine
-        .step_parallel_until(&NeverFactory, &mut crate::runtime::NoopSink, 1, 600_000)
+        .step_parallel_with_deadline(&NeverFactory, &mut crate::runtime::NoopSink, 1, 600_000)
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(5), "不得永久 join");
     assert_eq!(report.run_state, RunState::Failed);
@@ -473,7 +473,7 @@ fn parallel_deadline_reaps_real_process_tree() {
             now
         });
         engine.approve_plan().unwrap();
-        let report = engine.step_parallel_until(
+        let report = engine.step_parallel_with_deadline(
             &ProcessFactory(
                 worker_dir.path().to_path_buf(),
                 helper.display().to_string(),
