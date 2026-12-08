@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>a7gent M12' 单一执行循环收敛 · 执行流程 · 2026-12-07</title>
+<style>
+:root{--bg:#f3f5fa;--paper:#fff;--ink:#17243b;--muted:#58657a;--line:#dbe2ee;--blue:#2456a6;--red:#a72a34;--amber:#875515;--green:#246447}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.8 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1180px;margin:28px auto;padding:42px 48px;background:var(--paper);border:1px solid var(--line);border-radius:14px}h1{font-size:31px;line-height:1.4;margin:10px 0 14px}h2{margin:42px 0 14px;padding-top:12px;border-top:2px solid var(--line);font-size:24px}h3{margin:26px 0 10px;font-size:19px}h4{margin:18px 0 8px}p{margin:10px 0}a{color:var(--blue)}code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}code{font-size:.9em;background:#eef2f8;padding:2px 5px;border-radius:4px;overflow-wrap:anywhere}pre{padding:18px;background:#13223a;color:#e6eefb;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}th,td{text-align:left;vertical-align:top;border:1px solid var(--line);padding:10px 12px}th{background:#eaf0fa}tr:nth-child(even) td{background:#fafbfd}.muted{color:var(--muted);font-size:14px}.lead{padding:20px 24px;background:#edf3ff;border-left:5px solid var(--blue);border-radius:6px}.warning{padding:14px 20px;background:#fff3e5;border-left:4px solid #bc7a22}.good{padding:14px 20px;background:#edf7f1;border-left:4px solid var(--green)}.stop{padding:14px 20px;background:#fff0f1;border-left:4px solid var(--red)}.tag{display:inline-block;font-size:12px;font-weight:700;border-radius:4px;padding:1px 7px;margin-right:5px;background:#e7eefb;color:var(--blue)}.keep{background:#fff0d6;color:var(--amber)}.align{background:#ffeaed;color:var(--red)}nav{padding:18px 24px;background:#f5f7fb;border-radius:8px}nav ol{columns:2;margin:0;padding-left:22px}li{margin:4px 0}.slice{border:1px solid var(--line);border-radius:8px;margin:18px 0;padding:4px 20px 16px}.slice h3{margin-top:16px}.refs{font-size:13px;color:var(--muted)}footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}@media(max-width:760px){main{margin:0;padding:22px 18px;border:0;border-radius:0}nav ol{columns:1}h1{font-size:25px}table{font-size:13px}th,td{padding:7px}}@media print{body{background:white}main{max-width:none;margin:0;padding:0;border:0}nav{display:none}.slice{break-inside:avoid}a{color:inherit}pre{background:#eee;color:#111}h2{break-after:avoid}}
+</style>
+</head>
+<body><main>
+<div class="muted">开发阶段文档 · 执行流程 · 2026-12-07 · 编写时未修改任何代码</div>
+<h1>a7gent：M12' 单一执行循环收敛<br>执行流程</h1>
+<p class="muted">上位方案：<a href="a7gent-plan-2026-12-07.html">当前代码深度评审与下一阶段整体方案</a> 第 6.1 节。本文把该里程碑拆成可以逐片验收、逐片提交的步骤，供 coder 照着执行。本文只引用函数名，不写行号；基线是 S0.5 收尾补丁提交之后的代码。</p>
+
+<div class="lead"><strong>一句话：先立尺子，再动刀。</strong><p>顺序是 <strong>测试外移 → 差分测试 → 基线对齐 → 提取 reducer → 合并驱动循环 → 去重 → 收尾</strong>。前三个切片不改生产逻辑（或只做带用例的小修补），目的是让后面每一步重构都有“行为没变”的证据。全程不引入租约强制、不改所有权语义。</p></div>
+
+<nav aria-label="目录"><ol>
+<li><a href="#scope">目的与范围</a></li>
+<li><a href="#baseline">前置条件与基线核对</a></li>
+<li><a href="#design">设计决策与目标结构</a></li>
+<li><a href="#ledger">语义对照表</a></li>
+<li><a href="#slices">逐切片执行流程</a></li>
+<li><a href="#stop">停止规则</a></li>
+<li><a href="#dispatch">派发与评审建议</a></li>
+<li><a href="#record">执行记录</a></li>
+<li><a href="#verify">验证命令汇总</a></li>
+</ol></nav>
+
+<section id="scope"><h2>1. 目的与范围</h2>
+<p><code>src/engine.rs</code> 里有两条驱动路径：串行的 <code>step_with_sink</code> 和并行的 <code>step_parallel_until</code>。“派发 → 收证据 → 引擎检查 → 合并证据 → 采集 diff → 落事件 → 门禁 → 提交 / 返工 / 重试”这段逻辑各写了一遍，合计约 360 行。S0 批里的 #7、#8、#9 三个缺陷都是“一条路径修了、另一条没修”造成的。</p>
+<table><thead><tr><th>本文要达成</th><th>明确不做</th></tr></thead><tbody>
+<tr><td>派发准备与结果处理各只剩一份实现；两条入口共用一条循环骨架</td><td>不引入租约强制，不改所有权语义（留给 M13'）</td></tr>
+<tr><td><code>engine.rs</code> 的内嵌测试移到独立文件，生产代码行数不增加</td><td>不删除并行路径的波次级 600 秒截止（见决策 D2）</td></tr>
+<tr><td><code>commit_task</code> 三个函数与 Run 状态收敛逻辑去重</td><td>不新增功能，不改 CLI 参数与对外 API</td></tr>
+<tr><td>差分测试覆盖三个内置模板与返工、取消、检查期间取消</td><td>不改任何现有测试的断言（见决策 D5）</td></tr>
+</tbody></table>
+<p class="muted">说明：原方案第 6.1 节里的“diff 改为每个任务执行返回后立即采集”不再列入本流程，S0.5 已经让并行路径在线程内采集 diff 的前后指纹。</p>
+</section>
+
+<section id="baseline"><h2>2. 前置条件与基线核对</h2>
+<p>开始切片 0 之前先确认下面三件事。任何一件不成立就停下报告，不要自行处理。</p>
+<table><thead><tr><th>检查</th><th>命令</th><th>要求</th></tr></thead><tbody>
+<tr><td>工作区干净</td><td><code>git status --short</code></td><td>没有输出。S0.5 的改动必须已经提交并过了评审</td></tr>
+<tr><td>基线包含 S0.5</td><td><code>git log --oneline -8</code>；<code>grep -n "task-timeout" src/main.rs</code></td><td>提交历史里有 S0.5 收尾补丁的提交；<code>--task-timeout</code> 已存在</td></tr>
+<tr><td>全量测试通过</td><td><code>cargo test</code></td><td>全部通过，没有失败的用例</td></tr>
+</tbody></table>
+<p>三件事都成立后，从当前提交切出分支 <code>refactor/m12-single-loop</code>，并记录四个数字（填进<a href="#record">执行记录</a>表）：</p>
+<pre># 1. 基线提交
+git rev-parse HEAD
+
+# 2. 生产代码行数 P0：engine.rs 里第一个列首 #[cfg(test)] 之前的行数
+awk '/^\#\[cfg\(test\)\]$/{print NR-1; exit}' src/engine.rs
+
+# 3. 各测试二进制的用例数
+cargo test 2>&1 | grep 'test result'
+
+# 4. 内嵌测试模块数
+grep -c '^mod .* {$' src/engine.rs   # 只统计 #[cfg(test)] 之后的模块</pre>
+<p class="muted">编写本文时（S0.5 尚未提交）的参考值：P0 约为 2700 行，<code>engine.rs</code> 内嵌 13 个测试模块、91 项用例。S0.5 提交后以实测为准。</p>
+</section>
+
+<section id="design"><h2>3. 设计决策与目标结构</h2>
+<h3>3.1 五条决策</h3>
+<table><thead><tr><th style="width:52px">编号</th><th>决策</th><th>理由</th></tr></thead><tbody>
+<tr><td><strong>D1</strong></td><td><strong>一条循环骨架、一个 reducer、两个执行后端。</strong><code>step_parallel</code> 与 <code>step_with_sink</code> 都调用同一个 <code>step_wave</code>；派发准备（<code>prepare_job</code>）和结果处理（<code>settle</code>）各只有一份实现。“怎么跑”抽成私有后端：串行走内联后端，直接调用 <code>&amp; dyn Executor</code>；并行走线程后端，把现有的线程、通道、并发许可代码搬进去。</td><td>另一种做法是让串行直接走并发度为 1 的线程路径，但那要求执行器带 <code>Send</code> 约束，会牵动 <code>src/engine.rs</code> 与 <code>tests/acceptance.rs</code> 里约 60 处串行调用点，还会改变 panic 的传播方式（有现有用例依赖它，见对照表 S7）。这些都不属于等价重构。</td></tr>
+<tr><td><strong>D2</strong></td><td><strong>波次级 600 秒截止保留。</strong>它只存在于线程后端，作为不响应取消的执行器的兜底。</td><td><code>streaming_tests</code> 里有 3 个 <code>parallel_deadline_*</code> 用例把“并行执行超过 600 秒，未返回结果”写进了断言，删掉它就得改现有断言。这一点与原方案第 6.1 节“去掉波次级 600 秒特例”的说法不同：是否去掉，留到 M13' 统一超时语义时再决定。</td></tr>
+<tr><td><strong>D3</strong></td><td><strong>并行路径的每任务超时作为前置补丁，放在重构之前，单独提交。</strong></td><td>它会改变行为，不属于等价重构；但差分测试要求两条路径的超时语义一致，所以必须先于切片 4 落地。</td></tr>
+<tr><td><strong>D4</strong></td><td><strong>差分测试写成 crate 内的子测试模块</strong>，用 <code>#[cfg(test)] #[path = "engine/tests/…"] mod …</code> 挂在 <code>engine</code> 下。</td><td>“检查期间取消”等场景要用 <code>DispatchBarrier</code> 这类私有钩子，<code>tests/</code> 目录下的集成测试拿不到。</td></tr>
+<tr><td><strong>D5</strong></td><td><strong>现有测试的断言一律不改。</strong>只允许两类改动：调用点的机械改写（例如删掉一个函数后，把测试里对它的调用改成指向合并后的函数）；把内嵌测试原样搬到新文件。</td><td>“现有测试不改断言全部通过”是本里程碑的退出标准，也是判断“行为没变”的依据。</td></tr>
+</tbody></table>
+
+<h3>3.2 目标结构</h3>
+<p>合并后 <code>Engine</code> 的推进部分由下面几块组成，每块只做一件事：</p>
+<table><thead><tr><th>函数</th><th>职责</th><th>来源</th></tr></thead><tbody>
+<tr><td><code>begin_wave</code></td><td>检查 Run 状态（未批准、暂停中、已终态），跳过上游失败的任务，计算本波就绪任务。不需要推进时返回 <code>None</code>。</td><td>两条路径开头的重复代码</td></tr>
+<tr><td><code>prepare_job</code></td><td>把一个就绪任务变成可执行的任务：迁到 Ready、分配执行代、建取消令牌并注册、迁到 Running、冻结评审对象、建立复现链接、准备信箱前缀与上游产物。Run 已取消时不派发。</td><td>两条路径各有一份</td></tr>
+<tr><td><code>settle</code></td><td>处理一个任务的执行结果，这是全流程唯一的 reducer：登记信箱投递 → 执行出错则提交失败并安排重试 → 引擎检查 → 合并证据 → 采集 diff → 落过程事件 → 求值门禁 → 提交成功 / 等待人工 / 失败并重试 / 返工。</td><td>两条路径各有一份，约 150 行</td></tr>
+<tr><td><code>end_wave</code></td><td>本波收尾：返工时把在途兄弟任务放回队列；波次截止时把未返回的任务判为失败；记录 <code>worker.abandoned</code>。</td><td>并行路径 <code>'stream</code> 循环之后的代码</td></tr>
+<tr><td><code>step_wave</code></td><td>驱动循环，串行与并行共用。</td><td>新增</td></tr>
+<tr><td>内联后端 / 线程后端</td><td>只负责“怎么跑”，不接触 <code>Store</code>。所有落库都发生在主线程的 <code>settle</code> 里。</td><td>串行路径的执行段 / 并行路径的线程段</td></tr>
+</tbody></table>
+
+<h3>3.3 驱动循环</h3>
+<pre>fn step_wave(&amp;mut self, runner: &amp;mut dyn WaveRunner, sink: &amp;mut dyn ProcessSink) -&gt; Result&lt;StepReport&gt; {
+    let mut report = self.empty_report();
+
+    // ① 波次开头
+    let Some(ready) = self.begin_wave(&amp;mut report)? else {
+        return self.finish_step(report);
+    };
+
+    // ② 启动。内联后端只记下队列；线程后端逐个 prepare_job 并起线程。
+    let mut inflight = runner.launch(ready, self.launch_context())?;
+
+    // ③ 按计划顺序处理结果
+    let mut stopped = Stopped::None;
+    while stopped == Stopped::None {
+        let Some(finished) = inflight.next_finished(self)? else { break };
+        match self.settle(finished, sink, &amp;mut report)? {
+            Settled::Committed | Settled::Dropped =&gt; {}
+            Settled::Rework(upstream)  =&gt; stopped = Stopped::Rework(upstream),
+            Settled::Aborted          =&gt; stopped = Stopped::Aborted,   // Run 已取消
+        }
+    }
+    if stopped != Stopped::None {
+        inflight.cancel_pending();
+    }
+
+    // ④ 收尾
+    let abandoned = inflight.reap();
+    self.end_wave(&amp;inflight, &amp;abandoned, stopped, &amp;mut report)?;
+    self.finish_step(report)
+}</pre>
+<p>两个后端的差别只在 <code>next_finished</code> 的实现：</p>
+<ul>
+<li><strong>内联后端</strong>：取出计划顺序里的下一个任务，<strong>此时才</strong>调用 <code>prepare_job</code> 并立即执行，返回结果。循环因为返工而提前结束时，排在后面的任务没有做过派发准备，状态仍是 Pending。这与串行路径现在的行为完全一致（S0 #7 的要求），所以派发准备不能提前到 <code>launch</code> 里做。</li>
+<li><strong>线程后端</strong>：<code>launch</code> 时对全部任务做派发准备并起线程；<code>next_finished</code> 沿用现在的流式回收：按计划顺序处理已到齐的结果、每 20 毫秒轮询一次 Run 是否被取消、波次截止时取消全部在途任务并返回 <code>None</code>。</li>
+</ul>
+<div class="warning"><strong>过程事件的送达方式不同，这是允许的差异。</strong>内联后端在执行期间把事件实时送给 sink；线程后端先缓冲，等 <code>settle</code> 处理这个任务时再回放给 sink。两条路径都是在这个任务的 <code>settle</code> 里把过程事件落库，所以落库的顺序与内容一致。实现上给 <code>settle</code> 加一个 <code>replay_to_sink</code> 参数即可，不要试图统一送达方式。</div>
+
+<h3>3.4 关键类型（建议形态，可按实际情况调整命名）</h3>
+<pre>/// 一个已做好派发准备、等待执行的任务。
+struct Job {
+    task: TaskSpec,
+    exec_id: ExecutionId,
+    links: Vec&lt;ReproductionLink&gt;,
+    mailbox: Vec&lt;MailboxMessage&gt;,
+    cancel: CancelToken,
+}
+
+/// 线程后端在任务线程内采集的 diff 前后指纹；内联后端在执行前后各采一次。
+type DiffWindow = Option&lt;(WorkspaceFingerprint, Option&lt;WorkspaceFingerprint&gt;)&gt;;
+
+type TaskResult = Result&lt;(TaskOutcome, Vec&lt;(TaskId, ProcessEvent)&gt;), String&gt;;
+
+enum Settled {
+    Committed,          // 已提交：成功、等待人工、失败、失败并安排重试
+    Dropped,            // 结果被栅栏丢弃或落在终态上，未提交
+    Rework(TaskId),     // 触发返工，参数是上游任务；本波立即停止处理
+    Aborted,            // Run 在检查期间或执行后被取消；本波立即停止处理
+}
+
+fn settle(&amp;mut self, job: Job, result: TaskResult, replay_to_sink: bool,
+          sink: &amp;mut dyn ProcessSink, report: &amp;mut StepReport) -&gt; Result&lt;Settled&gt;</pre>
+<p>把现有两条路径的处理代码并进 <code>settle</code> 时，逐项核对下面这些现有行为，不要在合并时“顺手改进”：</p>
+<ul>
+<li>执行出错：先提交 Failed；提交被接受后才调用 <code>attempt_or_fail</code>，并把 <code>(任务, 原因)</code> 记入 <code>report.failed</code>。提交被丢弃则什么都不做。</li>
+<li>引擎检查期间 Run 被取消：被杀掉的检查已经记为失败，但不再合并证据、不再判门禁，直接返回 <code>Aborted</code>。串行路径现在用 <code>continue</code> 跳到下一个任务，下一个任务开头就会因为取消而 <code>break</code>，所以两者等价。</li>
+<li>Script 节点的证据按 <code>Engine</code> 来源合并，Agent 节点按 <code>Agent</code> 来源合并；Core 采集的 diff 工件总是按 <code>Engine</code> 来源合并。</li>
+<li>只有人工门禁未通过时，任务进入 <code>AwaitingInput</code>，Run 置为 <code>Blocked</code>，<strong>继续</strong>处理本波后面的任务。</li>
+<li>带 <code>reject_to</code> 的任务门禁失败：提交 Failed，调用 <code>rework_from</code>，写 <code>rework.triggered</code> 或 <code>rework.budget_exhausted</code> 事件，把 <code>(任务, 原因)</code> 记入 <code>report.failed</code>，返回 <code>Rework</code>。并行路径在收到 <code>Rework</code> 后取消在途的兄弟任务，这是后端的事，不写进 <code>settle</code>。</li>
+<li>证据只在提交事务内合并，不预先写入。</li>
+</ul>
+</section>
+
+<section id="ledger"><h2>4. 语义对照表</h2>
+<p>差分测试要把串行与并行的结果比出来，就必须先说清楚哪些差异是“允许的”。下表是通读两条路径后列出的初始内容。切片 2 跑出差分时，每一条不一致都要能对应到表里的一行：对应到“允许差异”的，成为差分测试的排除规则；对应到“对齐”的，在切片 3 修掉；都对应不上的，按<a href="#stop">停止规则</a>处理并补一行。</p>
+<table><thead><tr><th style="width:46px">编号</th><th>项目</th><th>串行 <code>step_with_sink</code></th><th>并行 <code>step_parallel_until</code></th><th>裁决</th></tr></thead><tbody>
+<tr><td>S1</td><td>Run 已是终态时再推进</td><td>直接返回，不读任务状态</td><td>没有这个判断，照常计算跳过与就绪</td><td><span class="tag align">对齐</span>切片 3a：并行路径补上判断</td></tr>
+<tr><td>S2</td><td>每任务超时</td><td><code>spawn_deadline_watch</code>，失败原因写作“超过 N 秒任务时限；…”</td><td>没有</td><td><span class="tag align">对齐</span>切片 3b：Agent 线程内加看门狗，原因写法相同</td></tr>
+<tr><td>S3</td><td>波次级截止</td><td>没有</td><td>600 秒，失败原因“并行执行超过 600 秒，未返回结果”</td><td><span class="tag keep">允许差异</span>按 D2 保留；差分场景不触发它</td></tr>
+<tr><td>S4</td><td>Script 节点的自述文本</td><td>“脚本执行完成（exit=…，缺失产出 N 项）”</td><td>“脚本执行完成（exit=…）”</td><td><span class="tag align">对齐</span>切片 3c：统一成串行写法</td></tr>
+<tr><td>S5</td><td>Script 线程取得许可时已被取消</td><td>不适用</td><td>不再执行，报“脚本已取消”</td><td><span class="tag keep">允许差异</span>只在线程后端出现，差分场景不触发它</td></tr>
+<tr><td>S6</td><td>过程事件送达 sink</td><td>执行期间实时送达</td><td>缓冲后回放</td><td><span class="tag keep">允许差异</span>落库一致即等价；差分比较的是落库事件</td></tr>
+<tr><td>S7</td><td>执行器 panic</td><td>向上传播。<code>tests/acceptance.rs</code> 的 <code>stale_running_is_recovered_as_failed</code> 依赖这一点</td><td><code>catch_unwind</code>，记为“任务执行 panic”</td><td><span class="tag keep">允许差异</span>内联后端不捕获 panic</td></tr>
+<tr><td>S8</td><td>未退出的 worker</td><td>不适用</td><td>两秒有界回收，写 <code>worker.abandoned</code></td><td><span class="tag keep">允许差异</span>差分比较排除 <code>worker.abandoned</code></td></tr>
+<tr><td>S9</td><td>返工时同波的兄弟任务</td><td>还没执行的兄弟不再执行，保持 Pending</td><td>在途的兄弟被取消并放回 Pending，下一轮重新派发</td><td><span class="tag keep">允许差异</span>任务终态一致；兄弟任务多出一组“放回队列”的迁移事件，差分比较时排除</td></tr>
+<tr><td>S10</td><td>返工事件</td><td><code>rework.triggered</code> 或 <code>rework.budget_exhausted</code></td><td>同上，另外在波次末尾多写一条 <code>rework.requested</code></td><td><span class="tag align">对齐</span>切片 3d：删除 <code>rework.requested</code>，仓库里没有任何测试或页面读它</td></tr>
+<tr><td>S11</td><td>Run 取消后的未完成任务</td><td>不提交 Failed</td><td>不提交 Failed</td><td>一致</td></tr>
+<tr><td>S12</td><td>“只有人工门禁未通过”的判定</td><td>失败项只有一个，且其一是人工门禁</td><td>失败项只有一个，且它是人工门禁</td><td>等价</td></tr>
+<tr><td>S13</td><td>读取 Run 取消状态的时机</td><td>每个任务执行后、检查后各读一次</td><td>每 20 毫秒轮询，处理每个结果前再读一次</td><td><span class="tag keep">允许差异</span>属于时序</td></tr>
+<tr><td>S14</td><td>执行器实例</td><td>整个 Run 复用同一个</td><td>每个任务 <code>factory.create()</code> 一个</td><td><span class="tag keep">允许差异</span>由后端决定，真实执行器没有跨任务的状态</td></tr>
+<tr><td>S15</td><td>执行顺序</td><td>严格按计划顺序</td><td>受并发许可竞争影响；结果始终按计划顺序处理</td><td><span class="tag keep">允许差异</span>差分比较“每次执行看到了哪些上游产物”，不比较先后</td></tr>
+<tr><td>S16</td><td>Script 任务带 diff 门禁</td><td>同样采集执行前后指纹，可产出 diff 工件</td><td>diff 窗口恒为空，门禁必然失败</td><td><span class="tag align">对齐</span>切片 4/5 共用 settle 后自然统一。三个内置模板都只在 Agent 任务上挂 diff 门禁，差分场景触发不了，也不必为此加用例</td></tr>
+</tbody></table>
+<p class="muted">切片 3 做完后，这张表里“对齐”的四行应当全部消除；剩下的“允许差异”原样抄进差分测试的排除规则，并在代码注释里注明对应的编号。</p>
+</section>
+
+<section id="slices"><h2>5. 逐切片执行流程</h2>
+<p>每个切片（切片 3、4、6 按子项）结束时都要满足：格式检查、clippy、全量测试通过，差分测试通过，单独一个提交，可以单独 <code>git revert</code>。不要推送。</p>
+
+<div class="slice"><h3>切片 0 · 冻结基线</h3>
+<p><strong>目标：</strong>固定对照点，后面的每一片都与它比较。</p>
+<ol>
+<li>按第 2 节做完三项检查。</li>
+<li><code>git switch -c refactor/m12-single-loop</code>。</li>
+<li>记录基线提交、P0、各二进制用例数、内嵌模块数，填进执行记录表。</li>
+</ol>
+<p><strong>验收：</strong>分支已切出；四个数字已经填进<a href="#record">执行记录</a>表。本切片不改代码，不需要提交。</p></div>
+
+<div class="slice"><h3>切片 1 · 测试外移</h3>
+<p><strong>目标：</strong>把 <code>engine.rs</code> 里的测试模块原样搬到独立文件。放在最前面，是因为之后每一片的 diff 里，评审者都不必再翻几千行测试代码。</p>
+<p><strong>涉及：</strong><code>src/engine.rs</code>，新建目录 <code>src/engine/tests/</code>。</p>
+<ol>
+<li>把每个 <code>#[cfg(test)] mod … { … }</code> 的花括号内部（从 <code>use super::*;</code> 到模块最后一行）逐字复制到 <code>src/engine/tests/&lt;模块名&gt;.rs</code>。模块名与模块间的先后顺序不变。</li>
+<li>在 <code>engine.rs</code> 末尾用下面的写法逐个声明，替代原来的内联模块：<pre>#[cfg(test)]
+#[path = "engine/tests/mailbox_tests.rs"]
+mod mailbox_tests;</pre></li>
+<li><code>DispatchBarrier</code> 及 <code>pause_before_registration</code>、<code>pause_after_registration</code> 留在 <code>engine.rs</code>，它们被生产代码里的测试钩子引用。</li>
+<li>不要借机改写任何测试，也不要合并各模块里重复的 <code>setup</code> 函数。</li>
+</ol>
+<p><strong>验收：</strong></p>
+<ul>
+<li>lib 测试的用例数与切片 0 记录的一致。</li>
+<li>生产部分逐字节不变：<code>git show HEAD:src/engine.rs | awk '/^\#\[cfg\(test\)\]$/{exit} {print}'</code> 的输出，与对当前文件执行同一条命令的输出完全相同。</li>
+<li><code>git status --short</code> 只出现 <code>src/engine.rs</code> 与新目录下的文件。</li>
+<li>移动是否“原样”可以这样核对：新旧两边去掉首尾的花括号与声明行后分别拼接，<code>diff</code> 为空。</li>
+</ul>
+<p><strong>提交信息：</strong><code>refactor(engine): M12-1 测试模块外移到 engine/tests</code></p></div>
+
+<div class="slice"><h3>切片 2 · 差分测试脚手架</h3>
+<p><strong>目标：</strong>建立“同一份计划，串行与并行结果一致”的检查，作为后面所有重构的护栏。</p>
+<p><strong>涉及：</strong>新增 <code>src/engine/tests/differential.rs</code>，在 <code>engine.rs</code> 末尾按切片 1 的写法声明。本切片不修改任何生产代码。</p>
+<h4>步骤</h4>
+<ol>
+<li><strong>双角色脚本执行器。</strong>写一个测试用的结构体，同时实现 <code>Executor</code>（给串行用）与 <code>ExecutorFactory</code>（给并行用），两边走同一份脚本逻辑，这样差分出来的差异只能来自引擎。要求：
+  <ul>
+  <li>按任务标题给出结果，构造方式参照 <code>tests/acceptance.rs</code> 的 <code>demo_for</code>：按任务门禁的类型给出对应的产物、检查、评审。</li>
+  <li>可以指定若干任务“在本 Run 内第一次执行时不给证据”，用来触发重试或返工；这个“已执行过”的记录在串并行之间共享（工厂每次 <code>create</code> 出的执行器要共用同一份状态）。</li>
+  <li>记录每次执行看到的上游产物：<code>(任务标题, 第几次执行, 上游产物列表)</code>。</li>
+  <li>不睡眠，保证测试是确定性的。</li>
+  </ul></li>
+<li><strong>快照。</strong>一次运行结束后导出：
+  <ul>
+  <li>Run 终态；</li>
+  <li>每个任务的终态、attempt、产物种类、检查项（编号、阶段、是否通过、来源）、评审数量；</li>
+  <li>每个任务的提交原因（从 <code>task.state_changed</code> 事件取 <code>reason</code>）；</li>
+  <li>归一化后的事件序列；</li>
+  <li>执行记录（任务、第几次执行、看到的上游产物）。</li>
+  </ul></li>
+<li><strong>归一化规则。</strong>比较事件时去掉 <code>sequence</code> 与时间戳字段，并排除以下事件，每条排除规则在代码注释里写明对照表编号：
+  <ul>
+  <li><code>worker.abandoned</code>（S8）；</li>
+  <li>目标状态为 Pending 的重新排队事件（S9）；</li>
+  <li><code>execution.rejected</code>（迟到结果是否到达取决于线程时序）。</li>
+  </ul></li>
+<li><strong>比较与输出。</strong>不一致时测试失败，并打印第一处差异：场景名、并发度、事件序号、两边的内容。</li>
+<li><strong>场景。</strong>每个场景跑三次（串行、并发 1、并发 4），两次并行结果都与串行比较：
+  <table>
+  <thead><tr><th>场景</th><th>计划与操作</th><th>通过条件</th></tr></thead><tbody>
+  <tr><td>A 正常走完</td><td><code>investigation</code>、<code>bug-fix</code>、<code>feature</code> 三个模板。人工门禁按 CLI <code>--approve</code> 的方式放行：推进一轮，对等待中的任务逐个 <code>engine.approve</code>，继续推进，最后 <code>engine.accept</code>。</td><td>三次运行终态都是 Accepted，快照一致</td></tr>
+  <tr><td>B 返工</td><td>两份计划。① 取自 <code>tests/acceptance.rs</code> 的 <code>serial_rework_ends_round_before_dispatching_stale_sibling</code>：U → A（A 要求一个永远不会产出的产物，<code>reject_to</code> 指向 U），U → B。② <code>bug-fix</code> 模板，让 <code>verify</code> 第一次执行时缺少它声明的一个必需产物。引擎会自己重跑复现命令，这部分无法用脚本控制，不要试图让它失败。</td><td>U（或 <code>fix</code>）被执行两次；B（或 <code>verify</code>）第二次才通过；下游第二次执行看到的是上游新一代的产物；快照一致</td></tr>
+  <tr><td>C 派发前取消</td><td>批准计划后、第一次推进之前调用 <code>control::cancel</code>，然后各推进一轮。</td><td>Run 为 Cancelled，没有任务被执行，快照一致</td></tr>
+  <tr><td>D 检查期间取消</td><td>计划里有一个带 <code>CommandCheck</code> 的任务，检查命令先写一个标记文件再长时间睡眠（例如 <code>sh -c 'touch &lt;标记文件&gt;; sleep 60'</code>）；同一波里再放一个读任务，否则并发 4 与并发 1 没有区别。测试线程等到标记文件出现后调用 <code>control::cancel</code>。写法参照 <code>repro_r4e_parallel_cancel_during_check_does_not_rework_cancelled_tasks</code> 与 <code>repro_r10_serial_step_cancelled_midway_returns_ok</code>。</td><td>Run 为 Cancelled；没有任何任务因为取消而触发返工；任务终态一致</td></tr>
+  </tbody></table></li>
+<li><strong>处理基线上的不一致。</strong>写完先跑一遍。能对上的场景保留为普通用例；对不上的，逐个判断它对应对照表的哪一行：
+  <ul>
+  <li>对应“对齐”行（S1、S2、S4、S10）：给用例加 <code>#[ignore = "对照表 Sx：待切片 3 对齐"]</code>，等切片 3 解除。</li>
+  <li>对应“允许差异”行：补进归一化规则。</li>
+  <li>都对应不上：按<a href="#stop">停止规则</a>处理。</li>
+  </ul></li>
+</ol>
+<p><strong>验收：</strong><code>cargo test differential</code> 中未被忽略的用例全部通过；被忽略的每个用例都在 <code>ignore</code> 原因里写明了对照表编号；生产代码没有变化。</p>
+<p><strong>提交信息：</strong><code>test(engine): M12-2 串行/并行差分测试脚手架</code></p></div>
+
+<div class="slice"><h3>切片 3 · 基线对齐</h3>
+<p><strong>目标：</strong>把对照表里“对齐”的四行修掉，让切片 2 里被忽略的用例全部转绿。每个子项先写失败用例，再改代码，各自单独提交。</p>
+<h4>3a 并行路径补上 Run 终态判断（S1）</h4>
+<ul>
+<li>用例：Run 被取消，且还有一个 Pending 任务的上游已失败；此时再调用 <code>step_parallel</code>，不应产生任何状态迁移事件，返回的报告里 Run 状态是 Cancelled。</li>
+<li>改动：在 <code>step_parallel_until</code> 处理完 Pausing、Paused 两个分支之后，加上与串行路径相同的终态判断。</li>
+<li>提交：<code>fix(engine): M12-3a 并行推进尊重 Run 终态</code></li>
+</ul>
+<h4>3b 并行路径每任务超时（S2，决策 D3）</h4>
+<ul>
+<li>用例一：会响应取消的执行器睡眠 10 秒，任务 <code>timeout_secs = 1</code>、<code>max_attempts = 1</code>，并发 2。<code>step_parallel</code> 应当在约两秒内返回，任务为 Failed，原因包含“超过 1 秒任务时限”。</li>
+<li>用例二：同一波里的另一个任务 <code>timeout_secs = 30</code>、耗时约两秒，它应当是 Succeeded。</li>
+<li>改动：Agent 线程取得并发许可之后，按 <code>task.timeout_secs</code> 启动 <code>spawn_deadline_watch</code>，执行返回后停止；如果 <code>DeadlineWatch::timed_out</code> 为真，把失败原因改写成与串行路径相同的“超过 N 秒任务时限；…”。串行路径的写法以 S0.5 提交后的代码为准。</li>
+<li>不动波次级截止，也不动现有的 3 个 <code>parallel_deadline_*</code> 用例。</li>
+<li>提交：<code>fix(engine): M12-3b 并行路径每任务超时</code></li>
+</ul>
+<h4>3c Script 自述文本统一（S4）</h4>
+<ul>
+<li>用例：同一个含 Script 节点的计划分别用串行、并行各跑一次，<code>task.self_report</code> 事件的文本相同。</li>
+<li>改动：抽一个按 <code>ScriptRun</code> 生成自述文本的小函数，两条路径都调用它。</li>
+<li>提交：<code>fix(engine): M12-3c Script 自述文本两条路径一致</code></li>
+</ul>
+<h4>3d 删除 <code>rework.requested</code> 事件（S10）</h4>
+<ul>
+<li>用例：并行路径触发一次返工，事件流里与返工有关的事件只有 <code>rework.triggered</code>。</li>
+<li>改动：删除并行路径波次末尾写 <code>rework.requested</code> 的代码。</li>
+<li>提交：<code>refactor(engine): M12-3d 去掉并行路径独有的 rework.requested</code></li>
+</ul>
+<p><strong>验收：</strong>解除切片 2 里所有因“对齐”而被忽略的用例并全部通过；对照表里“对齐”的行已经消除；全量测试通过且没有改动任何现有断言。</p></div>
+
+<div class="slice"><h3>切片 4 · 提取 reducer</h3>
+<p><strong>目标：</strong>让两条路径调用同一份结果处理与派发准备代码。本切片<strong>不合并</strong>两条循环，循环里的流式回收、有界回收、返工后的收尾都留在原处。</p>
+<p><strong>涉及：</strong><code>src/engine.rs</code> 的 <code>step_parallel_until</code>、<code>step_with_sink</code>，新增 <code>settle</code>、<code>prepare_job</code>。</p>
+<h4>4a 提取 <code>settle</code></h4>
+<ol>
+<li>按 3.4 节的建议形态定义 <code>Job</code>、<code>TaskResult</code>、<code>Settled</code>。</li>
+<li>把串行路径 <code>step_with_sink</code> 里“执行返回之后”的代码搬进 <code>settle</code>：登记信箱投递、出错处理、引擎检查、检查期间取消、合并证据、采集 diff、落过程事件与自述、门禁判定、四种提交结果。先只让串行路径调用它，跑全量测试与差分测试。</li>
+<li>再让并行路径 <code>'stream</code> 循环里处理结果的分支也调用 <code>settle</code>，删掉那边重复的代码。并行路径在线程里缓冲了过程事件，所以调用时 <code>replay_to_sink</code> 为真。</li>
+<li>并行路径收到 <code>Rework</code> 或 <code>Aborted</code> 时的后续动作（取消在途兄弟、跳出循环）保持原样，写在循环里。</li>
+</ol>
+<p class="muted">行数在这一步可能略有增加，属正常；到切片 5 结束时必须回落到 P0 以下。</p>
+<h4>4b 提取 <code>prepare_job</code></h4>
+<ol>
+<li>把“迁到 Ready → <code>begin_execution</code> → 建取消令牌 → 同步取消状态 → 注册 → 再同步一次 → 迁到 Running → <code>freeze_review_subject</code> → <code>link_reproduction</code> → 信箱前缀与上游产物”搬进 <code>prepare_job</code>。两条路径里这些步骤的先后略有出入（并行路径先取信箱前缀），但都只读不写、都发生在执行之前，统一成一种顺序即可，统一后的顺序以串行路径为准。</li>
+<li>取消令牌的注册对象必须活到这个任务的 <code>settle</code> 结束（引擎检查期间仍要能被取消），因此它放在 <code>Job</code> 里，或者由调用方在循环的这一次迭代里持有。两种做法选一种，并在注释里写明原因。</li>
+<li>两条路径都改为调用 <code>prepare_job</code>。</li>
+</ol>
+<p><strong>验收：</strong></p>
+<ul>
+<li>全量测试与差分测试通过，没有改动现有断言。</li>
+<li><code>src/engine.rs</code> 里 <code>gate::evaluate(</code> 只出现在 <code>settle</code> 里；<code>begin_execution(</code> 只出现在 <code>prepare_job</code> 里。用 <code>grep -n</code> 核对并把结果写进报告。</li>
+</ul>
+<p><strong>提交信息：</strong>4a 与 4b 各一个提交，<code>refactor(engine): M12-4a 提取 settle</code>、<code>refactor(engine): M12-4b 提取 prepare_job</code>。</p></div>
+
+<div class="slice"><h3>切片 5 · 合并驱动循环</h3>
+<p><strong>目标：</strong>两条入口共用 <code>step_wave</code>，执行方式收进两个后端。这是整个里程碑里改动最大的一片，按下面的顺序分成三步，每一步结束都要能通过全量测试与差分测试。</p>
+<h4>5a 抽出 <code>begin_wave</code> 与 <code>end_wave</code></h4>
+<ul>
+<li><code>begin_wave</code>：两条路径开头完全重复的部分（<code>ensure_running</code>、Pausing、Paused、终态判断、跳过被阻断的任务、计算就绪任务、就绪为空时收敛 Run 状态）。返回 <code>Option&lt;Vec&lt;TaskId&gt;&gt;</code>。</li>
+<li><code>end_wave</code>：并行路径 <code>'stream</code> 循环之后的收尾。注意保留现有行为：Run 已取消时未完成的任务不判失败；返工时把在途的兄弟任务放回队列；波次截止时，已到达但没来得及处理的结果与尚未返回的任务都要判为 Failed，原因仍是“并行执行超过 600 秒，未返回结果”；没有在回收窗口内退出的 worker 写 <code>worker.abandoned</code>。</li>
+</ul>
+<h4>5b 加入线程后端</h4>
+<ul>
+<li>把 <code>step_parallel_until</code> 里“为每个任务起线程”的代码搬进线程后端的 <code>launch</code>：Script 线程、Agent 线程、并发许可、取消轮询器、diff 前后指纹的采集，都在这一步原样搬迁。</li>
+<li>把 <code>'stream</code> 循环里“取下一个结果”的部分搬进线程后端的 <code>next_finished</code>：每 20 毫秒轮询一次 Run 是否被取消；只有排在它前面的本波任务都处理过了，才交出这个任务的结果；波次截止时取消全部在途任务并返回 <code>None</code>。</li>
+<li>“决定返工后，剩余结果一律丢弃”这条规则现在写在 <code>'stream</code> 循环里；搬进后端后由 <code>step_wave</code> 在收到 <code>Rework</code> 时调用 <code>cancel_pending</code> 并停止取结果来保证。搬迁后专门跑一次 <code>repro_r3b_rework_then_arrived_sibling_result_aborts_step</code>。</li>
+<li><code>step_parallel_until</code> 及其 <code>deadline</code> 参数随之消失，波次截止的时刻在线程后端里按 <code>时钟 + 600 秒</code> 计算。现有 3 个 <code>parallel_deadline_*</code> 用例直接调用了 <code>step_parallel_until(…, 600_000)</code>，把调用改成新的入口即可，断言不变。</li>
+</ul>
+<h4>5c 加入内联后端，接通 <code>step_wave</code></h4>
+<ul>
+<li>内联后端的 <code>launch</code> 只保存就绪任务队列；<code>next_finished</code> 取出下一个任务，调用 <code>prepare_job</code>，然后执行。派发准备必须发生在取任务的时候，原因见 3.3 节。</li>
+<li>执行段从 <code>step_with_sink</code> 原样搬过来：Script 节点直接调用 <code>run_script_cancellable</code>；Agent 节点登记信箱会话、启动取消轮询器与每任务看门狗、调用 <code>execute_full</code>、执行前后各采一次 diff 指纹。不要给内联后端加 <code>catch_unwind</code>（对照表 S7）。</li>
+<li><code>step_with_sink</code>、<code>step_parallel</code>、<code>step</code> 改成薄封装：构造对应的后端，调用 <code>step_wave</code>。</li>
+<li>删除不再有调用者的旧代码。</li>
+</ul>
+<p><strong>验收：</strong></p>
+<ul>
+<li>差分测试全部场景在串行、并发 1、并发 4 下一致。</li>
+<li>全部 <code>repro_*</code> 用例、<code>c3_event_order_is_deterministic_across_runs</code>、<code>c4_panicking_task_does_not_kill_others</code> 原样通过。</li>
+<li><code>main.rs</code> 不需要改动：<code>parallel &gt; 1</code> 仍走 <code>drive_parallel_with_sink</code>，否则走 <code>drive_with_sink</code>。</li>
+<li>生产代码行数不高于 P0：<code>awk '/^\#\[cfg\(test\)\]$/{print NR-1; exit}' src/engine.rs</code>。把结果写进执行记录表。</li>
+</ul>
+<p><strong>提交信息：</strong>5a、5b、5c 各一个提交，<code>refactor(engine): M12-5a 抽出波次首尾</code>、<code>refactor(engine): M12-5b 线程后端</code>、<code>refactor(engine): M12-5c 单一驱动循环</code>。</p></div>
+
+<div class="slice"><h3>切片 6 · 去重</h3>
+<h4>6a <code>commit_task</code> 三个函数收成一个</h4>
+<ul>
+<li>保留一个函数，入参取最完整的那一组：执行令牌、目标状态、Agent 证据、引擎证据、复现链接、原因、报告。函数体是现在三个函数里重复的部分：租约校验、当前状态检查、终态上的迟到结果直接丢弃、调用 <code>store.commit_execution_parts</code>、把提交结果映射成“是否已提交”。</li>
+<li>所有调用点改为调用它。<code>approve_with_source</code> 现在以 <code>Agent</code> 来源提交一份证据，改成传入这份证据、一份空的引擎证据和空的复现链接。</li>
+<li><code>tests/</code> 与 <code>engine/tests/</code> 里直接调用 <code>commit_task</code> 的用例（<code>fence_through_engine</code>、<code>lease_engine_tests</code> 等），只改调用处的参数，断言不变。</li>
+<li><code>store.rs</code> 里 <code>commit_execution</code> 与 <code>commit_execution_with_source</code> 在上面改完后应当没有调用者，确认后删除。</li>
+<li>提交：<code>refactor(engine): M12-6a commit_task 收成一个实现</code></li>
+</ul>
+<h4>6b Run 状态收敛抽成纯函数</h4>
+<ul>
+<li>新增纯函数：输入各任务状态，输出 Run 应当收敛到的状态。规则就是现在 <code>update_run_state</code> 里的那四条：有任务等待人工输入则为 Blocked；否则还有未结束的任务则为 Running；否则有失败的任务则为 Failed；否则为 Reviewing。放在 <code>domain.rs</code>，<code>update_run_state</code> 与 <code>control::approve</code> 都调用它。</li>
+<li>这一步有一处行为变化：<code>control::approve</code> 现在的逻辑是“只要还有未结束的任务，就把 Run 从 Blocked 改成 Running”。改成统一函数之后，如果两个任务都在等待人工确认而只放行了其中一个，Run 会停在 Blocked，而不是回到 Running。为此单独写一条用例，并单独提交。</li>
+<li>提交：<code>refactor(engine): M12-6b Run 状态收敛合并</code>，以及 <code>fix(control): M12-6b 只放行部分人工门禁时 Run 保持 Blocked</code></li>
+</ul>
+<p><strong>验收：</strong>全量测试与差分测试通过；<code>grep -rn "commit_task_with_source\|commit_task_parts\|commit_execution_with_source" src tests</code> 没有输出。</p></div>
+
+<div class="slice"><h3>切片 7 · 收尾</h3>
+<ul>
+<li>README：Roadmap 一段改为 M12' 已完成、下一步 M13'；“已知限制”里与本里程碑有关的描述按实际情况更新；文档表加上本文档。</li>
+<li><a href="a7gent-plan-2026-12-07.html">总体方案</a>：第 5.1 节与第 6.1 节标注完成状态；测试数量按实测更新；在第 6.1 节写明波次级 600 秒截止保留的决定（决策 D2）。</li>
+<li>本文档：填完<a href="#record">执行记录</a>表；对照表里“对齐”的行标注为已消除。</li>
+<li>跑一遍第 9 节的全部命令，把最终结果写进报告。</li>
+</ul>
+<p><strong>提交信息：</strong><code>docs: M12' 单一执行循环收敛完成，同步文档</code></p></div>
+</section>
+
+<section id="stop"><h2>6. 停止规则</h2>
+<p>遇到下面任何一种情况，coder 停下当前切片，把情况写进报告，不要自行处理。已经完成的子项可以保留为独立提交。</p>
+<div class="stop"><ol>
+<li><strong>差分结果对不上，而且对照表解释不了。</strong>不要为了让用例通过而修改归一化规则，也不要修改断言。报告里写明场景、并发数、第一处差异的两边内容。</li>
+<li><strong>需要改动现有测试的断言。</strong>决策 D5 只允许调用点的机械改写和原样搬迁。</li>
+<li><strong>切片结束时生产代码行数高于 P0。</strong>切片 4 进行中允许暂时超出，切片 5 结束时必须回落。</li>
+<li><strong>发现范围外的问题。</strong>例如新的缺陷、与本里程碑无关的重复代码。记进报告的“范围外发现”，不要顺手修。</li>
+<li><strong>S0.5 的实际代码与本文的描述对不上。</strong>例如函数名或失败原因的写法不同。按意图对应，并在报告里列出差异；对不上的部分停下来问。</li>
+<li><strong>6b 的行为变化让现有 control 用例失败。</strong>不要改断言，保留原来的提交，报告失败用例的名称与输出。</li>
+</ol></div>
+</section>
+
+<section id="dispatch"><h2>7. 派发与评审建议</h2>
+<p>建议分五次派发 coder，每次派发完成后由 reviewer 审查该次的 diff，通过后再进入下一次。每次派发开始前工作区必须是干净的。</p>
+<table><thead><tr><th>次序</th><th>范围</th><th>评审重点</th></tr></thead><tbody>
+<tr><td>1</td><td>切片 0、1</td><td>测试是否原样搬迁；生产部分是否逐字节不变</td></tr>
+<tr><td>2</td><td>切片 2、3</td><td>差分场景是否确定性；被忽略的用例是否都有对照表编号；切片 3 的每个修补是否有对应用例</td></tr>
+<tr><td>3</td><td>切片 4</td><td><code>settle</code> 是否完整覆盖 3.4 节列出的六条现有行为；有没有夹带行为变化</td></tr>
+<tr><td>4</td><td>切片 5</td><td>内联后端是否在取任务时才做派发准备；波次截止与有界回收的行为是否保持；生产代码行数</td></tr>
+<tr><td>5</td><td>切片 6、7</td><td>调用点是否只是机械改写；6b 的行为变化是否有独立用例和独立提交；文档是否与代码一致</td></tr>
+</tbody></table>
+<h3>派发说明模板</h3>
+<p>每次派发时，把下面这段话中的尖括号内容替换后发给 coder。</p>
+<pre>在仓库 a7gent 的分支 refactor/m12-single-loop 上，按照 docs/M12-EXECUTION-PLAN-2026-12-07.html
+执行第 &lt;N&gt; 节“逐切片执行流程”中的切片 &lt;切片编号与名称&gt;。
+
+本次要解决的问题：&lt;用一两句话写明这个切片的目的&gt;。
+为什么现在做：&lt;写明它依赖前面哪个切片、为后面哪个切片做准备&gt;。
+完成的标准：&lt;照抄该切片的“验收”小节&gt;。
+
+要求：
+- 开始前确认 git status --short 没有输出。
+- 严格按该切片的步骤执行，不做范围外的改动。
+- 遇到文档第 6 节“停止规则”中的任何一种情况就停下来，写进报告。
+- 结束后运行文档第 9 节的全部命令。
+- 按文档的提交信息提交，不推送。
+- 在文档的“执行记录”表里填上本次切片的那一行。
+
+报告里请写明：每个提交的哈希与内容、验收项逐条的实际结果、测试输出的汇总行、
+生产代码行数、以及“范围外发现”（没有就写没有）。</pre>
+</section>
+
+<section id="record"><h2>8. 执行记录</h2>
+<p>由 coder 在每个切片结束时填写。“生产代码行数”用第 2 节里的 <code>awk</code> 命令测量。</p>
+<div class="scroll"><table><thead><tr><th>切片</th><th>提交</th><th>生产代码行数</th><th>测试结果</th><th>备注</th></tr></thead><tbody>
+<tr><td>0 冻结基线</td><td>基线提交：</td><td>P0 = </td><td></td><td>内嵌测试模块数：</td></tr>
+<tr><td>1 测试外移</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>2 差分测试</td><td></td><td></td><td></td><td>被忽略的场景：</td></tr>
+<tr><td>3a</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>3b</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>3c</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>3d</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>4a 提取 settle</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>4b 提取 prepare_job</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>5a 波次首尾</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>5b 线程后端</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>5c 单一驱动循环</td><td></td><td></td><td></td><td>必须不高于 P0</td></tr>
+<tr><td>6a commit 去重</td><td></td><td></td><td></td><td></td></tr>
+<tr><td>6b 状态收敛</td><td></td><td></td><td></td><td>两个提交</td></tr>
+<tr><td>7 收尾</td><td></td><td></td><td></td><td></td></tr>
+</tbody></table></div>
+</section>
+
+<section id="verify"><h2>9. 验证命令汇总</h2>
+<p>每个切片结束时都要运行：</p>
+<pre>cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                          # 默认不访问任何模型
+cargo test differential             # 差分测试
+cargo test repro_                   # 复现批回归用例
+awk '/^\#\[cfg\(test\)\]$/{print NR-1; exit}' src/engine.rs   # 生产代码行数</pre>
+<p>全部切片完成后的退出标准：</p>
+<ul>
+<li>差分测试的全部场景在串行、并发 1、并发 4 下一致，没有被忽略的用例。</li>
+<li>切片 0 记录的全部用例在没有改动断言的前提下通过。</li>
+<li><code>engine.rs</code> 的生产代码行数不高于 P0；内嵌测试已经移到 <code>src/engine/tests/</code>。</li>
+<li><code>gate::evaluate</code> 只在 <code>settle</code> 里被调用，<code>begin_execution</code> 只在 <code>prepare_job</code> 里被调用。</li>
+</ul>
+<p class="muted">真实模型的纵向验收（<code>cargo test -- --ignored</code>，会消耗额度）不在这个流程的必做项里，是否执行由项目负责人在收尾时决定。</p>
+</section>
+
+<footer>编写于 2026-12-07，依据当时的源码阅读与 <a href="a7gent-plan-2026-12-07.html">总体方案</a>第 6.1 节。基线是 S0.5 收尾补丁提交之后的代码；执行中以当时的代码为准。</footer>
+</main></body>
+</html>
