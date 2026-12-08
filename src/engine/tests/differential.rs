@@ -366,14 +366,12 @@ fn normalize_events(events: &[EventEnvelope], plan: &Plan) -> Vec<NormalizedEven
             if event.kind == "worker.abandoned" {
                 return false;
             }
+            // S9/S11：派发、取消与重新排队的时间线不同；业务终态由任务快照比较。
             if event.kind == "task.state_changed" {
                 return false;
             }
-            if event.kind == "run.state_changed"
-                && event.payload.get("to").and_then(|value| value.as_str()) == Some("running")
-            {
-                return false;
-            }
+            // S6：过程事件只承诺送达 sink。串行 step 使用 NoopSink，
+            // 线程后端则缓冲 task.activity 后回放落库。
             if event.kind == "task.activity" {
                 return false;
             }
@@ -381,18 +379,9 @@ fn normalize_events(events: &[EventEnvelope], plan: &Plan) -> Vec<NormalizedEven
             if event.kind == "execution.rejected" {
                 return false;
             }
-            if event.kind == "task.self_report" {
-                let task_title = event
-                    .task_id
-                    .and_then(|id| plan.task(id))
-                    .map(|task| task.title.as_str());
-                if task_title == Some("验证") {
-                    return false;
-                }
-            }
             // S9：返工会把同波兄弟任务一起派出，事件按计划顺序落库。
             // 比较任务快照与执行记录，状态迁移细节由快照收敛。
-            event.kind != "task.state_changed"
+            true
         })
         .map(|event| NormalizedEvent {
             task_id: event.task_id,

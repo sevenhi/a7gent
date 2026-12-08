@@ -233,9 +233,11 @@ mod mailbox_tests;</pre></li>
 <li><strong>归一化规则。</strong>比较事件时去掉 <code>sequence</code> 与时间戳字段，并排除以下事件，每条排除规则在代码注释里写明对照表编号：
   <ul>
   <li><code>worker.abandoned</code>（S8）；</li>
-  <li>目标状态为 Pending 的重新排队事件（S9）；</li>
+  <li><code>task.state_changed</code>（S9/S11：派发、取消与重新排队的时间线不同；业务终态已由任务快照比较）；</li>
+  <li><code>task.activity</code>（S6：串行 <code>Engine::step</code> 使用 NoopSink，线程后端缓冲后回放落库）；</li>
   <li><code>execution.rejected</code>（迟到结果是否到达取决于线程时序）。</li>
   </ul></li>
+<li><strong>S9 额外执行归一化（2026-12-08 裁决）。</strong>并行返工可能已经把同波兄弟任务派发出去：这次在途执行被取消且不会提交业务结果，但会留下多出的 <code>begin_execution</code> 计数、一次 <code>task.self_report</code>、一条 <code>task.rework_reset</code>，并让 <code>rework.applied.reset_tasks</code> 多一个任务。比较时按执行记录识别这种任务，丢弃其被取消的首次执行与自述事件，从 <code>reset_tasks</code> 中移除该任务 ID，并把 attempt 差异限制为被丢弃的执行数；最终提交的业务执行仍必须一致。</li>
 <li><strong>比较与输出。</strong>不一致时测试失败，并打印第一处差异：场景名、并发度、事件序号、两边的内容。</li>
 <li><strong>场景。</strong>每个场景跑三次（串行、并发 1、并发 4），两次并行结果都与串行比较：
   <table>
@@ -413,7 +415,7 @@ mod mailbox_tests;</pre></li>
 <div class="scroll"><table><thead><tr><th>切片</th><th>提交</th><th>生产代码行数</th><th>测试结果</th><th>备注</th></tr></thead><tbody>
 <tr><td>0 冻结基线</td><td>基线提交：a68d745</td><td>P0 = 2710</td><td>312 通过 / 0 失败 / 3 忽略（server 16 项需绑定本地端口，沙箱外运行；其余默认测试通过）</td><td>内嵌测试模块数：13；各测试二进制用例数：lib 237+3、bin 0、acceptance 34、adapter_contract 15、adapter_security 5、server 16、server_security 5、doctest 0</td></tr>
 <tr><td>1 测试外移</td><td>a047741</td><td>2710</td><td>lib 237+3；全量 312+3；fmt、clippy、cargo test、differential、repro_ 全部通过</td><td>6 个去缩进后逐字节一致、7 个有 rustfmt 重排；重排中 5 个为纯空白调整，fence_tests（多行签名合并删形参表尾逗号）与 reproduction_link_tests（单表达式 match 臂去花括号）各含一处语义等价的 token 级变形；13 个模块字符串字面量序列逐字一致。生产部分逐字节一致。停止规则触发过一次：rustfmt 与“逐字复制”冲突，已由派发方裁决为去一层缩进</td></tr>
-<tr><td>2 差分测试</td><td>5d30261；脚手架修正 0b2ee88</td><td>2710（生产代码未变）</td><td>differential：6 通过 / 1 忽略；fmt、clippy、全量 test 通过</td><td>被忽略的场景：differential_b_retry_is_equivalent（对照表 S4，等切片 3c 解除）。提交时误标为 S2：当时的差异是“实施修复”的 task.self_report 文本，与超时无关，根因是脚手架的 compare_scenario 让串行与并行共享同一个 ExecutionLog（Arc），SharedScript::outcome 按日志计数判定第几次尝试，前一次运行污染后一次。日志改为按运行独立后（0b2ee88），该用例剩下的差异是“同场景复验”的 Script 自述文本缺少“缺失产出 N 项”，即 S4。已由派发方裁决，见 M12-2 修正提交。3c 对齐后该用例已解除忽略并通过，差分最终 9 通过 / 0 忽略</td></tr>
+<tr><td>2 差分测试</td><td>5d30261；脚手架修正 0b2ee88</td><td>2710（生产代码未变）</td><td>differential：6 通过 / 1 忽略；fmt、clippy、全量 test 通过</td><td>被忽略的场景：differential_b_retry_is_equivalent（对照表 S4，等切片 3c 解除）。提交时误标为 S2：当时的差异是“实施修复”的 task.self_report 文本，与超时无关，根因是脚手架的 compare_scenario 让串行与并行共享同一个 ExecutionLog（Arc），SharedScript::outcome 按日志计数判定第几次尝试，前一次运行污染后一次。日志改为按运行独立后（0b2ee88），该用例剩下的差异是“同场景复验”的 Script 自述文本缺少“缺失产出 N 项”，即 S4。已由派发方裁决，见 M12-2 修正提交。3c 对齐后该用例已解除忽略并通过，差分最终 9 通过 / 0 忽略。修复轮清理归一化：删除曾掩盖 S4 分歧的“验证”self_report 过滤（3c 对齐后可删）与恒真代码；running 迁移过滤试删后通过并删除；task.state_changed 与 task.activity 试删后场景失败，保留并在归一化清单写明 S9/S11 与 S6 机制</td></tr>
 <tr><td>3a</td><td>11b711e；用例修正见本轮修复提交</td><td>2714</td><td>原用例在 5d30261 上也会通过（cancel_run_atomic 已把 Pending 下游转 Cancelled，且 set_run_state 终态保护兜底），原记录“旧代码下失败”失实；重写为直接 transition_run_atomic 置 Run 终态、保留 Pending 下游后，当前 HEAD 通过、5d30261 下失败</td><td>step_parallel_until 在 Pausing/Paused 分支后补 current.is_terminal() 判断，与串行一致</td></tr>
 <tr><td>3b</td><td>7f80d54</td><td>2725</td><td>新增两个用例（超时任务及时 Failed、兄弟任务不受影响）均通过，旧代码下均失败；fmt、clippy、全量 test（318 通过 / 4 忽略）、differential（6 通过 / 1 忽略）、repro_（14+1 通过）通过</td><td>Agent 线程取得并发许可后启动 spawn_deadline_watch，执行器报错且看门狗超时时的原因写法与串行相同；不取消兄弟任务。停止规则触发过一次：differential_b_retry_is_equivalent 解除忽略后的差异对不上对照表，根因是脚手架的执行日志跨运行共享，不在 3b 范围内。已由派发方裁决，见 M12-2 修正提交 0b2ee88</td></tr>
 <tr><td>3c</td><td>344e02e</td><td>2730</td><td>新增用例 script_self_report_is_identical_in_serial_and_parallel 通过（旧代码下失败：串行含“缺失产出 1 项”、并行不含）；differential_b_retry_is_equivalent 解除 S4 忽略后通过；差分 8 通过 / 0 忽略；全量 320 通过 / 3 忽略；fmt、clippy 通过</td><td>抽出 Engine::script_self_report，串行与并行两条路径都调用；没有任何现有测试断言这段文本</td></tr>
