@@ -441,12 +441,11 @@ fn assert_snapshot_matches_serial(
         .collect();
 
     let event_is_comparable = |event: &NormalizedEvent| {
-        event.kind != "run.cancelled"
-            && !(event.kind == "task.self_report"
-                && event
-                    .task_title
-                    .as_deref()
-                    .is_some_and(|title| redispatched.contains(title)))
+        !(event.kind == "task.self_report"
+            && event
+                .task_title
+                .as_deref()
+                .is_some_and(|title| redispatched.contains(title)))
             && !(event.kind == "task.rework_reset"
                 && event
                     .task_title
