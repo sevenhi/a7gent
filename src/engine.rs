@@ -920,6 +920,7 @@ impl<'a> Engine<'a> {
                 .mailbox
                 .register(self.run_id, id, exec.supports_mailbox());
             let cancel = cancels.get(&id).cloned().expect("registered above");
+            let task_timeout_secs = task.timeout_secs;
             let poller = if supports_cancel && !cancel.is_cancelled() {
                 self.spawn_cancellation_poller(cancel.clone())
             } else {
@@ -942,6 +943,10 @@ impl<'a> Engine<'a> {
                     let mut exec = exec;
                     let mut buf = crate::runtime::CollectingSink::default();
                     let cancel_inner = cancel.clone();
+                    let deadline = crate::executor::spawn_deadline_watch(
+                        cancel_inner.clone(),
+                        task_timeout_secs,
+                    );
                     // 执行前记录工作区指纹：diff 门禁只认本次执行带来的变化。
                     // 必须在本任务线程内采集，不能留在整波收尾处——那会混入同波其他写任务的改动。
                     let diff_before = diff_ws
@@ -956,8 +961,14 @@ impl<'a> Engine<'a> {
                             mailbox_session.receiver(),
                         )
                     }));
+                    deadline.disarm();
+                    // 看门狗触发的取消是超时：失败原因必须写明时限，写法与串行路径相同。
+                    let timed_out = deadline.timed_out();
                     let payload = match result {
                         Ok(Ok(outcome)) => Ok((outcome, buf.events)),
+                        Ok(Err(e)) if timed_out => {
+                            Err(format!("超过 {task_timeout_secs} 秒任务时限；{e}"))
+                        }
                         Ok(Err(e)) => Err(e.to_string()),
                         Err(_) => Err("任务执行 panic".to_string()),
                     };

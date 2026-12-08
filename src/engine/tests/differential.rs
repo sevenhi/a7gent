@@ -6,6 +6,7 @@ use crate::store::EventEnvelope;
 use crate::workflow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 type ExecutionLog = Arc<Mutex<Vec<ExecutionRecord>>>;
 
@@ -123,6 +124,59 @@ impl Executor for DifferentialExecutor {
 #[derive(Clone, Debug)]
 struct DifferentialFactory {
     script: SharedScript,
+}
+
+struct TimeoutFactory {
+    delay: Duration,
+}
+
+impl ExecutorFactory for TimeoutFactory {
+    fn create(&self) -> Box<dyn Executor + Send> {
+        Box::new(TimeoutExecutor { delay: self.delay })
+    }
+}
+
+struct TimeoutExecutor {
+    delay: Duration,
+}
+
+impl Executor for TimeoutExecutor {
+    fn execute_task(
+        &mut self,
+        _task: &TaskSpec,
+        _upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+    ) -> Result<TaskOutcome, ExecError> {
+        let deadline = Instant::now() + self.delay;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(TaskOutcome::default().artifact("result"))
+    }
+
+    fn supports_cancel(&self) -> bool {
+        true
+    }
+
+    fn execute_full(
+        &mut self,
+        _task: &TaskSpec,
+        _upstream: &[UpstreamInput],
+        _sink: &mut dyn crate::runtime::ProcessSink,
+        cancel: &crate::executor::CancelToken,
+        _mailbox: &crate::executor::MailboxReceiver,
+    ) -> Result<TaskOutcome, ExecError> {
+        let deadline = Instant::now() + self.delay;
+        while Instant::now() < deadline && !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // 与真实 Agent 执行器一致：被取消时以 Err 返回。
+        if cancel.is_cancelled() {
+            Err(ExecError("Agent 执行已取消".into()))
+        } else {
+            Ok(TaskOutcome::default().artifact("result"))
+        }
+    }
 }
 
 impl ExecutorFactory for DifferentialFactory {
@@ -520,6 +574,80 @@ fn parallel_step_after_cancelled_run_with_failed_upstream_emits_no_transitions()
     assert!(report.started.is_empty());
     assert!(report.skipped.is_empty());
     assert_eq!(engine.store_mut().events(run).unwrap().len(), before + 2);
+}
+
+fn timeout_task(id: &str, timeout_secs: u64) -> TaskSpec {
+    let mut task = TaskSpec::new(id, "dev", Access::Read).gate(Gate::ArtifactRequired {
+        kind: "result".into(),
+    });
+    task.timeout_secs = timeout_secs;
+    task.max_attempts = 1;
+    task
+}
+
+/// 用例一（S2）：会响应取消的执行器睡 10 秒、任务时限 1 秒，并行路径必须及时判失败。
+#[test]
+fn parallel_agent_task_timeout_fails_promptly() {
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![timeout_task("timeout", 1)],
+        max_parallel: 2,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let factory = TimeoutFactory {
+        delay: Duration::from_secs(10),
+    };
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    engine.approve_plan().unwrap();
+    let started = Instant::now();
+    let report = engine
+        .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        engine.store.task_state(run, plan.tasks[0].id).unwrap(),
+        Some(TaskState::Failed)
+    );
+    assert!(report
+        .failed
+        .iter()
+        .any(|(id, reason)| *id == plan.tasks[0].id && reason.contains("超过 1 秒任务时限")));
+}
+
+/// 用例二（S2）：同波兄弟任务不受影响，照常成功。
+#[test]
+fn parallel_agent_task_timeout_does_not_cancel_sibling() {
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![timeout_task("timeout", 1), timeout_task("sibling", 30)],
+        max_parallel: 2,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let factory = TimeoutFactory {
+        delay: Duration::from_secs(2),
+    };
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    engine.approve_plan().unwrap();
+    let report = engine
+        .step_parallel(&factory, &mut crate::runtime::NoopSink, 2)
+        .unwrap();
+    assert_eq!(
+        engine.store.task_state(run, plan.tasks[0].id).unwrap(),
+        Some(TaskState::Failed)
+    );
+    assert_eq!(
+        engine.store.task_state(run, plan.tasks[1].id).unwrap(),
+        Some(TaskState::Succeeded)
+    );
+    assert!(report.failed.iter().all(|(id, _)| *id == plan.tasks[0].id));
 }
 
 #[test]
