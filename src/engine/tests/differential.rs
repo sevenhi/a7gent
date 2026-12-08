@@ -160,10 +160,22 @@ struct TimeoutExecutor {
 #[derive(Clone, Default)]
 struct CancelDuringCheckFactory {
     log: ExecutionLog,
+    marker: std::path::PathBuf,
 }
 
 impl ExecutorFactory for CancelDuringCheckFactory {
     fn create(&self) -> Box<dyn Executor + Send> {
+        // S15：并发 1 时读任务线程可能先取得唯一许可，导致检查任务无法开始。
+        // create() 在引擎线程上、读任务线程启动前调用；这里等检查任务写出 marker，
+        // 保证检查任务已持有许可并进入检查，读任务只能等许可或与检查并发。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "场景 D：读任务派发前检查任务应在 5 秒内写出 marker"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Box::new(CancelDuringCheckExecutor {
             log: Some(self.log.clone()),
         })
@@ -375,12 +387,10 @@ fn normalize_events(events: &[EventEnvelope], plan: &Plan) -> Vec<NormalizedEven
             if event.kind == "task.activity" {
                 return false;
             }
-            // S15：迟到结果是否到达取决于线程时序，任务终态由栅栏保证一致。
+            // S9：返工取消在途兄弟后，该次执行的迟到结果提交时被栅栏拒绝。
             if event.kind == "execution.rejected" {
                 return false;
             }
-            // S9：返工会把同波兄弟任务一起派出，事件按计划顺序落库。
-            // 比较任务快照与执行记录，状态迁移细节由快照收敛。
             true
         })
         .map(|event| NormalizedEvent {
@@ -1222,7 +1232,10 @@ fn run_cancel_during_check(
     engine.approve_plan().unwrap();
     let log: ExecutionLog = Arc::new(Mutex::new(Vec::new()));
     let report = if parallel {
-        let factory = CancelDuringCheckFactory { log: log.clone() };
+        let factory = CancelDuringCheckFactory {
+            log: log.clone(),
+            marker: marker.to_path_buf(),
+        };
         engine
             .step_parallel(&factory, &mut crate::runtime::NoopSink, threads)
             .unwrap()
