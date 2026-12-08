@@ -50,6 +50,16 @@ struct SharedScript {
 }
 
 impl SharedScript {
+    /// 从模板派生一份独立的脚本状态：编排（first_empty）相同，执行日志从零计数。
+    /// 每次运行必须各持一份——`execute` 按日志内同名记录数判定第几次尝试，
+    /// 两次运行共享日志会让后一次的尝试计数被前一次污染。
+    fn fresh(&self) -> SharedScript {
+        SharedScript {
+            log: Arc::new(Mutex::new(Vec::new())),
+            first_empty: self.first_empty.clone(),
+        }
+    }
+
     fn outcome(&self, task: &TaskSpec, attempt: usize) -> TaskOutcome {
         let mut out = TaskOutcome::default().reporting(&format!("{} done", task.title));
         if let Some(check_id) = &task.reproduction_baseline {
@@ -473,9 +483,9 @@ fn compare_scenario(
     parallel_scripts: [SharedScript; 2],
     _cancel: impl Fn(&Store, &Plan, RunId) + Clone + Send + 'static,
 ) {
-    let serial = run_serial(plan, workspace, serial_script, |_, _| {});
+    let serial = run_serial(plan, workspace, serial_script.fresh(), |_, _| {});
     for (threads, script) in [1, 4].into_iter().zip(parallel_scripts) {
-        let parallel = run_parallel(plan, workspace, script, threads, |_, _| {});
+        let parallel = run_parallel(plan, workspace, script.fresh(), threads, |_, _| {});
         assert_snapshot_matches_serial(
             scenario,
             plan,
@@ -651,7 +661,7 @@ fn parallel_agent_task_timeout_does_not_cancel_sibling() {
 }
 
 #[test]
-#[ignore = "对照表 S2：待切片 3 对齐"]
+#[ignore = "对照表 S4：待切片 3 对齐"]
 fn differential_b_retry_is_equivalent() {
     let mut plan = workflow::bug_fix("差分返工");
     let fix = plan
