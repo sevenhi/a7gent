@@ -531,11 +531,14 @@ fn serial_script_event_reaches_sink() {
     let mut exec = crate::executor::ScriptedExecutor::new();
     let report = engine.step_with_sink(&mut exec, &mut sink).unwrap();
     assert_eq!(report.succeeded, vec![task_id], "{report:?}");
-    assert!(
-        sink.events
-            .iter()
-            .any(|(id, event)| *id == task_id && event.summary.contains("脚本: s1")),
-        "串行 Script 过程事件必须送达 sink: {:?}",
+    let script_events = sink
+        .events
+        .iter()
+        .filter(|(id, event)| *id == task_id && event.summary.contains("脚本: s1"))
+        .count();
+    assert_eq!(
+        script_events, 1,
+        "串行 Script 过程事件必须恰好送达一次: {:?}",
         sink.events
     );
 }
