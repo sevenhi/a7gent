@@ -115,6 +115,31 @@ impl TaskState {
     }
 }
 
+/// 由任务状态收敛出 Run 状态。规则固定为：
+/// 有等待人工输入 → Blocked；否则有未结束 → Running；
+/// 否则有失败 → Failed；否则 Reviewing。
+pub fn converge_run_state(states: impl IntoIterator<Item = TaskState>) -> RunState {
+    let (any_failed, any_open, any_awaiting) = states.into_iter().fold(
+        (false, false, false),
+        |(any_failed, any_open, any_awaiting), state| {
+            (
+                any_failed || state.is_failure(),
+                any_open || !state.is_terminal(),
+                any_awaiting || state == TaskState::AwaitingInput,
+            )
+        },
+    );
+    if any_awaiting {
+        RunState::Blocked
+    } else if any_open {
+        RunState::Running
+    } else if any_failed {
+        RunState::Failed
+    } else {
+        RunState::Reviewing
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {

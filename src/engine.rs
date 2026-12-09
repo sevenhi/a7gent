@@ -2335,20 +2335,7 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         let states = self.store.task_states(self.run_id)?;
-        let any_failed = states.iter().any(|(_, s)| s.is_failure());
-        let any_open = states.iter().any(|(_, s)| !s.is_terminal());
-        let any_awaiting = states.iter().any(|(_, s)| *s == TaskState::AwaitingInput);
-
-        // 全部完成后必须经过 Reviewing 才能 Accepted：验收是独立状态，不是自动结果。
-        let next = if any_awaiting {
-            RunState::Blocked
-        } else if any_open {
-            RunState::Running
-        } else if any_failed {
-            RunState::Failed
-        } else {
-            RunState::Reviewing
-        };
+        let next = crate::domain::converge_run_state(states.iter().map(|(_, state)| *state));
 
         let current = self
             .store
