@@ -573,7 +573,7 @@ SQLite 游标查询 → SSE → UI（状态、当前 owner、证据、待处理�
   <table>
     <thead><tr><th style="width:88px">里程碑</th><th style="width:220px">主题</th><th>核心内容</th><th style="width:130px">依赖</th></tr></thead>
     <tbody>
-      <tr><td><strong>M12'</strong></td><td>单一执行循环收敛</td><td>串并行合并为一条 reducer（串行 = 并发度 1）；统一每任务超时，保留波次级 600 秒兜底；<code>commit_task</code> 三层重复收为一个实现；内嵌测试外移，生产行数不增。<strong>纯等价重构，不改所有权语义</strong>，用差分测试兜底</td><td>补丁批</td></tr>
+      <tr><td><strong>M12'</strong></td><td>单一执行循环收敛</td><td>串并行合并为一条 reducer（串行 = 并发度 1）；统一每任务超时，保留波次级 600 秒兜底；<code>commit_task</code> 三层重复收为一个实现；内嵌测试外移，生产行数不增。<strong>除唯一例外外为等价重构：部分放行人工门禁时 Run 保持 Blocked、暂停中的 Run 放行后保持暂停；不改所有权语义</strong>，用差分测试兜底</td><td>补丁批</td></tr>
       <tr><td><strong>M13'</strong></td><td>所有权最小版 + CLI 续跑与人工在环</td><td>S1-min：claim 事务内校验 Run/Task/expiry、renew/release 带 generation、持久化 workspace / runtime 配置、resume 先取 lease、同目录单 writer 文件锁；<code>RunSupervisor</code> 抽象在此引入（暂时只有 CLI 使用）；两阶段 <code>run</code> + <code>--yes</code>、<code>run --plan &lt;file&gt;</code>、<code>--approve</code> 拆分、<code>resume</code>、<code>show</code></td><td>M12'</td></tr>
       <tr><td><strong>M14'</strong></td><td>常驻 owner + 可信交付最小版 + UI 闭环</td><td><code>serve --worker</code> 常驻 owner（与 resume 共用 supervisor）；控制意图持久化（accepted / applied / rejected）；活动即时入库；ArtifactStore-min、有效代证据视图、baseline 显式选定并冻结；项目检查配置；role→profile 路由；UI 产物 / diff 阅读与 owner 在线状态</td><td>M13'</td></tr>
       <tr><td><strong>M15'</strong></td><td>开箱与发布准备</td><td>CLI 基本功（<code>--help</code> / <code>--version</code> / 未知参数报错 / 启动前 Agent CLI 检查）；README 重写与文档治理；CHANGELOG 与版本编号统一；示例计划（含非 Rust）；SSE 游标 + Last-Event-ID + 保留水位</td><td>M13'、M14'</td></tr>
