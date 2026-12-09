@@ -181,37 +181,20 @@ pub fn approve(
 ) -> ControlResult<()> {
     store.approve_task_atomic(run_id, task_id, approved_by, reason, now())?;
 
-    // 放行后收敛 Run 状态：
-    //   - 还有未完成任务 → Blocked 回到 Running，等执行者继续；
-    //   - 全部结束 → Running/Blocked 直接进 Reviewing（或 Failed）。
+    // 放行后按任务状态统一收敛 Run：
+    // 仍有任务等待人工输入时保持 Blocked，全部结束后进入 Reviewing 或 Failed。
     let states = store.task_states(run_id)?;
-    let any_open = states.iter().any(|(_, s)| !s.is_terminal());
-    let any_failed = states.iter().any(|(_, s)| s.is_failure());
+    let next = crate::domain::converge_run_state(states.iter().map(|(_, state)| *state));
     let current = store.run_state(run_id)?;
-    let next = if any_open {
-        if current == Some(RunState::Blocked) {
-            Some(RunState::Running)
-        } else {
-            None
-        }
-    } else if any_failed {
-        Some(RunState::Failed)
-    } else {
-        // 全部成功（含刚放行的这个）
-        Some(RunState::Reviewing)
-    };
-
-    if let Some(target) = next {
-        if current != Some(target) {
-            store.transition_run_atomic(
-                run_id,
-                target,
-                "user",
-                "run.state_changed",
-                serde_json::json!({ "from": current, "to": target, "after": "approval" }),
-                now(),
-            )?;
-        }
+    if current != Some(next) {
+        store.transition_run_atomic(
+            run_id,
+            next,
+            "user",
+            "run.state_changed",
+            serde_json::json!({ "from": current, "to": next, "after": "approval" }),
+            now(),
+        )?;
     }
     Ok(())
 }
@@ -446,6 +429,72 @@ mod tests {
         let approval = ev.human_approved.expect("应有放行记录");
         assert_eq!(approval.attempt, exec.attempt);
         assert_eq!(approval.approved_by, "ui");
+    }
+
+    #[test]
+    fn approve_keeps_run_blocked_while_another_task_awaits_input() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![
+                TaskSpec::new("a", "dev", Access::Read),
+                TaskSpec::new("b", "dev", Access::Read),
+            ],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let first = plan.tasks[0].id;
+        let second = plan.tasks[1].id;
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Running,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        for task in [first, second] {
+            store
+                .transition_task_atomic_stub(run, task, TaskState::Running)
+                .unwrap();
+            let exec = store.begin_execution(run, task).unwrap();
+            store
+                .commit_execution_parts(
+                    &exec,
+                    TaskState::AwaitingInput,
+                    &crate::domain::AgentEvidence::default(),
+                    &crate::domain::AgentEvidence::default(),
+                    &[],
+                    "core",
+                    "task.state_changed",
+                    serde_json::json!({}),
+                    0,
+                )
+                .unwrap();
+        }
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Blocked,
+                "core",
+                "run.state_changed",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+
+        approve(&mut store, run, first, "ui", None).unwrap();
+
+        assert_eq!(
+            store.task_state(run, second).unwrap(),
+            Some(TaskState::AwaitingInput)
+        );
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Blocked));
     }
 
     #[test]
