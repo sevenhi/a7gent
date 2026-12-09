@@ -318,18 +318,18 @@ impl<'exec> InlineBackend<'exec> {
                 &ws,
                 Some(&cancel),
             );
-            let events = vec![(
-                id,
-                crate::runtime::ProcessEvent::new(
-                    0,
-                    crate::runtime::Activity::RunningCommand,
-                    format!(
-                        "脚本: {} · {}",
-                        title,
-                        if run.passed { "通过" } else { "失败" }
-                    ),
+            let event = crate::runtime::ProcessEvent::new(
+                0,
+                crate::runtime::Activity::RunningCommand,
+                format!(
+                    "脚本: {} · {}",
+                    title,
+                    if run.passed { "通过" } else { "失败" }
                 ),
-            )];
+            );
+            // 内联后端实时送达 sink；事件仍保留给 settle 落库。
+            sink.on_event(id, &event);
+            let events = vec![(id, event)];
             Ok((
                 Engine::script_outcome(
                     &task,
@@ -343,17 +343,12 @@ impl<'exec> InlineBackend<'exec> {
             ))
         } else {
             let supports_mailbox = self.exec.supports_mailbox();
-            let supports_cancel = self.exec.supports_cancel();
             let run_id = engine.run_id;
             let mailbox_session = engine.mailbox.register(run_id, id, supports_mailbox);
-            let poller = (supports_cancel && !cancel.is_cancelled())
-                .then(|| engine.spawn_cancellation_poller(cancel.clone()))
-                .flatten();
             let exec = &mut *self.exec;
             let result =
                 exec.execute_full(&task, &upstream, sink, &cancel, mailbox_session.receiver());
             drop(mailbox_session);
-            drop(poller);
             result.map(|outcome| {
                 let events = outcome
                     .process_events

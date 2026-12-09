@@ -505,6 +505,41 @@ fn parallel_deadline_reaps_real_process_tree() {
     assert_eq!(task_state, Some(TaskState::Failed));
 }
 
+/// 串行 Script 任务的过程事件必须送达 sink（CLI 依赖它显示脚本进度行）。
+#[test]
+fn serial_script_event_reaches_sink() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("out")).unwrap();
+    let task =
+        TaskSpec::new("s1", "dev", Access::Write).script("echo built > out/r.txt", &["out/r.txt"]);
+    let task_id = task.id;
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![task],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    engine.approve_plan().unwrap();
+    let mut sink = crate::runtime::CollectingSink::default();
+    let mut exec = crate::executor::ScriptedExecutor::new();
+    let report = engine.step_with_sink(&mut exec, &mut sink).unwrap();
+    assert_eq!(report.succeeded, vec![task_id], "{report:?}");
+    assert!(
+        sink.events
+            .iter()
+            .any(|(id, event)| *id == task_id && event.summary.contains("脚本: s1")),
+        "串行 Script 过程事件必须送达 sink: {:?}",
+        sink.events
+    );
+}
+
 /// 流式回收不破坏正常并行路径。
 #[test]
 fn streaming_keeps_normal_completion() {
