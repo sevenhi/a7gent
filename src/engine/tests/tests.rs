@@ -33,9 +33,15 @@ fn drive_parallel_with_sink_runs_multi_wave_plan_to_completion() {
     let factory = crate::executor::ScriptedFactory::new(crate::executor::TaskOutcome::default());
     let mut engine = Engine::new(&mut store, run).unwrap();
     engine.approve_plan().unwrap();
-    let reports =
-        drive_parallel_with_sink(&mut engine, &factory, &mut crate::runtime::NoopSink, 2, 32)
-            .unwrap();
+    let reports = drive_parallel_with_sink(
+        &mut engine,
+        &factory,
+        &mut crate::runtime::NoopSink,
+        2,
+        32,
+        None,
+    )
+    .unwrap();
     assert!(
         reports.len() >= 3,
         "多波次计划应经多轮 step 才能完成，实际 {} 轮：{reports:?}",

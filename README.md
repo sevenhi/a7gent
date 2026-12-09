@@ -206,6 +206,11 @@ ProcessEvent { seq, activity, summary, detail }
 - **串行长任务没有独立心跳** —— 主循环只在波次间隙内联续租，靠 TTL 覆盖单任务维持所有权
 - **文件锁与 DB 租约是两把锁** —— symlink 指向与嵌套目录可以绕过单写者文件锁
 - **提交侧过期校验必要而非充分** —— 剩余窗口由 generation 栅栏、文件锁与失租自我终止共同兜底
+- **续租只做内联** —— 没有独立心跳线程；只在每波与每个结果回调续租。真实长任务计划若 TTL 被任务总时长超界，会 fail-closed（超时错误）；完整核心跳留 v0.6。
+- **`run --plan` 危险检测是最小字面黑名单** —— 不是完整白名单，多数改写形态可绕过，当前只拦截最朴素的危险命令形式；完整命令白名单与签名验证留 M14'/v0.6。只跑内置模板或受信任的计划文件。
+- **总 deadline 仅落库展示** —— 驱动循环不主动执行总 deadline，run 主要受每任务 timeout + `max_rounds` 约束。
+- **supervisor 用裸墙钟续租** —— 与 Engine 内 `LeaseClock` 不同源；墙钟回拨会缩短租约并 fail-closed（安全方向），但不等同于 D3 承诺的全程单调下界；统一时钟源留 v0.6。
+- **`resume` 不重跑危险检测** —— 依赖 DB 里只存已验证或模板计划的前提；DB 被篡改是纵深防御缺口（需用户级写权限）。
 
 以下问题已在 S0 补丁批修复：用户目标现在无条件注入每个任务的 prompt；`diff` 工件由 Core
 从真实 Git 采集，Agent 自述只登记为 `report`；Agent 进程的 stderr 持续排空，每任务有整体
@@ -243,8 +248,8 @@ cargo fmt --check
 M12' 完成后的全量结果为：lib 251 通过、3 忽略；acceptance 34 通过；
 adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；server_security 5 通过；
 合计 326 通过、3 忽略。M13' 完成后的当前全量结果为：lib 280 通过、3 忽略；
-acceptance 43 通过；adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；
-server_security 5 通过；合计 364 通过、3 忽略。
+acceptance 44 通过；adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；
+server_security 5 通过；合计 365 通过、3 忽略。
 
 ### 文档
 

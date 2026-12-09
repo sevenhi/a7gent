@@ -189,30 +189,29 @@ mod tests {
     }
 
     #[test]
-    fn script_and_check_nodes_count_as_locks() {
+    fn script_and_check_nodes_are_mutually_exclusive_locks() {
         let ws = tempfile::tempdir().unwrap();
         let lock_dir = tempfile::tempdir().unwrap();
-        for (mut plan, label) in [(read_plan(), "script"), (read_plan(), "check")] {
-            let task = &mut plan.tasks[0];
-            if label == "script" {
-                task.kind = TaskKind::Script {
-                    body: "true".into(),
-                    timeout_secs: 10,
-                    outputs: Vec::new(),
-                };
-            } else {
-                task.checks.push(crate::plan::CheckSpec {
-                    check_id: "c".into(),
-                    command: "true".into(),
-                    timeout_secs: 10,
-                });
-            }
-            assert!(
-                WorkspaceLock::acquire_in(&plan, ws.path(), lock_dir.path())
-                    .unwrap()
-                    .is_some(),
-                "{label} should be lockable"
-            );
-        }
+        let mut script_plan = read_plan();
+        script_plan.tasks[0].kind = TaskKind::Script {
+            body: "true".into(),
+            timeout_secs: 10,
+            outputs: Vec::new(),
+        };
+        let mut check_plan = read_plan();
+        check_plan.tasks[0].checks.push(crate::plan::CheckSpec {
+            check_id: "c".into(),
+            command: "true".into(),
+            timeout_secs: 10,
+        });
+
+        let first = WorkspaceLock::acquire_in(&script_plan, ws.path(), lock_dir.path())
+            .unwrap()
+            .expect("script plan must lock workspace");
+        let err = WorkspaceLock::acquire_in(&check_plan, ws.path(), lock_dir.path()).unwrap_err();
+        assert!(
+            matches!(err, WorkspaceLockError::Held(ref path) if path == first.workspace()),
+            "{err}"
+        );
     }
 }

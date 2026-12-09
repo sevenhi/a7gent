@@ -1501,6 +1501,27 @@ fn cli_run_plan_invalid_file_is_rejected_with_reason() {
     assert!(stderr.contains("JSON 不合法"), "应说明原因\n{stderr}");
 }
 
+/// E4-3：JSON 合法但 `Plan::validate()` 失败时同样被拒并打印校验错误。
+#[test]
+fn cli_run_plan_valid_json_but_validation_error_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan_file = dir.path().join("empty.json");
+    std::fs::write(
+        &plan_file,
+        r#"{"objective":"o","workflow":"w","workflow_version":1,"tasks":[],"max_parallel":1}"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "--plan"])
+        .arg(&plan_file)
+        .arg("--yes")
+        .output()
+        .expect("CLI 应能启动");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr.contains("至少需要一个任务"), "{stderr}");
+}
+
 /// 记录每次执行看到的上游工件，并给 U 的产出打上代号便于区分新旧代。
 #[derive(Default)]
 struct ReworkRecorder {

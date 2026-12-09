@@ -222,6 +222,7 @@ fn parallel_deadline_fails_unfinished_tasks() {
                 &mut crate::runtime::NoopSink,
                 1,
                 600_000,
+                None,
             )
             .unwrap()
     };
@@ -338,6 +339,7 @@ fn parallel_deadline_cancels_and_joins_workers() {
                 &mut crate::runtime::NoopSink,
                 2,
                 600_000,
+                None,
             )
             .unwrap()
     };
@@ -409,7 +411,13 @@ fn parallel_deadline_abandons_uncooperative_default_execute_full() {
     engine.approve_plan().unwrap();
     let started = Instant::now();
     let report = engine
-        .step_parallel_with_deadline(&NeverFactory, &mut crate::runtime::NoopSink, 1, 600_000)
+        .step_parallel_with_deadline(
+            &NeverFactory,
+            &mut crate::runtime::NoopSink,
+            1,
+            600_000,
+            None,
+        )
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(5), "不得永久 join");
     assert_eq!(report.run_state, RunState::Failed);
@@ -481,6 +489,7 @@ fn parallel_deadline_reaps_real_process_tree() {
             &mut crate::runtime::NoopSink,
             1,
             600_000,
+            None,
         )?;
         drop(engine);
         Ok::<_, EngineError>((report, store.task_state(run, task_id).unwrap()))

@@ -364,16 +364,23 @@ fn drive_supervisor(
                             &mut sink,
                             options.parallel,
                             max_rounds,
+                            Some(ttl),
                         )
                         .map_err(|e| format!("运行失败: {e}"))?
                     } else {
                         let mut exec = factory.create();
-                        drive_with_sink(&mut engine, exec.as_mut(), &mut sink, max_rounds)
-                            .map_err(|e| format!("运行失败: {e}"))?
+                        drive_with_sink(
+                            &mut engine,
+                            exec.as_mut(),
+                            &mut sink,
+                            max_rounds,
+                            Some(ttl),
+                        )
+                        .map_err(|e| format!("运行失败: {e}"))?
                     }
                 } else {
                     let mut exec = DemoExecutor::for_plan(plan);
-                    drive_with_sink(&mut engine, &mut exec, &mut sink, max_rounds)
+                    drive_with_sink(&mut engine, &mut exec, &mut sink, max_rounds, Some(ttl))
                         .map_err(|e| format!("运行失败: {e}"))?
                 }
             };
