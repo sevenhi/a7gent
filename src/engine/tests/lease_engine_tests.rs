@@ -98,7 +98,7 @@ fn takeover_rejects_previous_worker_dispatch_and_commit() {
     a.approve_plan().unwrap();
     a.acquire_lease_at("A", 1_000, 1_000).unwrap();
     a.set_task_state_stub(task, TaskState::Running).unwrap();
-    let old_execution = a.begin_execution(task).unwrap();
+    let old_execution = a.store_mut().begin_execution(run, task).unwrap();
     a.set_task_state_stub(task, TaskState::Failed).unwrap();
     a.set_task_state_stub(task, TaskState::Pending).unwrap();
 
@@ -160,4 +160,63 @@ fn leased_execution_can_commit() {
         )
         .unwrap();
     assert!(committed, "持有租约的正常提交必须成功: {report:?}");
+}
+
+/// R4/D1：过期租约不能派发，即使 owner/generation 仍然匹配。
+#[test]
+fn expired_lease_cannot_begin_execution() {
+    let (mut store, run) = setup();
+    let task = store.load_plan(run).unwrap().unwrap().tasks[0].id;
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    engine.approve_plan().unwrap();
+    engine.acquire_lease_at("worker", 1_000, 1_000).unwrap();
+    engine.set_task_state_stub(task, TaskState::Ready).unwrap();
+
+    let err = engine.begin_execution(task).unwrap_err();
+    assert!(
+        matches!(err, EngineError::LeaseHeld(ref owner) if owner == "worker"),
+        "{err}"
+    );
+    assert_eq!(
+        engine.store.task_state(run, task).unwrap(),
+        Some(TaskState::Ready)
+    );
+    assert_eq!(engine.store.attempts(run, task).unwrap(), 0);
+}
+
+/// R4/D9：过期租约也不能提交，即使 owner/generation 仍然匹配。
+#[test]
+fn expired_lease_cannot_commit() {
+    let (mut store, run) = setup();
+    let task = store.load_plan(run).unwrap().unwrap().tasks[0].id;
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    engine.approve_plan().unwrap();
+    engine.acquire_lease_at("worker", 1_000, 1_000).unwrap();
+    let generation = engine.lease_info().unwrap().generation;
+    engine
+        .set_task_state_stub(task, TaskState::Running)
+        .unwrap();
+    let mut exec = engine.store_mut().begin_execution(run, task).unwrap();
+    exec.generation = generation;
+
+    let mut report = engine.empty_report();
+    let err = engine
+        .commit_task(
+            &exec,
+            TaskState::Succeeded,
+            &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
+            "过期租约提交",
+            &mut report,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::LeaseHeld(ref owner) if owner == "worker"),
+        "{err}"
+    );
+    assert_ne!(
+        engine.store.task_state(run, task).unwrap(),
+        Some(TaskState::Succeeded)
+    );
 }

@@ -42,6 +42,11 @@ pub enum StoreError {
         to: TaskState,
     },
     RunConflict(RunState),
+    NotDispatchable {
+        entity: &'static str,
+        id: String,
+        state: String,
+    },
     DeviceBindingConflict {
         run_id: String,
         bound_device_id: String,
@@ -72,6 +77,9 @@ impl std::fmt::Display for StoreError {
                 write!(f, "非法状态迁移: {from:?} -> {to:?}")
             }
             StoreError::RunConflict(state) => write!(f, "Run 状态已变化（当前 {state:?}）"),
+            StoreError::NotDispatchable { entity, id, state } => {
+                write!(f, "{entity} {id} 当前状态不可派发（{state}）")
+            }
             StoreError::DeviceBindingConflict {
                 run_id,
                 bound_device_id,
@@ -995,22 +1003,33 @@ impl Store {
         Ok(Some(g as u64))
     }
 
-    /// 续租：仅持有者可续。
-    pub fn renew_lease(&mut self, run_id: RunId, owner: &str, expires: i64) -> StoreResult<bool> {
+    /// 续租：仅当前代持有者可续，旧代持有者不能延长新代租约。
+    pub fn renew_lease(
+        &mut self,
+        run_id: RunId,
+        owner: &str,
+        generation: u64,
+        expires: i64,
+    ) -> StoreResult<bool> {
         let changed = self.conn.execute(
             "UPDATE runs SET lease_expires_at = ?1
-              WHERE id = ?2 AND lease_owner = ?3",
-            params![expires, run_id.to_string(), owner],
+              WHERE id = ?2 AND lease_owner = ?3 AND generation = ?4",
+            params![expires, run_id.to_string(), owner, generation as i64],
         )?;
         Ok(changed > 0)
     }
 
-    /// 释放：仅持有者可释放。
-    pub fn release_lease(&mut self, run_id: RunId, owner: &str) -> StoreResult<bool> {
+    /// 释放：仅当前代持有者可释放，旧代持有者不能清掉新代租约。
+    pub fn release_lease(
+        &mut self,
+        run_id: RunId,
+        owner: &str,
+        generation: u64,
+    ) -> StoreResult<bool> {
         let changed = self.conn.execute(
             "UPDATE runs SET lease_owner = NULL, lease_expires_at = 0
-              WHERE id = ?1 AND lease_owner = ?2",
-            params![run_id.to_string(), owner],
+              WHERE id = ?1 AND lease_owner = ?2 AND generation = ?3",
+            params![run_id.to_string(), owner, generation as i64],
         )?;
         Ok(changed > 0)
     }
@@ -1223,10 +1242,118 @@ impl Store {
         }
     }
 
+    /// 生产持租约路径的唯一派发入口：单 `IMMEDIATE` 事务内完成
+    /// owner + generation + expiry + Run/Task 可派发态校验，再
+    /// `attempts + 1` 并写派发事件。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_execution(
+        &mut self,
+        run_id: RunId,
+        task_id: TaskId,
+        owner: &str,
+        generation: u64,
+        now: i64,
+    ) -> StoreResult<crate::domain::ExecutionId> {
+        let tx = self.write_tx()?;
+        let run_row = tx
+            .query_row(
+                "SELECT lease_owner, lease_expires_at, generation, state
+                   FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "run",
+                id: run_id.to_string(),
+            })?;
+        let (lease_owner, expires_at, current_generation, run_state_raw) = run_row;
+        if lease_owner.as_deref() != Some(owner)
+            || current_generation as u64 != generation
+            || expires_at <= now
+        {
+            return Err(StoreError::LeaseHeld {
+                owner: lease_owner.unwrap_or_else(|| "无人持有".into()),
+            });
+        }
+        let run_state: RunState = from_json("runs.state", &run_state_raw)?;
+        if !matches!(
+            run_state,
+            RunState::Ready | RunState::Running | RunState::Blocked
+        ) {
+            return Err(StoreError::NotDispatchable {
+                entity: "run",
+                id: run_id.to_string(),
+                state: format!("{run_state:?}"),
+            });
+        }
+
+        let task_state_raw = tx
+            .query_row(
+                "SELECT state FROM tasks WHERE run_id = ?1 AND id = ?2",
+                params![run_id.to_string(), task_id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "task",
+                id: task_id.to_string(),
+            })?;
+        let task_state: TaskState = from_json("tasks.state", &task_state_raw)?;
+        if !matches!(task_state, TaskState::Pending | TaskState::Ready) {
+            return Err(StoreError::NotDispatchable {
+                entity: "task",
+                id: task_id.to_string(),
+                state: format!("{task_state:?}"),
+            });
+        }
+
+        tx.execute(
+            "UPDATE tasks SET attempts = attempts + 1 WHERE run_id = ?1 AND id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+        )?;
+        let (attempt, generation): (i64, i64) = tx.query_row(
+            "SELECT tasks.attempts, runs.generation
+               FROM tasks JOIN runs ON runs.id = tasks.run_id
+              WHERE tasks.run_id = ?1 AND tasks.id = ?2",
+            params![run_id.to_string(), task_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        append_event(
+            &tx,
+            run_id,
+            Some(task_id),
+            owner,
+            "task.dispatched",
+            serde_json::json!({
+                "generation": generation,
+                "attempt": attempt,
+                "owner": owner,
+            }),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(crate::domain::ExecutionId {
+            run_id,
+            task_id,
+            generation: generation as u64,
+            attempt: attempt as u32,
+        })
+    }
+
     /// 派发时分配执行代：`attempt += 1`，并返回本次的 `ExecutionId`。
     ///
     /// **必须在派发时分配**，不是失败后递增——否则并发的两次执行无法区分。
-    pub fn begin_execution(
+    ///
+    /// 无租约/测试的低层入口。生产持租约路径已经通过 `claim_execution`。
+    pub(crate) fn begin_execution(
         &mut self,
         run_id: RunId,
         task_id: TaskId,
@@ -1235,7 +1362,7 @@ impl Store {
     }
 
     /// 分配执行身份时原子校验租约持有者与代际，旧 owner 不能借当前代际续跑。
-    pub fn begin_execution_for(
+    pub(crate) fn begin_execution_for(
         &mut self,
         run_id: RunId,
         task_id: TaskId,
@@ -1889,6 +2016,135 @@ mod tests {
         let e = store.evidence(run, task).unwrap();
         assert_eq!(e.artifacts.len(), 1);
         assert_eq!(e.checks.len(), 1);
+    }
+
+    /// R4：过期的租约不能调用 claim 派发，且不递增 attempts。
+    #[test]
+    fn claim_execution_rejects_expired_lease() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = plan();
+        let task = p.tasks[0].id;
+        let run = RunId::new();
+        store.create_run(run, &p, RunState::Draft).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE runs SET state = ?1 WHERE id = ?2",
+                rusqlite::params![json(&RunState::Ready), run.to_string()],
+            )
+            .unwrap();
+        let lease = crate::lease::acquire(&mut store, run, "worker", 1_000, 1_000).unwrap();
+        let err = store
+            .claim_execution(run, task, "worker", lease.generation, 2_001)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::LeaseHeld { ref owner } if owner == "worker"),
+            "{err}"
+        );
+        assert_eq!(store.attempts(run, task).unwrap(), 0);
+    }
+
+    /// R4：只有 Ready/Running/Blocked 的 Run 能进入派发，Pausing/Paused/终态不行。
+    #[test]
+    fn claim_execution_rejects_non_dispatchable_run_states() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = plan();
+        let task = p.tasks[0].id;
+        let run = RunId::new();
+        store.create_run(run, &p, RunState::Draft).unwrap();
+        let lease = crate::lease::acquire(&mut store, run, "worker", 1_000, 30_000).unwrap();
+        for state in [
+            RunState::Pausing,
+            RunState::Paused,
+            RunState::Reviewing,
+            RunState::Accepted,
+            RunState::Failed,
+            RunState::Cancelled,
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE runs SET state = ?1 WHERE id = ?2",
+                    rusqlite::params![json(&state), run.to_string()],
+                )
+                .unwrap();
+            let err = store
+                .claim_execution(run, task, "worker", lease.generation, 2_000)
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::NotDispatchable { entity: "run", .. }),
+                "{state:?}: {err}"
+            );
+        }
+    }
+
+    /// 待派发任务白名单：只允许 Pending/Ready。
+    #[test]
+    fn claim_execution_rejects_non_pending_task_states() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = plan();
+        let task = p.tasks[0].id;
+        let run = RunId::new();
+        store.create_run(run, &p, RunState::Draft).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE runs SET state = ?1 WHERE id = ?2",
+                rusqlite::params![json(&RunState::Ready), run.to_string()],
+            )
+            .unwrap();
+        let lease = crate::lease::acquire(&mut store, run, "worker", 1_000, 30_000).unwrap();
+        for state in [
+            TaskState::Running,
+            TaskState::AwaitingInput,
+            TaskState::Succeeded,
+            TaskState::Failed,
+            TaskState::Skipped,
+            TaskState::Cancelled,
+        ] {
+            store.set_task_state_raw(run, task, state).unwrap();
+            let err = store
+                .claim_execution(run, task, "worker", lease.generation, 2_000)
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::NotDispatchable { entity: "task", .. }),
+                "{state:?}: {err}"
+            );
+        }
+    }
+
+    /// claim 成功时 atomic 分配执行身份并写 visible 的派发事件。
+    #[test]
+    fn claim_execution_dispatches_and_writes_event() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = plan();
+        let task = p.tasks[0].id;
+        let run = RunId::new();
+        store.create_run(run, &p, RunState::Draft).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE runs SET state = ?1 WHERE id = ?2",
+                rusqlite::params![json(&RunState::Ready), run.to_string()],
+            )
+            .unwrap();
+        store
+            .set_task_state_raw(run, task, TaskState::Ready)
+            .unwrap();
+        let lease = crate::lease::acquire(&mut store, run, "worker", 1_000, 30_000).unwrap();
+        let exec = store
+            .claim_execution(run, task, "worker", lease.generation, 2_000)
+            .unwrap();
+        assert_eq!(exec.attempt, 1);
+        assert_eq!(exec.generation, lease.generation);
+        assert_eq!(store.attempts(run, task).unwrap(), 1);
+        let events = store.events(run).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "task.dispatched" && event.task_id == Some(task)),
+            "{events:?}"
+        );
     }
 }
 

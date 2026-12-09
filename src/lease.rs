@@ -167,12 +167,13 @@ pub fn renew(
     store: &mut Store,
     run_id: RunId,
     owner: &str,
+    generation: u64,
     now: i64,
     ttl_millis: i64,
 ) -> LeaseResult<Lease> {
     let ttl = ttl_millis.max(1_000);
     let expires = now.saturating_add(ttl);
-    if store.renew_lease(run_id, owner, expires)? {
+    if store.renew_lease(run_id, owner, generation, expires)? {
         Ok(Lease {
             owner: owner.to_string(),
             generation: store.generation(run_id)?,
@@ -190,8 +191,13 @@ pub fn renew(
 }
 
 /// 释放：条件 UPDATE，只释放自己的。
-pub fn release(store: &mut Store, run_id: RunId, owner: &str) -> StoreResult<bool> {
-    store.release_lease(run_id, owner)
+pub fn release(
+    store: &mut Store,
+    run_id: RunId,
+    owner: &str,
+    generation: u64,
+) -> StoreResult<bool> {
+    store.release_lease(run_id, owner, generation)
 }
 
 #[cfg(test)]
@@ -248,9 +254,10 @@ mod tests {
     fn only_owner_can_renew() {
         let (mut store, run) = setup();
         acquire(&mut store, run, "a", 1_000, 5_000).unwrap();
-        let renewed = renew(&mut store, run, "a", 2_000, 5_000).unwrap();
+        let lease = store.lease(run).unwrap().unwrap();
+        let renewed = renew(&mut store, run, "a", lease.generation, 2_000, 5_000).unwrap();
         assert!(renewed.expires_at_millis > 1_000 + 5_000);
-        let err = renew(&mut store, run, "b", 2_000, 5_000).unwrap_err();
+        let err = renew(&mut store, run, "b", lease.generation, 2_000, 5_000).unwrap_err();
         assert!(matches!(err, LeaseError::Held { .. }), "{err}");
     }
 
@@ -259,9 +266,33 @@ mod tests {
     fn only_owner_can_release() {
         let (mut store, run) = setup();
         acquire(&mut store, run, "a", 1_000, 30_000).unwrap();
-        assert!(!release(&mut store, run, "b").unwrap(), "他人不能释放");
-        assert!(release(&mut store, run, "a").unwrap());
+        let lease = store.lease(run).unwrap().unwrap();
+        assert!(
+            !release(&mut store, run, "b", lease.generation).unwrap(),
+            "他人不能释放"
+        );
+        assert!(release(&mut store, run, "a", lease.generation).unwrap());
         assert!(store.lease(run).unwrap().is_none());
+    }
+
+    /// R4：同名 owner 重获之后，旧代持有者不能续租/释放新代租约。
+    #[test]
+    fn old_generation_cannot_renew_or_release_new_lease() {
+        let (mut store, run) = setup();
+        let old = acquire(&mut store, run, "a", 1_000, 1_000).unwrap();
+        let new = acquire(&mut store, run, "a", 3_000, 30_000).unwrap();
+        assert!(new.generation > old.generation);
+        let before = store.lease(run).unwrap().unwrap();
+
+        let err = renew(&mut store, run, "a", old.generation, 3_100, 30_000).unwrap_err();
+        assert!(matches!(err, LeaseError::Held { .. }), "{err}");
+        assert_eq!(store.lease(run).unwrap().unwrap(), before);
+
+        assert!(
+            !release(&mut store, run, "a", old.generation).unwrap(),
+            "旧代不能释放新代租约"
+        );
+        assert_eq!(store.lease(run).unwrap().unwrap(), before);
     }
 
     /// 心跳续租使长任务期间租约不过期。
@@ -273,7 +304,8 @@ mod tests {
         // 模拟心跳：每 ttl/3 续一次，跨过 3 个周期
         for i in 1..=3 {
             let now = i * (ttl / 3);
-            renew(&mut store, run, "a", now, ttl).unwrap();
+            let generation = store.generation(run).unwrap();
+            renew(&mut store, run, "a", generation, now, ttl).unwrap();
             // 其他实例始终抢不到
             assert!(matches!(
                 acquire(&mut store, run, "b", now, ttl),

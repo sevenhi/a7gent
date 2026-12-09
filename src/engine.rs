@@ -205,6 +205,7 @@ pub struct Engine<'a> {
     run_id: RunId,
     plan: Plan,
     clock: Box<dyn FnMut() -> i64 + Send + 'a>,
+    lease_clock: crate::lease::LeaseClock,
     /// 持有的执行租约（M5）。`None` 表示未启用租约（单实例场景）。
     lease: Option<crate::lease::Lease>,
     /// 执行检查与脚本的工作目录。
@@ -857,6 +858,7 @@ impl<'a> Engine<'a> {
             run_id,
             plan,
             clock: Box::new(now_millis),
+            lease_clock: crate::lease::LeaseClock::new(),
             lease: None,
             workspace: None,
             cancellation_db: None,
@@ -889,13 +891,24 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn lease_now(&mut self) -> i64 {
+        self.lease_clock.now_lease_ms()
+    }
+
     /// 续租（由心跳调用）。
     pub fn renew_lease(&mut self, ttl_millis: i64) -> Result<bool, EngineError> {
         let Some(lease) = self.lease.clone() else {
             return Ok(false);
         };
-        let now = (self.clock)();
-        match crate::lease::renew(self.store, self.run_id, &lease.owner, now, ttl_millis) {
+        let now = self.lease_now();
+        match crate::lease::renew(
+            self.store,
+            self.run_id,
+            &lease.owner,
+            lease.generation,
+            now,
+            ttl_millis,
+        ) {
             Ok(l) => {
                 self.lease = Some(l);
                 Ok(true)
@@ -908,7 +921,7 @@ impl<'a> Engine<'a> {
     /// 释放租约。
     pub fn release_lease(&mut self) -> Result<(), EngineError> {
         if let Some(lease) = self.lease.take() {
-            crate::lease::release(self.store, self.run_id, &lease.owner)?;
+            crate::lease::release(self.store, self.run_id, &lease.owner, lease.generation)?;
         }
         Ok(())
     }
@@ -2365,7 +2378,8 @@ impl<'a> Engine<'a> {
         reason: &str,
         _report: &mut StepReport,
     ) -> Result<bool, EngineError> {
-        if let Some(lease) = &self.lease {
+        if let Some(lease) = self.lease.clone() {
+            let now = self.lease_now();
             let current = self.store.lease(self.run_id)?;
             if current.as_ref().is_none_or(|current| {
                 current.owner != lease.owner || current.generation != lease.generation
@@ -2373,6 +2387,12 @@ impl<'a> Engine<'a> {
                 return Err(EngineError::LeaseHeld(
                     current.map_or_else(|| "无人持有".into(), |lease| lease.owner),
                 ));
+            }
+            if current
+                .as_ref()
+                .is_some_and(|current| current.expires_at_millis <= now)
+            {
+                return Err(EngineError::LeaseHeld(lease.owner));
             }
         }
         let current = self
@@ -2448,13 +2468,18 @@ impl<'a> Engine<'a> {
         &mut self,
         task_id: TaskId,
     ) -> Result<crate::domain::ExecutionId, EngineError> {
-        let expected = self
-            .lease
-            .as_ref()
-            .map(|lease| (lease.owner.as_str(), lease.generation));
-        Ok(self
-            .store
-            .begin_execution_for(self.run_id, task_id, expected)?)
+        if let Some(lease) = self.lease.clone() {
+            let now = self.lease_now();
+            Ok(self.store.claim_execution(
+                self.run_id,
+                task_id,
+                &lease.owner,
+                lease.generation,
+                now,
+            )?)
+        } else {
+            Ok(self.store.begin_execution(self.run_id, task_id)?)
+        }
     }
 
     fn link_reproduction(
