@@ -141,6 +141,41 @@ impl WorkspaceFingerprint {
     }
 }
 
+/// 执行前后的指纹比较：可比且未变化时不需要回退到 Git 状态判断。
+fn diff_window(
+    required: bool,
+    before: Option<WorkspaceFingerprint>,
+    after: Option<WorkspaceFingerprint>,
+) -> Option<DiffWindow> {
+    required.then(|| match (before, after) {
+        (Some(before), Some(after)) if before == after => DiffWindow::Unchanged,
+        _ => DiffWindow::Fallback,
+    })
+}
+
+/// 脚本与 Agent 线程共用同一并发上限：否则混合计划的并行度会超出 Plan.max_parallel。
+fn acquire_permit(permits: &std::sync::Mutex<usize>) {
+    loop {
+        {
+            let mut available = permits
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *available > 0 {
+                *available -= 1;
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// 先释放槽位，再回传结果：两条路径一致。
+fn release_permit(permits: &std::sync::Mutex<usize>) {
+    *permits
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+}
+
 fn hash_bytes_into(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {
         *hash ^= u64::from(*byte);
@@ -185,9 +220,6 @@ pub struct Engine<'a> {
     mailbox: MailboxRegistry,
     cancels: CancelRegistry,
 }
-
-type ReadyWork = Vec<Job>;
-type ReadyIds = Vec<TaskId>;
 
 struct FinishedJob {
     job: Job,
@@ -253,7 +285,7 @@ struct ThreadBackend<'factory> {
     executions: std::collections::BTreeMap<TaskId, crate::domain::ExecutionId>,
     threads: Vec<(TaskId, std::thread::JoinHandle<()>)>,
     pending: std::collections::BTreeSet<TaskId>,
-    results: std::collections::BTreeMap<TaskId, ThreadPayload>,
+    results: std::collections::BTreeMap<TaskId, ThreadMessage>,
     rework_upstream: Option<TaskId>,
     deadline_exceeded: bool,
 }
@@ -275,15 +307,19 @@ impl<'exec> InlineBackend<'exec> {
         &mut self,
         engine: &mut Engine<'_>,
         sink: &mut dyn crate::runtime::ProcessSink,
-        job: InlineJob,
+        job: Job,
     ) -> Result<FinishedJob, EngineError> {
-        let task = job.task;
+        let Job {
+            task,
+            exec_id,
+            links: reproduction_links,
+            mailbox,
+            upstream,
+            registration,
+            cancel,
+            diff_window: _,
+        } = job;
         let id = task.id;
-        let exec_id = job.exec_id;
-        let reproduction_links = job.links;
-        let mailbox = job.mailbox;
-        let upstream = job.upstream;
-        let cancel = job.cancel;
         // 取消轮询器覆盖整个可取消区间：执行 + 引擎检查。
         // 与 `registration` 一样保留到 settle 返回，负责取消清理。
         let _poller = engine.spawn_cancellation_poller(cancel.clone());
@@ -294,53 +330,11 @@ impl<'exec> InlineBackend<'exec> {
         let diff_required = engine.workspace.is_some() && Engine::wants_diff(&task);
 
         // Script 节点：引擎直接执行，**不经过 Executor**（M7）。
-        let outcome = if let crate::plan::TaskKind::Script {
-            body,
-            timeout_secs,
-            outputs,
-        } = &task.kind
-        {
-            let Some(ws) = engine.workspace.clone() else {
-                return Err(EngineError::Store(format!(
-                    "任务「{}」是脚本节点，但未指定 workspace；\
-                     用 Engine::with_workspace() 明确脚本在哪执行",
-                    task.title
-                )));
-            };
-            let body = body.clone();
-            let outputs = outputs.clone();
-            let title = task.title.clone();
-            let rerun = Engine::rerun_check_ids(&task, &reproduction_links);
-            let run = crate::runner::run_script_cancellable(
-                &body,
-                *timeout_secs,
-                &outputs,
-                &ws,
-                Some(&cancel),
-            );
-            let event = crate::runtime::ProcessEvent::new(
-                0,
-                crate::runtime::Activity::RunningCommand,
-                format!(
-                    "脚本: {} · {}",
-                    title,
-                    if run.passed { "通过" } else { "失败" }
-                ),
-            );
+        let outcome = if let crate::plan::TaskKind::Script { .. } = &task.kind {
+            let (outcome, event) = engine.run_script_task(&task, &reproduction_links, &cancel)?;
             // 内联后端实时送达 sink；事件仍保留给 settle 落库。
             sink.on_event(id, &event);
-            let events = vec![(id, event)];
-            Ok((
-                Engine::script_outcome(
-                    &task,
-                    id,
-                    &run,
-                    &outputs,
-                    &rerun,
-                    Engine::script_self_report(&run),
-                ),
-                events,
-            ))
+            Ok((outcome, vec![(id, event)]))
         } else {
             let supports_mailbox = self.exec.supports_mailbox();
             let run_id = engine.run_id;
@@ -369,14 +363,7 @@ impl<'exec> InlineBackend<'exec> {
         } else {
             None
         };
-        let diff_window = if diff_required {
-            match (diff_baseline, diff_after) {
-                (Some(before), Some(after)) if before == after => Some(DiffWindow::Unchanged),
-                _ => Some(DiffWindow::Fallback),
-            }
-        } else {
-            None
-        };
+        let diff_window = diff_window(diff_required, diff_baseline, diff_after);
         let payload = outcome.map_err(|error| {
             if deadline.timed_out() {
                 format!("超过 {} 秒任务时限；{error}", task.timeout_secs)
@@ -391,7 +378,7 @@ impl<'exec> InlineBackend<'exec> {
                 links: reproduction_links,
                 mailbox,
                 upstream,
-                registration: job.registration,
+                registration,
                 cancel,
                 diff_window,
             },
@@ -401,52 +388,13 @@ impl<'exec> InlineBackend<'exec> {
     }
 }
 
-struct InlineJob {
-    task: TaskSpec,
-    exec_id: crate::domain::ExecutionId,
-    links: Vec<crate::domain::ReproductionLink>,
-    mailbox: Vec<crate::store::MailboxMessage>,
-    upstream: Vec<UpstreamInput>,
-    registration: crate::executor::CancelRegistration,
-    cancel: crate::executor::CancelToken,
-}
-
-impl From<Job> for InlineJob {
-    fn from(job: Job) -> Self {
-        Self {
-            task: job.task,
-            exec_id: job.exec_id,
-            links: job.links,
-            mailbox: job.mailbox,
-            upstream: job.upstream,
-            registration: job.registration,
-            cancel: job.cancel,
-        }
-    }
-}
-
-impl From<InlineJob> for Job {
-    fn from(job: InlineJob) -> Self {
-        Self {
-            task: job.task,
-            exec_id: job.exec_id,
-            links: job.links,
-            mailbox: job.mailbox,
-            upstream: job.upstream,
-            registration: job.registration,
-            cancel: job.cancel,
-            diff_window: None,
-        }
-    }
-}
-
 impl<'exec> ExecutionBackend for InlineBackend<'exec> {
-    type Work = ReadyIds;
+    type Work = Vec<TaskId>;
 
     fn launch(
         &mut self,
         _engine: &mut Engine<'_>,
-        work: ReadyIds,
+        work: Vec<TaskId>,
         _report: &mut StepReport,
     ) -> Result<(), EngineError> {
         self.ready = work;
@@ -472,7 +420,7 @@ impl<'exec> ExecutionBackend for InlineBackend<'exec> {
         };
         self.ready.remove(0);
 
-        Ok(Some(self.execute(engine, sink, InlineJob::from(job))?))
+        Ok(Some(self.execute(engine, sink, job)?))
     }
 
     fn cancel_pending(&mut self, _rework: Option<TaskId>) {}
@@ -497,8 +445,6 @@ type ThreadMessage = (
     Vec<crate::store::MailboxMessage>,
     Option<DiffWindow>,
 );
-
-type ThreadPayload = ThreadMessage;
 
 impl<'factory> ThreadBackend<'factory> {
     fn new(
@@ -536,24 +482,9 @@ impl<'factory> ThreadBackend<'factory> {
             return Ok(());
         };
         let permits = self.permits.clone();
-        if let crate::plan::TaskKind::Script {
-            body,
-            timeout_secs,
-            outputs,
-        } = &task.kind
-        {
-            let Some(ws) = engine.workspace.clone() else {
-                return Err(EngineError::Store(format!(
-                    "任务「{}」是脚本节点，但未指定 workspace；\
-                     用 Engine::with_workspace() 明确脚本在哪执行",
-                    task.title
-                )));
-            };
-            let body = body.clone();
-            let outputs = outputs.clone();
+        if let crate::plan::TaskKind::Script { timeout_secs, .. } = &task.kind {
             let timeout_secs = *timeout_secs;
             let cancel = job_cancel.clone();
-            let title = task.title.clone();
             let task_timeout_secs = task.timeout_secs;
             let rerun = Engine::rerun_check_ids(
                 &task,
@@ -564,70 +495,26 @@ impl<'factory> ThreadBackend<'factory> {
             );
             let mut sink_events = Vec::new();
             let poller = engine.spawn_cancellation_poller(cancel.clone());
+            // Script 节点只能在工作目录下执行；与串行路径共用同一校验。
+            let ws = engine.script_workspace(&task)?;
             let thread = std::thread::Builder::new()
                 .name(format!("a7-script-{id}"))
                 .spawn(move || {
-                    // 脚本与 Agent 共用同一并发上限：否则混合计划的并行度会超出 Plan.max_parallel。
-                    loop {
-                        {
-                            let mut available = permits
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if *available > 0 {
-                                *available -= 1;
-                                break;
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
+                    acquire_permit(&permits);
                     if cancel.is_cancelled() {
-                        {
-                            let mut available = permits
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            *available += 1;
-                        }
+                        release_permit(&permits);
                         let _ = tx.send((id, exec_id, Err("脚本已取消".into()), mailbox, None));
                         return;
                     }
                     let deadline =
                         crate::executor::spawn_deadline_watch(cancel.clone(), task_timeout_secs);
-                    let run = crate::runner::run_script_cancellable(
-                        &body,
-                        timeout_secs,
-                        &outputs,
-                        &ws,
-                        Some(&cancel),
-                    );
+                    let (outcome, event) =
+                        Engine::run_script_body(&task, timeout_secs, &ws, &rerun, &cancel);
                     deadline.disarm();
                     drop(poller);
-                    sink_events.push((
-                        id,
-                        crate::runtime::ProcessEvent::new(
-                            0,
-                            crate::runtime::Activity::RunningCommand,
-                            format!(
-                                "脚本: {} · {}",
-                                title,
-                                if run.passed { "通过" } else { "失败" }
-                            ),
-                        ),
-                    ));
-                    let outcome = Engine::script_outcome(
-                        &task,
-                        id,
-                        &run,
-                        &outputs,
-                        &rerun,
-                        Engine::script_self_report(&run),
-                    );
+                    sink_events.push((id, event));
                     // 先释放槽位，再回传结果：与 Agent 线程一致。
-                    {
-                        let mut available = permits
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        *available += 1;
-                    }
+                    release_permit(&permits);
                     let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox, None));
                 })
                 .map_err(|e| EngineError::Store(format!("无法创建脚本线程: {e}")))?;
@@ -654,17 +541,7 @@ impl<'factory> ThreadBackend<'factory> {
         let thread = std::thread::Builder::new()
             .name(format!("a7-task-{id}"))
             .spawn(move || {
-                // 等待一个空闲槽位。
-                loop {
-                    {
-                        let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
-                        if *p > 0 {
-                            *p -= 1;
-                            break;
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
+                acquire_permit(&permits);
                 let mut exec = exec;
                 let mut buf = crate::runtime::CollectingSink::default();
                 let cancel_inner = cancel.clone();
@@ -698,22 +575,9 @@ impl<'factory> ThreadBackend<'factory> {
                 let diff_after = diff_ws
                     .as_deref()
                     .and_then(WorkspaceFingerprint::try_capture);
-                let diff_required = diff_ws.is_some();
-                let diff_window = if diff_required {
-                    match (diff_before, diff_after) {
-                        (Some(before), Some(after)) if before == after => {
-                            Some(DiffWindow::Unchanged)
-                        }
-                        _ => Some(DiffWindow::Fallback),
-                    }
-                } else {
-                    None
-                };
+                let diff_window = diff_window(diff_ws.is_some(), diff_before, diff_after);
                 // 先释放槽位，再回传结果。
-                {
-                    let mut p = permits.lock().unwrap_or_else(|e| e.into_inner());
-                    *p += 1;
-                }
+                release_permit(&permits);
                 let _ = tx.send((id, exec_id, payload, mailbox, diff_window));
                 drop(poller);
             })
@@ -765,44 +629,29 @@ impl<'factory> ThreadBackend<'factory> {
 }
 
 impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
-    type Work = ReadyWork;
+    type Work = Vec<Job>;
 
     fn launch(
         &mut self,
         engine: &mut Engine<'_>,
-        work: ReadyWork,
+        work: Vec<Job>,
         _report: &mut StepReport,
     ) -> Result<(), EngineError> {
-        for job in work {
+        for mut job in work {
             let id = job.task.id;
-            let Job {
-                task,
-                exec_id,
-                links,
-                mailbox,
-                upstream,
-                registration,
-                cancel,
-                diff_window,
-            } = job;
-            self.registrations.insert(id, registration);
-            self.cancels.insert(id, cancel.clone());
-            self.links_by_task.insert(id, links);
-            self.executions.insert(id, exec_id);
+            self.registrations.insert(
+                id,
+                std::mem::replace(
+                    &mut job.registration,
+                    crate::executor::CancelRegistration::no_op(),
+                ),
+            );
+            self.cancels.insert(id, job.cancel.clone());
+            self.links_by_task
+                .insert(id, std::mem::take(&mut job.links));
+            self.executions.insert(id, job.exec_id);
             self.pending.insert(id);
-            self.spawn(
-                engine,
-                Job {
-                    task,
-                    exec_id,
-                    links: Vec::new(),
-                    mailbox,
-                    upstream,
-                    registration: crate::executor::CancelRegistration::no_op(),
-                    cancel,
-                    diff_window,
-                },
-            )?;
+            self.spawn(engine, job)?;
         }
         drop(self.tx.take());
         Ok(())
@@ -814,15 +663,16 @@ impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
         _sink: &mut dyn crate::runtime::ProcessSink,
         _report: &mut StepReport,
     ) -> Result<Option<FinishedJob>, EngineError> {
+        // 本波任务按计划顺序排列；plan 不可变、pending 只缩不增，无需每轮重算。
+        let order: Vec<TaskId> = engine
+            .plan
+            .tasks
+            .iter()
+            .map(|task| task.id)
+            .filter(|id| self.pending.contains(id))
+            .collect();
         loop {
-            let order = engine
-                .plan
-                .tasks
-                .iter()
-                .map(|task| task.id)
-                .filter(|id| self.pending.contains(id))
-                .collect::<Vec<_>>();
-            if let Some(&task_id) = order.first() {
+            if let Some(&task_id) = order.iter().find(|id| self.pending.contains(id)) {
                 if let Some((_, exec_id, payload, mailbox, diff_window)) =
                     self.results.remove(&task_id)
                 {
@@ -897,12 +747,7 @@ impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
     ) -> Result<StepReport, EngineError> {
         engine.end_wave(
             self.pending,
-            self.results
-                .into_iter()
-                .map(|(id, (_, exec_id, payload, mailbox, diff_window))| {
-                    (id, (exec_id, payload, mailbox, diff_window))
-                })
-                .collect(),
+            self.results,
             self.executions,
             self.links_by_task,
             self.cancels,
@@ -1352,6 +1197,74 @@ impl<'a> Engine<'a> {
         )
     }
 
+    /// Script 节点只能在显式配置的工作目录下执行；两条路径共用同一校验。
+    fn script_workspace(
+        &self,
+        task: &crate::plan::TaskSpec,
+    ) -> Result<std::path::PathBuf, EngineError> {
+        self.workspace.clone().ok_or_else(|| {
+            EngineError::Store(format!(
+                "任务「{}」是脚本节点，但未指定 workspace；\
+             用 Engine::with_workspace() 明确脚本在哪执行",
+                task.title
+            ))
+        })
+    }
+
+    /// 执行脚本体并合成过程事件；两条路径共用，事件内容一致。
+    fn run_script_body(
+        task: &crate::plan::TaskSpec,
+        timeout_secs: u64,
+        ws: &std::path::Path,
+        rerun: &std::collections::BTreeSet<String>,
+        cancel: &crate::executor::CancelToken,
+    ) -> (crate::executor::TaskOutcome, crate::runtime::ProcessEvent) {
+        let crate::plan::TaskKind::Script { body, outputs, .. } = &task.kind else {
+            unreachable!("script task expected")
+        };
+        let run =
+            crate::runner::run_script_cancellable(body, timeout_secs, outputs, ws, Some(cancel));
+        let event = crate::runtime::ProcessEvent::new(
+            0,
+            crate::runtime::Activity::RunningCommand,
+            format!(
+                "脚本: {} · {}",
+                task.title,
+                if run.passed { "通过" } else { "失败" }
+            ),
+        );
+        let outcome = Self::script_outcome(
+            task,
+            task.id,
+            &run,
+            outputs,
+            rerun,
+            Self::script_self_report(&run),
+        );
+        (outcome, event)
+    }
+
+    /// 串行路径：执行脚本并合成 TaskOutcome 与过程事件。
+    fn run_script_task(
+        &self,
+        task: &crate::plan::TaskSpec,
+        links: &[crate::domain::ReproductionLink],
+        cancel: &crate::executor::CancelToken,
+    ) -> Result<(crate::executor::TaskOutcome, crate::runtime::ProcessEvent), EngineError> {
+        let ws = self.script_workspace(task)?;
+        let crate::plan::TaskKind::Script { timeout_secs, .. } = &task.kind else {
+            unreachable!("script task expected")
+        };
+        let rerun = Self::rerun_check_ids(task, links);
+        Ok(Self::run_script_body(
+            task,
+            *timeout_secs,
+            &ws,
+            &rerun,
+            cancel,
+        ))
+    }
+
     /// 脚本体自身成败对应的 Engine After 记录：`check_id` 固定为 `"script"`；
     /// 需要按声明的 check_id 落证时，由 `script_outcome` 改写。
     fn script_check(run: &crate::runner::ScriptRun) -> crate::domain::CheckResult {
@@ -1438,8 +1351,7 @@ impl<'a> Engine<'a> {
     /// 返回后如果 `run_state` 仍是 `Running`，应再次调用本方法直到 `is_terminal`
     /// 或 `AwaitingHuman`。
     pub fn step(&mut self, exec: &mut dyn Executor) -> Result<StepReport, EngineError> {
-        let mut sink = crate::runtime::NoopSink;
-        self.step_with_sink(exec, &mut sink)
+        self.step_with_sink(exec, &mut crate::runtime::NoopSink)
     }
 
     /// 带过程事件的推进：执行器上报的每条事件都会写进时间线。
@@ -1556,15 +1468,7 @@ impl<'a> Engine<'a> {
     fn end_wave(
         &mut self,
         mut pending: std::collections::BTreeSet<TaskId>,
-        mut results: std::collections::BTreeMap<
-            TaskId,
-            (
-                crate::domain::ExecutionId,
-                TaskResult,
-                Vec<crate::store::MailboxMessage>,
-                Option<DiffWindow>,
-            ),
-        >,
+        mut results: std::collections::BTreeMap<TaskId, ThreadMessage>,
         executions: std::collections::BTreeMap<TaskId, crate::domain::ExecutionId>,
         mut links_by_task: std::collections::BTreeMap<TaskId, Vec<crate::domain::ReproductionLink>>,
         cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken>,
@@ -1642,7 +1546,7 @@ impl<'a> Engine<'a> {
         let mut unfinished: Vec<(TaskId, crate::domain::ExecutionId)> = results
             .into_iter()
             .filter(|(id, _)| pending.contains(id))
-            .map(|(id, (exec_id, ..))| (id, exec_id))
+            .map(|(id, (_, exec_id, ..))| (id, exec_id))
             .collect();
         if deadline_exceeded {
             for id in &pending {

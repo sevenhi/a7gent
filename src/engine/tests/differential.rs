@@ -382,8 +382,8 @@ fn normalize_events(events: &[EventEnvelope], plan: &Plan) -> Vec<NormalizedEven
             if event.kind == "task.state_changed" {
                 return false;
             }
-            // S6：过程事件只承诺送达 sink。串行 step 使用 NoopSink，
-            // 线程后端则缓冲 task.activity 后回放落库。
+            // S6：过程事件只承诺送达 sink。串行与并行现在都把 task.activity 落库
+            //（内联后端实时送 sink，线程后端缓冲后回放）；事件条数与顺序不比较。
             if event.kind == "task.activity" {
                 return false;
             }
