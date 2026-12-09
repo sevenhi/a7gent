@@ -46,7 +46,7 @@ a7gent 是一个流程驱动的多 Agent 工作台：用户给出目标，系统
 ## 核心特性
 
 - **门禁化工作流** —— 复现门禁要求"前失败后通过"，缺证据不算成功，人工门禁只能由控制面放行
-- **状态持久化** —— 状态与事件同事务写入 SQLite，`run --db` 与 `serve --db` 读同一份数据；目前没有续跑命令
+- **状态持久化** —— 状态与事件同事务写入 SQLite，`run --db` 与 `serve --db` 读同一份数据，`resume` / `show` 读回并续跑
 - **真实并行** —— 只读任务并行、写入任务串行，并发下事件顺序确定
 - **双 Agent 运行时** —— Codex 与 Claude Code 的协议差异全部收敛在 parser 内，事件形状统一
 - **过程可视化** —— 事件来自真实运行录制的 fixture（不是从文档猜的），`summary` 给人看、`detail` 给机器看
@@ -83,11 +83,30 @@ cargo install --path . --locked
 用脚本化证据验证调度与门禁链路，无需任何 Agent CLI：
 
 ```bash
-cargo run -- run bug-fix "修复滚动抖动" --approve
+cargo run -- run bug-fix "修复滚动抖动"
+cargo run -- run bug-fix "修复滚动抖动" --yes --approve --accept
 ```
 
-`--approve` 会自动放行所有人工门禁并直接验收。去掉它，运行会停在第一道人工门禁，
-以退出码 3 结束并打印等待确认的任务；目前没有续跑命令，这样的运行不能接着执行。
+`run` 默认只生成并打印计划，不执行；加 `--yes` 才执行。`--approve` 只自动放行所有人工门禁、
+不再兼验收，`--accept` 在到达待验收后执行最终验收。去掉 `--yes` 只会打印计划。
+
+也可以先导出计划、人工修改后用 `run --plan <file>` 执行；计划里包含递归删除、`sudo`、
+`curl … | sh`、写系统路径等危险命令时，CLI 会逐行标注规则名并默认拒绝，确认风险后
+加 `--yes` 才执行：
+
+```bash
+cargo run -- run feature "加分页" > plan.json
+# 编辑 plan.json 后显式执行
+cargo run -- run --plan plan.json --yes --cwd /path/to/repo
+```
+
+使用 `--db` 持久化后，进程退出也能用 `resume` 接着跑、用 `show` 只读查看：
+
+```bash
+cargo run -- run bug-fix "修复滚动抖动" --yes --db ./a7gent.db
+cargo run -- resume <run-id> --db ./a7gent.db --yes --approve --accept
+cargo run -- show <run-id> --db ./a7gent.db
+```
 
 ### 真实模式
 
@@ -95,13 +114,13 @@ cargo run -- run bug-fix "修复滚动抖动" --approve
 
 ```bash
 # Codex
-cargo run -- run investigation "说明 lib.rs 做什么" --real --cwd /path/to/repo --approve
+cargo run -- run investigation "说明 lib.rs 做什么" --real --cwd /path/to/repo --yes --approve --accept
 
 # Claude Code
-cargo run -- run investigation "说明 lib.rs 做什么" --claude --cwd /path/to/repo --approve
+cargo run -- run investigation "说明 lib.rs 做什么" --claude --cwd /path/to/repo --yes --approve --accept
 
 # 并行执行 + 持久化
-cargo run -- run feature "加分页" --real --cwd . --parallel 4 --db ./a7gent.db --approve
+cargo run -- run feature "加分页" --real --cwd . --parallel 4 --db ./a7gent.db --yes --approve --accept
 ```
 
 输出示例（每一步都是人能读懂的一句话，不是原始 JSON）：
@@ -181,10 +200,12 @@ ProcessEvent { seq, activity, summary, detail }
 
 - **中间人工门禁放行后运行无法继续** —— `run` 进程退出后经 Web 放行，后续任务一直停在 Pending；
   `bug-fix` 与 `feature` 模板必然如此，只有 `investigation` 模板能经 Web 走完
-- **没有执行所有权** —— `run` 不获取租约，不要用两个进程同时操作同一个数据库里的同一个 Run
 - **并行任务共享同一工作区** —— 兄弟任务在某任务执行期间写入的改动，可能被算入该任务的 diff
 - **未知参数被静默忽略** —— 例如把 `--parallel` 拼错，命令照常以串行执行
-- **`--approve` 是演示语义** —— 它自动放行全部人工门禁并直接验收，不是人工在环
+- **进程崩溃后接管有粗粒度延迟** —— 租约 TTL 取 `max(默认 TTL, 单任务 timeout)` 再加余量，其他进程需等整段 TTL 才能接管
+- **串行长任务没有独立心跳** —— 主循环只在波次间隙内联续租，靠 TTL 覆盖单任务维持所有权
+- **文件锁与 DB 租约是两把锁** —— symlink 指向与嵌套目录可以绕过单写者文件锁
+- **提交侧过期校验必要而非充分** —— 剩余窗口由 generation 栅栏、文件锁与失租自我终止共同兜底
 
 以下问题已在 S0 补丁批修复：用户目标现在无条件注入每个任务的 prompt；`diff` 工件由 Core
 从真实 Git 采集，Agent 自述只登记为 `report`；Agent 进程的 stderr 持续排空，每任务有整体
@@ -203,6 +224,12 @@ M12' 已完成单一执行循环收敛：串行与并行入口共用同一条波
 Run 状态收敛各自只有一份实现；线程后端仍保留 600 秒波次截止，作为不响应取消的
 执行器兜底。
 
+M13' 已完成执行所有权与人工在环续跑：`claim` / `renew` / `release` 关闭 R4 缺口，
+提交侧也在 owner + generation 之外校验租约未过期；执行配置（workspace / runtime /
+deadline）随 Run 持久化；`RunSupervisor` 固定「取租约 → 恢复 → 驱动 → 释放」顺序；
+同目录写 Run 有单写者文件锁；`run` 两阶段、`run --plan` 危险命令检测、`--approve` 与
+`--accept` 拆分、`resume` / `show` 已接好。
+
 ## 开发
 
 ```bash
@@ -213,11 +240,11 @@ cargo fmt --check
 
 `cargo test` 默认不访问任何模型。3 项真实模型测试标了 `#[ignore]`，
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
-S0.5 后全量结果为：lib 237 通过、3 忽略；acceptance 34 通过；adapter_contract 15 通过；
-cli_timeout 5 通过；server 16 通过；server_security 5 通过；合计 312 通过、3 忽略。
-M12' 完成后的当前全量结果为：lib 251 通过、3 忽略；acceptance 34 通过；
+M12' 完成后的全量结果为：lib 251 通过、3 忽略；acceptance 34 通过；
 adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；server_security 5 通过；
-合计 326 通过、3 忽略。
+合计 326 通过、3 忽略。M13' 完成后的当前全量结果为：lib 280 通过、3 忽略；
+acceptance 43 通过；adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；
+server_security 5 通过；合计 364 通过、3 忽略。
 
 ### 文档
 
@@ -225,6 +252,7 @@ adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；server_se
 | --- | --- |
 | [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html) | 当前代码深度评审与后续路线：缺陷清单、补丁批、里程碑 |
 | [`docs/M12-EXECUTION-PLAN-2026-12-07.html`](docs/M12-EXECUTION-PLAN-2026-12-07.html) | M12' 单一执行循环收敛的执行流程：切片顺序、语义对照表、差分测试方案 |
+| [`docs/M13-EXECUTION-PLAN-2026-12-09.html`](docs/M13-EXECUTION-PLAN-2026-12-09.html) | M13' 执行所有权最小版 + CLI 续跑：设计决策 D1–D10、逐切片流程与验收映射 |
 | [`docs/PLAN-v1.html`](docs/PLAN-v1.html) | 架构总纲（v1 草案） |
 | [`docs/PLAN-v1-REVIEW.html`](docs/PLAN-v1-REVIEW.html) | 总纲的评审记录 |
 | [`docs/ANALYSIS-loopforge-codexhost.html`](docs/ANALYSIS-loopforge-codexhost.html) | 外部项目分析与取舍依据 |
@@ -234,8 +262,9 @@ README 是仓库里唯一的 Markdown 文档，其余文档一律用 HTML。`PLA
 
 ### Roadmap
 
-S0 止血补丁、S0.5 收尾与 M12' 单一执行循环收敛已完成。下一步是 M13'：补上执行所有权与续跑命令、
-做常驻执行与可信交付、完成开箱与发布。规划器、设备 Fleet、通用 Agent 适配层排在其后。
+S0 止血补丁、S0.5 收尾、M12' 单一执行循环收敛与 M13' 执行所有权 + CLI 续跑已完成。
+下一步是 M14'：做常驻执行与可信交付，随后完成开箱与发布。规划器、设备 Fleet、
+通用 Agent 适配层排在其后。
 里程碑内容与验收标准见 [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html)。
 
 ## 许可证

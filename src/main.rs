@@ -320,7 +320,6 @@ fn drive_supervisor(
 ) -> Result<Option<RunState>, String> {
     let mut sink = CliSink;
     let max_rounds = 512usize;
-    let mut awaiting = Vec::new();
     let ttl = lease_ttl_for_plan(plan);
     let mut approve_plan = options.approve_plan;
     supervisor
@@ -329,67 +328,76 @@ fn drive_supervisor(
     supervisor
         .recover_for_resume(a7gent::engine::now_millis())
         .map_err(|e| format!("续跑恢复失败: {e}"))?;
+    let mut awaiting = {
+        let engine = supervisor
+            .engine()
+            .map_err(|e| format!("初始化引擎失败: {e}"))?;
+        engine
+            .awaiting_tasks()
+            .map_err(|e| format!("读取人工门禁失败: {e}"))?
+    };
 
     let last_state;
     loop {
-        let reports = {
-            let mut engine = supervisor
-                .engine()
-                .map_err(|e| format!("初始化引擎失败: {e}"))?;
-            engine = engine.with_workspace(&options.cwd);
-            if approve_plan {
-                engine
-                    .approve_plan()
-                    .map_err(|e| format!("批准计划失败: {e}"))?;
-                approve_plan = false;
-            }
-            if options.real || options.claude {
-                let factory = CliFactory {
-                    cwd: options.cwd.to_string_lossy().into_owned(),
-                    claude: options.claude,
-                    real: options.real,
-                };
-                if options.parallel > 1 {
-                    drive_parallel_with_sink(
-                        &mut engine,
-                        &factory,
-                        &mut sink,
-                        options.parallel,
-                        max_rounds,
-                    )
-                    .map_err(|e| format!("运行失败: {e}"))?
+        if awaiting.is_empty() {
+            let reports = {
+                let mut engine = supervisor
+                    .engine()
+                    .map_err(|e| format!("初始化引擎失败: {e}"))?;
+                engine = engine.with_workspace(&options.cwd);
+                if approve_plan {
+                    engine
+                        .approve_plan()
+                        .map_err(|e| format!("批准计划失败: {e}"))?;
+                    approve_plan = false;
+                }
+                if options.real || options.claude {
+                    let factory = CliFactory {
+                        cwd: options.cwd.to_string_lossy().into_owned(),
+                        claude: options.claude,
+                        real: options.real,
+                    };
+                    if options.parallel > 1 {
+                        drive_parallel_with_sink(
+                            &mut engine,
+                            &factory,
+                            &mut sink,
+                            options.parallel,
+                            max_rounds,
+                        )
+                        .map_err(|e| format!("运行失败: {e}"))?
+                    } else {
+                        let mut exec = factory.create();
+                        drive_with_sink(&mut engine, exec.as_mut(), &mut sink, max_rounds)
+                            .map_err(|e| format!("运行失败: {e}"))?
+                    }
                 } else {
-                    let mut exec = factory.create();
-                    drive_with_sink(&mut engine, exec.as_mut(), &mut sink, max_rounds)
+                    let mut exec = DemoExecutor::for_plan(plan);
+                    drive_with_sink(&mut engine, &mut exec, &mut sink, max_rounds)
                         .map_err(|e| format!("运行失败: {e}"))?
                 }
-            } else {
-                let mut exec = DemoExecutor::for_plan(plan);
-                drive_with_sink(&mut engine, &mut exec, &mut sink, max_rounds)
-                    .map_err(|e| format!("运行失败: {e}"))?
+            };
+
+            let report = reports
+                .last()
+                .ok_or_else(|| "推进失败：没有产生任何报告".to_string())?;
+
+            supervisor
+                .renew(ttl)
+                .map_err(|e| format!("续租失败（已停止推进）: {e}"))?;
+
+            for id in &report.awaiting_human {
+                if !awaiting.contains(id) {
+                    awaiting.push(*id);
+                }
             }
-        };
-
-        let report = reports
-            .last()
-            .ok_or_else(|| "推进失败：没有产生任何报告".to_string())?;
-
-        supervisor
-            .renew(ttl)
-            .map_err(|e| format!("续租失败（已停止推进）: {e}"))?;
-
-        awaiting.clear();
-        for id in &report.awaiting_human {
-            if !awaiting.contains(id) {
-                awaiting.push(*id);
+            if !options.approve || awaiting.is_empty() {
+                last_state = report.run_state;
+                break;
             }
         }
-        if !options.approve || awaiting.is_empty() {
-            last_state = report.run_state;
-            break;
-        }
 
-        {
+        if options.approve {
             let mut engine = supervisor
                 .engine()
                 .map_err(|e| format!("初始化引擎失败: {e}"))?;
@@ -399,7 +407,16 @@ fn drive_supervisor(
                 }
                 println!("已放行人工门禁: {id}");
             }
+            awaiting.clear();
+            continue;
         }
+
+        last_state = supervisor
+            .store()
+            .run_state(supervisor.run_id())
+            .map_err(|e| format!("读取状态失败: {e}"))?
+            .ok_or_else(|| "run 不存在".to_string())?;
+        break;
     }
 
     if options.accept {
