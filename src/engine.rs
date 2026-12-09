@@ -1563,7 +1563,7 @@ impl<'a> Engine<'a> {
             }
             let reason = "并行执行超过 600 秒，未返回结果".to_string();
             let reproduction_links = links_by_task.remove(&id).unwrap_or_default();
-            if self.commit_task_parts(
+            if self.commit_task(
                 &exec_id,
                 TaskState::Failed,
                 &crate::domain::AgentEvidence::default(),
@@ -1638,7 +1638,7 @@ impl<'a> Engine<'a> {
         let (outcome, events) = match result {
             Ok(outcome) => outcome,
             Err(reason) => {
-                if !self.commit_task_parts(
+                if !self.commit_task(
                     &job.exec_id,
                     TaskState::Failed,
                     &crate::domain::AgentEvidence::default(),
@@ -1749,7 +1749,7 @@ impl<'a> Engine<'a> {
 
         match gate::evaluate(&job.task.gates, &merged, job.exec_id) {
             Ok(()) => {
-                if self.commit_task_parts(
+                if self.commit_task(
                     &job.exec_id,
                     TaskState::Succeeded,
                     agent_increment,
@@ -1766,7 +1766,7 @@ impl<'a> Engine<'a> {
             Err(failures) => {
                 let only_human = failures.len() == 1 && failures[0].gate == "human";
                 if only_human {
-                    self.commit_task_parts(
+                    self.commit_task(
                         &job.exec_id,
                         TaskState::AwaitingInput,
                         agent_increment,
@@ -1785,7 +1785,7 @@ impl<'a> Engine<'a> {
                         .join("; ");
 
                     if let Some(upstream) = job.task.reject_to {
-                        self.commit_task_parts(
+                        self.commit_task(
                             &job.exec_id,
                             TaskState::Failed,
                             agent_increment,
@@ -1815,7 +1815,7 @@ impl<'a> Engine<'a> {
                         return Ok(Settled::Rework(upstream));
                     }
 
-                    self.commit_task_parts(
+                    self.commit_task(
                         &job.exec_id,
                         TaskState::Failed,
                         agent_increment,
@@ -2205,6 +2205,8 @@ impl<'a> Engine<'a> {
             &exec,
             TaskState::Succeeded,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "用户确认",
             &mut report,
         )?;
@@ -2364,37 +2366,15 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    /// 有执行上下文时的状态迁移：走栅栏（`commit_execution`）。
-    ///
-    /// 这是 M1 的接线点。与 `transition_task` 的区别是它校验
-    /// `(generation, attempt)`，迟到的结果会被拒绝而不是覆盖状态。
+    /// 提交一次执行的增量证据。链接基线在同一事务内按原始 attempt 合并。
     #[allow(clippy::too_many_arguments)]
     fn commit_task(
         &mut self,
         exec: &crate::domain::ExecutionId,
         next: TaskState,
-        evidence: &crate::domain::AgentEvidence,
-        reason: &str,
-        _report: &mut StepReport,
-    ) -> Result<bool, EngineError> {
-        self.commit_task_with_source(
-            exec,
-            next,
-            evidence,
-            crate::domain::CheckSource::Agent,
-            reason,
-            _report,
-        )
-    }
-
-    /// 同 [`Self::commit_task`]，但指定证据来源（引擎跑出的检查用 `Engine`）。
-    #[allow(clippy::too_many_arguments)]
-    fn commit_task_with_source(
-        &mut self,
-        exec: &crate::domain::ExecutionId,
-        next: TaskState,
-        evidence: &crate::domain::AgentEvidence,
-        source: crate::domain::CheckSource,
+        agent_evidence: &crate::domain::AgentEvidence,
+        engine_evidence: &crate::domain::AgentEvidence,
+        reproduction_links: &[crate::domain::ReproductionLink],
         reason: &str,
         _report: &mut StepReport,
     ) -> Result<bool, EngineError> {
@@ -2430,76 +2410,8 @@ impl<'a> Engine<'a> {
                 exec.task_id
             )));
         }
-        // 证据**只在 commit_execution 的事务内**合并（B3）：
+        // 证据**只在 commit_execution_parts 的事务内**合并（B3）：
         // 预写会被栅栏拒绝后仍留在历史里，且会与引擎自己产出的证据重复合并。
-        // 来源按调用方给的 `source` 决定——引擎跑出的检查必须是 Engine。
-        let outcome = self.store.commit_execution_with_source(
-            exec,
-            next,
-            evidence,
-            source,
-            "core",
-            "task.state_changed",
-            serde_json::json!({
-                "from": current,
-                "to": next,
-                "reason": reason,
-                "attempt": exec.attempt,
-            }),
-            (self.clock)(),
-        )?;
-        match outcome {
-            crate::domain::CommitOutcome::Committed => Ok(true),
-            crate::domain::CommitOutcome::Rejected { reason } => {
-                // 迟到结果：不报错，但要让人看见（事件已由 store 写入）。
-                eprintln!("执行结果被栅栏拒绝: {reason}");
-                Ok(false)
-            }
-        }
-    }
-
-    /// 提交本次执行的增量证据。链接基线在同一事务内按原始 attempt 合并。
-    #[allow(clippy::too_many_arguments)]
-    fn commit_task_parts(
-        &mut self,
-        exec: &crate::domain::ExecutionId,
-        next: TaskState,
-        agent_evidence: &crate::domain::AgentEvidence,
-        engine_evidence: &crate::domain::AgentEvidence,
-        reproduction_links: &[crate::domain::ReproductionLink],
-        reason: &str,
-        _report: &mut StepReport,
-    ) -> Result<bool, EngineError> {
-        if let Some(lease) = &self.lease {
-            let current = self.store.lease(self.run_id)?;
-            if current.as_ref().is_none_or(|current| {
-                current.owner != lease.owner || current.generation != lease.generation
-            }) {
-                return Err(EngineError::LeaseHeld(
-                    current.map_or_else(|| "无人持有".into(), |lease| lease.owner),
-                ));
-            }
-        }
-        let current = self
-            .store
-            .task_state(self.run_id, exec.task_id)?
-            .unwrap_or(TaskState::Pending);
-        if current == next {
-            return Ok(true);
-        }
-        if !current.can_transition_to(next) {
-            if current.is_terminal() {
-                eprintln!(
-                    "执行结果落在终态 {current:?} 上，已丢弃（task={}）",
-                    exec.task_id
-                );
-                return Ok(false);
-            }
-            return Err(EngineError::Store(format!(
-                "非法状态迁移 {}: {current:?} -> {next:?}",
-                exec.task_id
-            )));
-        }
         let outcome = self.store.commit_execution_parts(
             exec,
             next,
@@ -2519,6 +2431,7 @@ impl<'a> Engine<'a> {
         match outcome {
             crate::domain::CommitOutcome::Committed => Ok(true),
             crate::domain::CommitOutcome::Rejected { reason } => {
+                // 迟到结果：不报错，但要让人看见（事件已由 store 写入）。
                 eprintln!("执行结果被栅栏拒绝: {reason}");
                 Ok(false)
             }

@@ -423,10 +423,12 @@ mod tests {
             .unwrap();
         let exec = store.begin_execution(run, task).unwrap();
         store
-            .commit_execution(
+            .commit_execution_parts(
                 &exec,
                 TaskState::AwaitingInput,
                 &crate::domain::AgentEvidence::default(),
+                &crate::domain::AgentEvidence::default(),
+                &[],
                 "core",
                 "t",
                 serde_json::json!({}),

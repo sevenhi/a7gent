@@ -41,10 +41,12 @@ fn late_result_is_rejected_by_fence() {
 
     // attempt 2 成功提交
     let outcome = store
-        .commit_execution(
+        .commit_execution_parts(
             &exec2,
             TaskState::Succeeded,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "core",
             "task.state_changed",
             serde_json::json!({}),
@@ -59,10 +61,12 @@ fn late_result_is_rejected_by_fence() {
 
     // attempt 1 的结果迟到：必须被拒绝
     let late = store
-        .commit_execution(
+        .commit_execution_parts(
             &exec1,
             TaskState::Failed,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "core",
             "task.state_changed",
             serde_json::json!({}),

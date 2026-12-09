@@ -66,6 +66,8 @@ fn engine_commit_respects_fence() {
             &exec1,
             TaskState::Succeeded,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "迟到的成功",
             &mut report,
         )
@@ -104,6 +106,8 @@ fn engine_commit_succeeds_on_matching_execution() {
             &exec,
             TaskState::Succeeded,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "门禁通过",
             &mut report,
         )

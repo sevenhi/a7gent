@@ -630,6 +630,8 @@ fn cancelled_task_late_result_is_discarded() {
             &exec,
             TaskState::Succeeded,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "迟到",
             &mut report,
         )
@@ -1112,10 +1114,12 @@ fn rejected_commit_does_not_persist_evidence() {
     );
     exec.generation += 1;
 
-    let result = store.commit_execution(
+    let result = store.commit_execution_parts(
         &exec,
         TaskState::Succeeded,
         &evidence,
+        &crate::domain::AgentEvidence::default(),
+        &[],
         "core",
         "task.state_changed",
         serde_json::json!({}),

@@ -1356,67 +1356,6 @@ impl Store {
     ///
     /// 这是任务状态变更的唯一生产入口（M1）。校验失败返回 `Rejected`
     /// 并写一条 `execution.rejected` 事件——被拒绝必须可观测。
-    #[allow(clippy::too_many_arguments)]
-    /// 以 `Agent` 来源提交（便捷形式）。
-    ///
-    /// 引擎自己跑出的检查必须走 [`Self::commit_execution_with_source`]。
-    #[allow(dead_code)]
-    pub(crate) fn commit_execution(
-        &mut self,
-        exec: &crate::domain::ExecutionId,
-        next: TaskState,
-        evidence: &crate::domain::AgentEvidence,
-        actor: &str,
-        kind: &str,
-        payload: serde_json::Value,
-        ts_millis: i64,
-    ) -> StoreResult<crate::domain::CommitOutcome> {
-        self.commit_execution_with_source(
-            exec,
-            next,
-            evidence,
-            crate::domain::CheckSource::Agent,
-            actor,
-            kind,
-            payload,
-            ts_millis,
-        )
-    }
-
-    /// 同 [`Self::commit_execution`]，但显式指定证据来源。
-    ///
-    /// 引擎自己跑出来的检查必须用 `CheckSource::Engine` 提交，
-    /// 否则会被 `EngineOnly` 门禁拒绝（M7 的 Script 节点、M2 的 CheckSpec 都依赖这点）。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_execution_with_source(
-        &mut self,
-        exec: &crate::domain::ExecutionId,
-        next: TaskState,
-        evidence: &crate::domain::AgentEvidence,
-        source: crate::domain::CheckSource,
-        actor: &str,
-        kind: &str,
-        payload: serde_json::Value,
-        ts_millis: i64,
-    ) -> StoreResult<crate::domain::CommitOutcome> {
-        let empty = crate::domain::AgentEvidence::default();
-        let (agent, engine) = match source {
-            crate::domain::CheckSource::Agent => (evidence, &empty),
-            crate::domain::CheckSource::Engine => (&empty, evidence),
-        };
-        self.commit_execution_parts(
-            exec,
-            next,
-            agent,
-            engine,
-            &[],
-            actor,
-            kind,
-            payload,
-            ts_millis,
-        )
-    }
-
     /// 提交一次执行的**增量**证据：Agent 证据、引擎证据与复现链接在同一事务内合并。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_execution_parts(

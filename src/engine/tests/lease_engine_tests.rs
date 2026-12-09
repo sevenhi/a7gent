@@ -78,6 +78,8 @@ fn takeover_invalidates_previous_worker_results() {
             &exec_a,
             TaskState::Succeeded,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "迟到",
             &mut report,
         )
@@ -115,6 +117,8 @@ fn takeover_rejects_previous_worker_dispatch_and_commit() {
             &old_execution,
             TaskState::Succeeded,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "旧 owner 提交",
             &mut StepReport {
                 started: Vec::new(),
@@ -149,6 +153,8 @@ fn leased_execution_can_commit() {
             &exec,
             TaskState::Succeeded,
             &crate::domain::AgentEvidence::default(),
+            &crate::domain::AgentEvidence::default(),
+            &[],
             "门禁通过",
             &mut report,
         )

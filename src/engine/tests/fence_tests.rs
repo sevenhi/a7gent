@@ -16,10 +16,12 @@ fn setup() -> (Store, RunId, TaskId) {
 
 fn commit(store: &mut Store, exec: &crate::domain::ExecutionId, next: TaskState) -> CommitOutcome {
     store
-        .commit_execution(
+        .commit_execution_parts(
             exec,
             next,
             &AgentEvidence::default(),
+            &AgentEvidence::default(),
+            &[],
             "core",
             "t",
             serde_json::json!({}),
@@ -82,10 +84,12 @@ fn evidence_is_tagged_with_attempt() {
         attempt: 0, // 执行器不知道代次，由 Core 赋值
     });
     store
-        .commit_execution(
+        .commit_execution_parts(
             &exec,
             TaskState::Succeeded,
             &ev,
+            &AgentEvidence::default(),
+            &[],
             "core",
             "t",
             serde_json::json!({}),
