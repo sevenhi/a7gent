@@ -7,6 +7,7 @@ pub mod control;
 pub mod domain;
 pub mod engine;
 pub mod executor;
+pub mod filelock;
 pub mod fleet;
 pub mod gate;
 pub mod lease;
