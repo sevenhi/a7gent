@@ -205,6 +205,7 @@ pub struct Engine<'a> {
     run_id: RunId,
     plan: Plan,
     clock: Box<dyn FnMut() -> i64 + Send + 'a>,
+    lease_clock: crate::lease::LeaseClock,
     /// 持有的执行租约（M5）。`None` 表示未启用租约（单实例场景）。
     lease: Option<crate::lease::Lease>,
     /// 执行检查与脚本的工作目录。
@@ -789,6 +790,33 @@ impl<'a> Engine<'a> {
         Self::build(store, run_id, true)
     }
 
+    /// 续跑恢复：只把结果未知的 Running 任务判 Failed，**不把整 run 收敛为
+    /// Failed**（留给驱动循环按任务图收敛），也不重置当前 Engine 持有的 lease。
+    ///
+    /// 调用顺序（D4）：`Engine::new → acquire_lease → recover_for_resume`。
+    /// 保留 `recover_stale` 给非续跑旧路径。
+    pub fn recover_for_resume(&mut self, now: i64) -> Result<(), EngineError> {
+        let stale: Vec<TaskId> = self
+            .store
+            .task_states(self.run_id)?
+            .into_iter()
+            .filter(|(_, state)| *state == TaskState::Running)
+            .map(|(id, _)| id)
+            .collect();
+        for id in stale {
+            self.store.reset_task_atomic(
+                self.run_id,
+                id,
+                TaskState::Failed,
+                "core",
+                "task.recovered_as_failed",
+                serde_json::json!({ "reason": "进程重启时任务仍在 Running，结果未知" }),
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
     fn build(store: &'a mut Store, run_id: RunId, recover: bool) -> Result<Self, EngineError> {
         let mut plan = store
             .load_plan(run_id)?
@@ -857,6 +885,7 @@ impl<'a> Engine<'a> {
             run_id,
             plan,
             clock: Box::new(now_millis),
+            lease_clock: crate::lease::LeaseClock::new(),
             lease: None,
             workspace: None,
             cancellation_db: None,
@@ -889,13 +918,24 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn lease_now(&mut self) -> i64 {
+        self.lease_clock.now_lease_ms()
+    }
+
     /// 续租（由心跳调用）。
     pub fn renew_lease(&mut self, ttl_millis: i64) -> Result<bool, EngineError> {
         let Some(lease) = self.lease.clone() else {
             return Ok(false);
         };
-        let now = (self.clock)();
-        match crate::lease::renew(self.store, self.run_id, &lease.owner, now, ttl_millis) {
+        let now = self.lease_now();
+        match crate::lease::renew(
+            self.store,
+            self.run_id,
+            &lease.owner,
+            lease.generation,
+            now,
+            ttl_millis,
+        ) {
             Ok(l) => {
                 self.lease = Some(l);
                 Ok(true)
@@ -908,7 +948,7 @@ impl<'a> Engine<'a> {
     /// 释放租约。
     pub fn release_lease(&mut self) -> Result<(), EngineError> {
         if let Some(lease) = self.lease.take() {
-            crate::lease::release(self.store, self.run_id, &lease.owner)?;
+            crate::lease::release(self.store, self.run_id, &lease.owner, lease.generation)?;
         }
         Ok(())
     }
@@ -916,6 +956,10 @@ impl<'a> Engine<'a> {
     /// 当前持有的租约（测试与诊断用）。
     pub fn lease_info(&self) -> Option<&crate::lease::Lease> {
         self.lease.as_ref()
+    }
+
+    pub(crate) fn attach_lease(&mut self, lease: crate::lease::Lease) {
+        self.lease = Some(lease);
     }
 
     /// 指定检查与脚本的工作目录。
@@ -1367,7 +1411,18 @@ impl<'a> Engine<'a> {
         max_threads: usize,
     ) -> Result<StepReport, EngineError> {
         let deadline = (self.clock)().saturating_add(600_000);
-        self.step_parallel_with_deadline(factory, sink, max_threads, deadline)
+        self.step_parallel_with_deadline(factory, sink, max_threads, deadline, None)
+    }
+
+    fn step_parallel_with_renew(
+        &mut self,
+        factory: &(dyn crate::executor::ExecutorFactory + Sync),
+        sink: &mut dyn crate::runtime::ProcessSink,
+        max_threads: usize,
+        renew_ttl: Option<i64>,
+    ) -> Result<StepReport, EngineError> {
+        let deadline = (self.clock)().saturating_add(600_000);
+        self.step_parallel_with_deadline(factory, sink, max_threads, deadline, renew_ttl)
     }
 
     fn step_parallel_with_deadline(
@@ -1376,6 +1431,7 @@ impl<'a> Engine<'a> {
         sink: &mut dyn crate::runtime::ProcessSink,
         max_threads: usize,
         deadline: i64,
+        renew_ttl: Option<i64>,
     ) -> Result<StepReport, EngineError> {
         let mut report = self.empty_report();
         let ready = match self.begin_wave(&mut report)? {
@@ -1390,7 +1446,7 @@ impl<'a> Engine<'a> {
             work.push(job);
         }
         let backend = ThreadBackend::new(factory, max_threads, deadline);
-        self.step_wave(backend, work, sink, report)
+        self.step_wave(backend, work, sink, report, renew_ttl)
     }
 
     fn step_wave<B: ExecutionBackend>(
@@ -1399,10 +1455,14 @@ impl<'a> Engine<'a> {
         work: B::Work,
         sink: &mut dyn crate::runtime::ProcessSink,
         mut report: StepReport,
+        renew_ttl: Option<i64>,
     ) -> Result<StepReport, EngineError> {
         backend.launch(self, work, &mut report)?;
         let replay_to_sink = backend.replays_events();
         while let Some(finished) = backend.next_finished(self, sink, &mut report)? {
+            if let Some(ttl) = renew_ttl {
+                self.renew_lease(ttl)?;
+            }
             match self.settle(
                 finished.job,
                 finished.payload,
@@ -1843,7 +1903,7 @@ impl<'a> Engine<'a> {
         };
         let backend = InlineBackend::new(exec);
         let work = ready;
-        self.step_wave(backend, work, sink, report)
+        self.step_wave(backend, work, sink, report, None)
     }
 
     /// 显式批准计划：Draft/Planning -> AwaitingApproval -> Ready。
@@ -2365,7 +2425,8 @@ impl<'a> Engine<'a> {
         reason: &str,
         _report: &mut StepReport,
     ) -> Result<bool, EngineError> {
-        if let Some(lease) = &self.lease {
+        if let Some(lease) = self.lease.clone() {
+            let now = self.lease_now();
             let current = self.store.lease(self.run_id)?;
             if current.as_ref().is_none_or(|current| {
                 current.owner != lease.owner || current.generation != lease.generation
@@ -2373,6 +2434,12 @@ impl<'a> Engine<'a> {
                 return Err(EngineError::LeaseHeld(
                     current.map_or_else(|| "无人持有".into(), |lease| lease.owner),
                 ));
+            }
+            if current
+                .as_ref()
+                .is_some_and(|current| current.expires_at_millis <= now)
+            {
+                return Err(EngineError::LeaseHeld(lease.owner));
             }
         }
         let current = self
@@ -2448,13 +2515,18 @@ impl<'a> Engine<'a> {
         &mut self,
         task_id: TaskId,
     ) -> Result<crate::domain::ExecutionId, EngineError> {
-        let expected = self
-            .lease
-            .as_ref()
-            .map(|lease| (lease.owner.as_str(), lease.generation));
-        Ok(self
-            .store
-            .begin_execution_for(self.run_id, task_id, expected)?)
+        if let Some(lease) = self.lease.clone() {
+            let now = self.lease_now();
+            Ok(self.store.claim_execution(
+                self.run_id,
+                task_id,
+                &lease.owner,
+                lease.generation,
+                now,
+            )?)
+        } else {
+            Ok(self.store.begin_execution(self.run_id, task_id)?)
+        }
     }
 
     fn link_reproduction(
@@ -2701,7 +2773,13 @@ pub fn drive(
     exec: &mut dyn Executor,
     max_rounds: usize,
 ) -> Result<Vec<StepReport>, EngineError> {
-    drive_with_sink(engine, exec, &mut crate::runtime::NoopSink, max_rounds)
+    drive_with_sink(
+        engine,
+        exec,
+        &mut crate::runtime::NoopSink,
+        max_rounds,
+        None,
+    )
 }
 
 /// 同上，但把执行过程事件同时推给 sink。
@@ -2710,9 +2788,13 @@ pub fn drive_with_sink(
     exec: &mut dyn Executor,
     sink: &mut dyn crate::runtime::ProcessSink,
     max_rounds: usize,
+    renew_ttl: Option<i64>,
 ) -> Result<Vec<StepReport>, EngineError> {
     let mut reports = Vec::new();
     for _ in 0..max_rounds {
+        if let Some(ttl) = renew_ttl {
+            engine.renew_lease(ttl)?;
+        }
         let report = engine.step_with_sink(exec, sink)?;
         let done = report.run_state.is_terminal()
             || report.run_state == RunState::Paused
@@ -2735,10 +2817,14 @@ pub fn drive_parallel_with_sink(
     sink: &mut dyn crate::runtime::ProcessSink,
     max_threads: usize,
     max_rounds: usize,
+    renew_ttl: Option<i64>,
 ) -> Result<Vec<StepReport>, EngineError> {
     let mut reports = Vec::new();
     for _ in 0..max_rounds {
-        let report = engine.step_parallel(factory, sink, max_threads)?;
+        if let Some(ttl) = renew_ttl {
+            engine.renew_lease(ttl)?;
+        }
+        let report = engine.step_parallel_with_renew(factory, sink, max_threads, renew_ttl)?;
         let done = report.run_state.is_terminal()
             || report.run_state == RunState::Paused
             || !report.awaiting_human.is_empty();

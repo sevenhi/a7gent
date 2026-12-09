@@ -1133,9 +1133,19 @@ fn recovery_also_settles_run_state() {
 
 fn run_cli_with_approve(template: &str) -> std::process::Output {
     let workspace = minimal_workspace();
+    let runtime_dir = tempfile::tempdir().unwrap();
     std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
-        .args(["run", template, "验证连续人工门禁", "--approve", "--cwd"])
+        .args([
+            "run",
+            template,
+            "验证连续人工门禁",
+            "--yes",
+            "--approve",
+            "--accept",
+            "--cwd",
+        ])
         .arg(workspace.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .output()
         .expect("CLI 应能启动")
 }
@@ -1168,11 +1178,21 @@ fn cli_approve_completes_feature_with_two_human_gates() {
 /// 复现用例（只复现，不修复）：与 `run_cli_with_approve` 相同，但加 `--parallel`。
 fn run_cli_with_approve_parallel(template: &str, parallel: u32) -> std::process::Output {
     let workspace = minimal_workspace();
+    let runtime_dir = tempfile::tempdir().unwrap();
     std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
-        .args(["run", template, "验证并行演示模式", "--approve", "--cwd"])
+        .args([
+            "run",
+            template,
+            "验证并行演示模式",
+            "--yes",
+            "--approve",
+            "--accept",
+            "--cwd",
+        ])
         .arg(workspace.path())
         .arg("--parallel")
         .arg(parallel.to_string())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .output()
         .expect("CLI 应能启动")
 }
@@ -1188,6 +1208,318 @@ fn repro_r5_cli_parallel_demo_mode_reaches_accepted() {
         "R5 复现：演示执行器 + --parallel 2 未能跑到已验收\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
+}
+
+fn write_plan_file(dir: &Path, plan: &a7gent::plan::Plan) -> std::path::PathBuf {
+    let path = dir.join("plan.json");
+    std::fs::write(&path, serde_json::to_string_pretty(plan).unwrap()).unwrap();
+    path
+}
+
+fn rm_rf_script_plan() -> a7gent::plan::Plan {
+    let mut task = TaskSpec::new("危险清理脚本", "dev", Access::Read);
+    task.kind = a7gent::plan::TaskKind::Script {
+        body: "rm -rf x".into(),
+        timeout_secs: 10,
+        outputs: Vec::new(),
+    };
+    task.gates.push(Gate::CommandCheck {
+        check_id: "script".into(),
+        trust: a7gent::plan::CheckTrust::EngineOnly,
+    });
+    a7gent::plan::Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![task],
+        max_parallel: 1,
+    }
+}
+
+/// CLI 默认只生成并打印计划，不执行、不创建 Run。
+#[test]
+fn cli_run_without_yes_only_prints_plan() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "investigation", "仅查看计划"])
+        .output()
+        .expect("CLI 应能启动");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("调查现状"), "{stdout}");
+    assert!(stdout.contains("未执行"), "{stdout}");
+    assert!(
+        !stdout.contains("\nRun "),
+        "默认 run 不应创建 Run\n{stdout}"
+    );
+}
+
+/// `--approve` 不再兼验收：`--yes --approve` 停在 Reviewing，需 `--accept` 才 Accepted。
+#[test]
+fn cli_run_without_accept_does_not_accept() {
+    let workspace = minimal_workspace();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args([
+            "run",
+            "investigation",
+            "停在人工验收前",
+            "--yes",
+            "--approve",
+            "--cwd",
+        ])
+        .arg(workspace.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .expect("CLI 应能启动");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}\nstdout:\n{stdout}");
+    assert!(stdout.contains("结果: Reviewing"), "{stdout}");
+    assert!(!stdout.contains("结果: 已验收"), "{stdout}");
+}
+
+/// D7b：`run --plan` 含 `rm -rf` 默认拒绝，并逐行标注规则名。
+#[test]
+fn cli_run_plan_dangerous_default_rejects_and_annotates() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = minimal_workspace();
+    let plan_file = write_plan_file(dir.path(), &rm_rf_script_plan());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "--plan"])
+        .arg(&plan_file)
+        .arg("--cwd")
+        .arg(workspace.path())
+        .output()
+        .expect("CLI 应能启动");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stdout.contains("rm-rf"), "应标注规则名\nstdout:\n{stdout}");
+    assert!(stdout.contains("rm -rf"), "{stdout}");
+    assert!(stderr.contains("拒绝"), "{stderr}");
+}
+
+/// D7b：确认风险后加 `--yes` 才执行，且命中行在打印的计划中带规则名标注。
+#[test]
+fn cli_run_plan_dangerous_with_yes_executes() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = minimal_workspace();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let plan_file = write_plan_file(dir.path(), &rm_rf_script_plan());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "--plan"])
+        .arg(&plan_file)
+        .args(["--yes", "--cwd"])
+        .arg(workspace.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .expect("CLI 应能启动");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}\nstdout:\n{stdout}");
+    assert!(stdout.contains("rm-rf"), "放行执行也应标注规则名\n{stdout}");
+    assert!(stdout.contains("结果: Reviewing"), "{stdout}");
+    assert!(!stdout.contains("结果: 已验收"), "{stdout}");
+}
+
+fn prepare_resumeable_investigation(dir: &Path, workspace: &Path) -> (std::path::PathBuf, RunId) {
+    let db = dir.join("a7.db");
+    let plan = workflow::investigation("双进程争抢");
+    let run = RunId::new();
+    let mut store = Store::open(&db).unwrap();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            Some(workspace),
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+            }),
+            None,
+        )
+        .unwrap();
+    Engine::new(&mut store, run)
+        .unwrap()
+        .approve_plan()
+        .unwrap();
+    (db, run)
+}
+
+/// E4-1：`run` 停在人工门禁并退出后，`resume` 能接着跑到 Reviewing。
+#[test]
+fn cli_resume_continues_after_stopping_at_human_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = minimal_workspace();
+    let db = dir.path().join("a7.db");
+
+    let run_output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "investigation", "先停在人工门禁", "--yes", "--db"])
+        .arg(&db)
+        .arg("--cwd")
+        .arg(workspace.path())
+        .output()
+        .expect("run 应能启动");
+    let run_stdout = String::from_utf8_lossy(&run_output.stdout);
+    assert!(
+        run_output.status.success(),
+        "{run_output:?}\nstdout:\n{run_stdout}"
+    );
+    assert!(run_stdout.contains("结果: 等待确认"), "{run_stdout}");
+
+    let run: RunId = {
+        let store = Store::open(&db).unwrap();
+        let run = store.list_run_ids().unwrap().into_iter().next().unwrap();
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Blocked));
+        run
+    };
+
+    let resume_output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["resume", &run.to_string(), "--db"])
+        .arg(&db)
+        .args(["--yes", "--approve"])
+        .output()
+        .expect("resume 应能启动");
+    let resume_stdout = String::from_utf8_lossy(&resume_output.stdout);
+    assert!(
+        resume_output.status.success(),
+        "{resume_output:?}\nstdout:\n{resume_stdout}"
+    );
+    assert!(resume_stdout.contains("结果: Reviewing"), "{resume_stdout}");
+    assert!(!resume_stdout.contains("结果: 已验收"), "{resume_stdout}");
+}
+
+/// E4-4：两个真实 OS 进程同时 resume 同一 Run，只发生一次任务派发。
+#[test]
+fn dual_process_resume_dispatches_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = minimal_workspace();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let (db, run) = prepare_resumeable_investigation(dir.path(), workspace.path());
+
+    let spawn = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+            .args(["resume", &run.to_string(), "--db"])
+            .arg(&db)
+            .args(["--yes", "--approve"])
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .spawn()
+            .expect("resume 进程应能启动")
+    };
+    let first = spawn();
+    let second = spawn();
+    let first = first.wait_with_output().expect("第一个 resume 进程应结束");
+    let second = second.wait_with_output().expect("第二个 resume 进程应结束");
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        first.status.success() || second.status.success(),
+        "至少一个进程应完成续跑\nfirst:\n{first_out}\nsecond:\n{second_out}"
+    );
+
+    let store = Store::open(&db).unwrap();
+    let dispatched = store
+        .events(run)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "task.dispatched")
+        .count();
+    assert_eq!(
+        dispatched, 2,
+        "两个任务各应只派发一次，实际 {dispatched} 次"
+    );
+}
+
+/// E4：`show` 只读打印，不得获取租约或推进任务状态。
+#[test]
+fn cli_show_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = minimal_workspace();
+    let (db, run) = prepare_resumeable_investigation(dir.path(), workspace.path());
+    let before_events = Store::open(&db).unwrap().events(run).unwrap().len();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["show", &run.to_string(), "--db"])
+        .arg(&db)
+        .output()
+        .expect("show 应能启动");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}\nstdout:\n{stdout}");
+    assert!(stdout.contains(run.to_string().as_str()), "{stdout}");
+    assert!(stdout.contains("调查现状"), "{stdout}");
+
+    let store = Store::open(&db).unwrap();
+    assert_eq!(
+        store.events(run).unwrap().len(),
+        before_events,
+        "show 不应写事件"
+    );
+    assert_eq!(store.lease(run).unwrap(), None, "show 不应获取租约");
+}
+
+/// E4-7：旧 Run 缺执行配置时 `resume` 必须拒绝，不得猜 cwd 续跑。
+#[test]
+fn cli_resume_rejects_old_run_without_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+    let plan = workflow::investigation("旧库存量");
+    let run = RunId::new();
+    {
+        let mut store = Store::open(&db).unwrap();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+    }
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["resume", &run.to_string(), "--db"])
+        .arg(&db)
+        .arg("--yes")
+        .output()
+        .expect("resume 应能启动");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        stdout.contains("禁止续跑") || stderr.contains("禁止续跑"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+/// E4-3：非法计划文件被拒且说明原因。
+#[test]
+fn cli_run_plan_invalid_file_is_rejected_with_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan_file = dir.path().join("broken.json");
+    std::fs::write(&plan_file, "{ \"objective\": }").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "--plan"])
+        .arg(&plan_file)
+        .arg("--yes")
+        .output()
+        .expect("CLI 应能启动");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr.contains("JSON 不合法"), "应说明原因\n{stderr}");
+}
+
+/// E4-3：JSON 合法但 `Plan::validate()` 失败时同样被拒并打印校验错误。
+#[test]
+fn cli_run_plan_valid_json_but_validation_error_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan_file = dir.path().join("empty.json");
+    std::fs::write(
+        &plan_file,
+        r#"{"objective":"o","workflow":"w","workflow_version":1,"tasks":[],"max_parallel":1}"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "--plan"])
+        .arg(&plan_file)
+        .arg("--yes")
+        .output()
+        .expect("CLI 应能启动");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr.contains("至少需要一个任务"), "{stderr}");
 }
 
 /// 记录每次执行看到的上游工件，并给 U 的产出打上代号便于区分新旧代。
