@@ -195,9 +195,13 @@ Script 与 Agent 共用并发上限。
 S0.5 收尾补丁进一步关闭了以下缺口：带 diff 门禁的任务在执行前后比较工作区指纹，
 用户原有的未提交改动不再被当作 Agent 的 diff；
 任务超时可通过 `--task-timeout <秒>` 配置，默认从 600 秒改为 1800 秒，超时失败原因写明时限，
-并行路径的任务目前不受 `--task-timeout` 约束；
+串行与并行路径均已按该参数生效；
 回环绑定的写端点拒绝非回环 Host（防 DNS rebinding），连接有读写超时与并发上限；
 上游返工后下游 prompt 提示"上游曾返工，旧结论已作废"。
+
+M12' 已完成单一执行循环收敛：串行与并行入口共用同一条波次驱动循环，结果处理与
+Run 状态收敛各自只有一份实现；线程后端仍保留 600 秒波次截止，作为不响应取消的
+执行器兜底。
 
 ## 开发
 
@@ -209,8 +213,11 @@ cargo fmt --check
 
 `cargo test` 默认不访问任何模型。3 项真实模型测试标了 `#[ignore]`，
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
-当前全量结果为：lib 237 通过、3 忽略；acceptance 34 通过；adapter_contract 15 通过；
+S0.5 后全量结果为：lib 237 通过、3 忽略；acceptance 34 通过；adapter_contract 15 通过；
 cli_timeout 5 通过；server 16 通过；server_security 5 通过；合计 312 通过、3 忽略。
+M12' 完成后的当前全量结果为：lib 250 通过、3 忽略；acceptance 34 通过；
+adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；server_security 5 通过；
+合计 325 通过、3 忽略。
 
 ### 文档
 
@@ -227,8 +234,7 @@ README 是仓库里唯一的 Markdown 文档，其余文档一律用 HTML。`PLA
 
 ### Roadmap
 
-S0 止血补丁与 S0.5 收尾已完成，下一步是 M12'：把串行与并行两条执行路径收敛为单一执行循环
-（并行路径的每任务超时也留在这一步统一）。之后依次补上执行所有权与续跑命令、
+S0 止血补丁、S0.5 收尾与 M12' 单一执行循环收敛已完成。下一步是 M13'：补上执行所有权与续跑命令、
 做常驻执行与可信交付、完成开箱与发布。规划器、设备 Fleet、通用 Agent 适配层排在其后。
 里程碑内容与验收标准见 [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html)。
 

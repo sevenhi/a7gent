@@ -492,7 +492,7 @@ SQLite 游标查询 → SSE → UI（状态、当前 owner、证据、待处理�
       <li><strong>#5 补充（HTTP 边界收尾）</strong>——回环绑定时写端点要求 Host（去端口）为回环主机名/地址或与 <code>--bind</code> 主机一致，否则 403（防 DNS rebinding）；连接有单次读写超时（不按整条连接计，空闲 SSE 不断开）与并发连接数上限。<strong>#5 的会话令牌仍留给后续里程碑。</strong>测试：<code>loopback_bind_rejects_non_loopback_host_even_when_origin_matches</code>、<code>sixty_fifth_connection_is_closed_immediately</code>。读写超时未配用例，原因是用例至少耗时 30 秒。</li>
       <li><strong>#8 补充（上游返工提示）</strong>——<code>upstream_inputs</code> 识别出直接上游被重新执行过（当前 attempt &gt; 1）时标记 <code>reworked</code>，<code>render_request</code> 据此在 prompt 加一行“上游曾返工，旧结论已作废”。测试：<code>downstream_prompt_warns_after_upstream_rework</code>、<code>downstream_prompt_has_no_rework_hint_without_rework</code>。</li>
     </ul>
-    <p><strong>仍未做：</strong>#5 的会话令牌；#4 的并行路径每任务超时——两者都归入 M12' 及其后。全量测试现为 <strong>312 通过、3 忽略</strong>（原 296 + 本次新增 16），3 项真实模型测试仍为 <code>#[ignore]</code>。</p>
+    <p><strong>仍未做：</strong>#5 的会话令牌。#4 的并行路径每任务超时已在 M12' 完成；串行与并行现在都按 <code>--task-timeout</code> 生效。S0.5 后全量测试为 <strong>312 通过、3 忽略</strong>（原 296 + 本次新增 16），M12' 完成后为 <strong>325 通过、3 忽略</strong>；3 项真实模型测试仍为 <code>#[ignore]</code>。</p>
   </div>
   <table>
     <thead><tr><th style="width:52px">顺序</th><th style="width:170px">补丁</th><th>内容</th><th style="width:250px">验收（可观察）</th><th style="width:110px">对应缺陷</th></tr></thead>
@@ -573,7 +573,7 @@ SQLite 游标查询 → SSE → UI（状态、当前 owner、证据、待处理�
   <table>
     <thead><tr><th style="width:88px">里程碑</th><th style="width:220px">主题</th><th>核心内容</th><th style="width:130px">依赖</th></tr></thead>
     <tbody>
-      <tr><td><strong>M12'</strong></td><td>单一执行循环收敛</td><td>串并行合并为一条 reducer（串行 = 并发度 1）；统一每任务超时，去掉波次级 600 秒特例；<code>commit_task</code> 三层重复收为一个实现；内嵌测试外移，生产行数不增。<strong>纯等价重构，不改所有权语义</strong>，用差分测试兜底</td><td>补丁批</td></tr>
+      <tr><td><strong>M12'</strong></td><td>单一执行循环收敛</td><td>串并行合并为一条 reducer（串行 = 并发度 1）；统一每任务超时，保留波次级 600 秒兜底；<code>commit_task</code> 三层重复收为一个实现；内嵌测试外移，生产行数不增。<strong>纯等价重构，不改所有权语义</strong>，用差分测试兜底</td><td>补丁批</td></tr>
       <tr><td><strong>M13'</strong></td><td>所有权最小版 + CLI 续跑与人工在环</td><td>S1-min：claim 事务内校验 Run/Task/expiry、renew/release 带 generation、持久化 workspace / runtime 配置、resume 先取 lease、同目录单 writer 文件锁；<code>RunSupervisor</code> 抽象在此引入（暂时只有 CLI 使用）；两阶段 <code>run</code> + <code>--yes</code>、<code>run --plan &lt;file&gt;</code>、<code>--approve</code> 拆分、<code>resume</code>、<code>show</code></td><td>M12'</td></tr>
       <tr><td><strong>M14'</strong></td><td>常驻 owner + 可信交付最小版 + UI 闭环</td><td><code>serve --worker</code> 常驻 owner（与 resume 共用 supervisor）；控制意图持久化（accepted / applied / rejected）；活动即时入库；ArtifactStore-min、有效代证据视图、baseline 显式选定并冻结；项目检查配置；role→profile 路由；UI 产物 / diff 阅读与 owner 在线状态</td><td>M13'</td></tr>
       <tr><td><strong>M15'</strong></td><td>开箱与发布准备</td><td>CLI 基本功（<code>--help</code> / <code>--version</code> / 未知参数报错 / 启动前 Agent CLI 检查）；README 重写与文档治理；CHANGELOG 与版本编号统一；示例计划（含非 Rust）；SSE 游标 + Last-Event-ID + 保留水位</td><td>M13'、M14'</td></tr>
@@ -679,12 +679,15 @@ SQLite 游标查询 → SSE → UI（状态、当前 owner、证据、待处理�
   <h3>6.1 M12' · 单一执行循环收敛</h3>
   <p class="lede">切片级执行流程（设计决策、语义对照表、差分测试方案）见
   <a href="M12-EXECUTION-PLAN-2026-12-07.html"><code>docs/M12-EXECUTION-PLAN-2026-12-07.html</code></a>。</p>
+  <div class="callout ok">
+    <p><strong>完成状态（2026-12-09）：</strong>M12' 已完成。最终验证：全量 325 通过、3 忽略；差分测试 11 通过、0 忽略；<code>repro_</code> 为 lib 14 通过 + 集成 1 通过；<code>engine.rs</code> 生产代码 2678 行，低于原冻结值 2710 与修订冻结值 2778。</p>
+  </div>
   <table>
     <tbody>
       <tr><th style="width:110px">内容</th><td>
         <ul>
           <li><strong>收敛双驱动循环</strong>：串行 <code>step_with_sink</code> 与并行 <code>step_parallel_until</code> 合并为一条 reducer，串行即并发度 1；claim、收证据、门禁、重试、返工、commit 的顺序<strong>只存在一处</strong>，直接采用补丁批定稿的语义，不再分两条路径各写一遍。</li>
-          <li><strong>统一资源许可与超时</strong>：Script 与 Agent 共用同一 limiter（补丁 #10 已落地，这里保证收敛后不退化）；统一每任务超时，去掉只存在于并行路径的波次级 600 秒特例。</li>
+          <li><strong>统一资源许可与超时</strong>：Script 与 Agent 共用同一 limiter（补丁 #10 已落地，这里保证收敛后不退化）；统一每任务超时；保留线程后端的波次级 600 秒截止，作为不响应取消的执行器兜底（执行计划决策 D2）。</li>
           <li><strong>去重</strong>：<code>commit_task</code> 三层重复收为一个实现（S-12）；run 状态收敛逻辑合并为同一函数（S-10）。</li>
           <li><strong>硬约束</strong>：把 <code>engine.rs</code> 的内嵌测试移到独立文件；生产代码行数不增加。</li>
           <li><strong>明确不做</strong>：本里程碑不引入 lease 强制、不改所有权语义。两件事混在一次改动里，差分测试就失去判别力。</li>
@@ -693,7 +696,7 @@ SQLite 游标查询 → SSE → UI（状态、当前 owner、证据、待处理�
       <tr><th>退出标准</th><td>
         <ol>
           <li>差分测试：同一份计划分别以并发度 1 与 4 运行，任务终态与门禁结论一致；覆盖三个内置模板，以及返工、取消、检查期间取消三个场景。<strong>任何不一致都按缺陷处理，不允许“新路径更正确”的例外。</strong><span class="badge b-e">E4</span></li>
-          <li>284 项测试不改断言全部通过；补丁 #7 的串行兄弟任务用例在收敛后的循环上继续通过（作为差分测试的种子用例）。<span class="badge b-e">E4</span></li>
+          <li>325 项测试不改断言全部通过（另有 3 项真实模型测试默认忽略）；补丁 #7 的串行兄弟任务用例在收敛后的循环上继续通过（作为差分测试的种子用例）。<span class="badge b-e">E4</span></li>
           <li>代码里只剩一条驱动路径：旧串行入口被删除或退化为并发度 1 的别名。</li>
           <li><code>engine.rs</code> 生产代码行数不增加，内嵌测试外移完成。</li>
         </ol>
