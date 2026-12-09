@@ -215,9 +215,9 @@ cargo fmt --check
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
 S0.5 后全量结果为：lib 237 通过、3 忽略；acceptance 34 通过；adapter_contract 15 通过；
 cli_timeout 5 通过；server 16 通过；server_security 5 通过；合计 312 通过、3 忽略。
-M12' 完成后的当前全量结果为：lib 250 通过、3 忽略；acceptance 34 通过；
+M12' 完成后的当前全量结果为：lib 251 通过、3 忽略；acceptance 34 通过；
 adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；server_security 5 通过；
-合计 325 通过、3 忽略。
+合计 326 通过、3 忽略。
 
 ### 文档
 
