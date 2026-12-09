@@ -106,12 +106,37 @@ impl RunSupervisor {
         })
     }
 
+    /// 读回本 Run 的任务图（续跑需要重建同一 executor、打印状态）。
+    pub fn load_plan(&self) -> Result<Plan, SupervisorError> {
+        self.store
+            .load_plan(self.run_id)?
+            .ok_or(SupervisorError::NeedsConfig("plan"))
+    }
+
     pub fn acquire(&mut self, ttl_millis: i64) -> Result<Lease, SupervisorError> {
         let now = crate::engine::now_millis();
         let lease =
             crate::lease::acquire(&mut self.store, self.run_id, &self.owner, now, ttl_millis)?;
         self.lease = Some(lease.clone());
         Ok(lease)
+    }
+
+    /// 内联续租（D10）：驱动循环每波首尾调用；失败即 fail-closed。
+    pub fn renew(&mut self, ttl_millis: i64) -> Result<(), SupervisorError> {
+        let Some(lease) = self.lease.as_ref() else {
+            return Ok(());
+        };
+        let now = crate::engine::now_millis();
+        let renewed = crate::lease::renew(
+            &mut self.store,
+            self.run_id,
+            &lease.owner,
+            lease.generation,
+            now,
+            ttl_millis,
+        )?;
+        self.lease = Some(renewed);
+        Ok(())
     }
 
     /// 先取租约再恢复：恢复过程中 Engine 接住已持有的 lease，不 reset 为 None。

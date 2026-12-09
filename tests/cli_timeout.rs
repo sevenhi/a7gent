@@ -50,6 +50,7 @@ fn cli_task_timeout_bounds_hung_agent_and_labels_failure() {
             "investigation",
             "验证 CLI 超时",
             "--real",
+            "--yes",
             "--task-timeout",
             "1",
             "--cwd",

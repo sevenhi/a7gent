@@ -1,19 +1,22 @@
-//! 最小 CLI：跑一个模板、打印状态迁移时间线、放行人工验收。
+//! 最小 CLI：人工在环的 `run` / `run --plan` / `resume` / `show`。
 //!
 //! 用法：
-//!   a7gent run <template> "<objective>"
-//!   a7gent run bug-fix "修滚动抖动" --approve
-//!
-//! 现阶段执行器是脚本化的演示执行器，用来证明调度与门禁链路真的在跑。
+//!   a7gent run <template> "<objective>" [--yes] [--approve] [--accept]
+//!   a7gent run --plan <file> [--yes] [--approve] [--accept]
+//!   a7gent resume <run_id> --db <path> [--approve] [--accept]
+//!   a7gent show <run_id> --db <path>
 
 use a7gent::domain::{CheckPhase, RunId, RunState, TaskId, TaskState, Verdict};
-use a7gent::engine::{drive_parallel_with_sink, drive_with_sink, Engine};
-use a7gent::executor::{outcome, Executor, ScriptedExecutor, TaskOutcome};
+use a7gent::engine::{drive_parallel_with_sink, drive_with_sink};
+use a7gent::executor::{outcome, Executor, ExecutorFactory, ScriptedExecutor, TaskOutcome};
+use a7gent::filelock::WorkspaceLock;
 use a7gent::plan::TaskSpec;
 use a7gent::runtime::{ProcessEvent, ProcessSink};
 use a7gent::store::{RuntimeSnapshot, Store};
+use a7gent::supervisor::{lease_ttl_for_plan, RunSupervisor};
 use a7gent::workflow;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// 演示执行器：按任务角色返回"看起来合理"的证据，供流程演示使用。
@@ -68,10 +71,10 @@ impl Executor for DemoExecutor {
     fn execute_task(
         &mut self,
         task: &TaskSpec,
-        _upstream: &[a7gent::executor::UpstreamInput],
-        _sink: &mut dyn a7gent::runtime::ProcessSink,
+        upstream: &[a7gent::executor::UpstreamInput],
+        sink: &mut dyn a7gent::runtime::ProcessSink,
     ) -> Result<TaskOutcome, a7gent::executor::ExecError> {
-        self.inner.execute_task(task, _upstream, _sink)
+        self.inner.execute_task(task, upstream, sink)
     }
 }
 
@@ -97,7 +100,6 @@ impl a7gent::executor::ExecutorFactory for CliFactory {
     }
 }
 
-/// 实时把执行过程打印成人读的一行，而不是原始 JSON。
 struct CliSink;
 
 impl ProcessSink for CliSink {
@@ -142,312 +144,574 @@ fn print_tasks(store: &Store, plan: &a7gent::plan::Plan, run: RunId) {
     }
 }
 
+fn print_plan(plan: &a7gent::plan::Plan) {
+    println!("Workflow {} v{}", plan.workflow, plan.workflow_version);
+    println!("目标: {}", plan.objective);
+    println!("任务:");
+    for task in &plan.tasks {
+        let mut line = format!("  - {} [{}]", task.title, task.role);
+        match &task.kind {
+            a7gent::plan::TaskKind::Agent => {}
+            a7gent::plan::TaskKind::Script { body, .. } => {
+                line.push_str(&format!("  (脚本: {body})"));
+            }
+        }
+        if !task.checks.is_empty() {
+            let checks = task
+                .checks
+                .iter()
+                .map(|check| check.command.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            line.push_str(&format!("  (检查: {checks})"));
+        }
+        println!("{line}");
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!("用法:");
     eprintln!("  a7gent run <template> \"<objective>\" [选项]");
+    eprintln!("  a7gent run --plan <file> [选项]");
+    eprintln!("  a7gent resume <run_id> --db <path> [选项]");
+    eprintln!("  a7gent show <run_id> --db <path>");
     eprintln!("  a7gent serve [--bind <addr>] [--db <path>] [--allow-remote-writes]");
     eprintln!();
     eprintln!("run 选项:");
-    eprintln!("  --approve            自动放行人工门禁并验收");
+    eprintln!("  --yes                确认执行（默认只打印计划，不执行）");
+    eprintln!("  --approve            自动放行人工门禁（不再兼验收）");
+    eprintln!("  --accept             到达待验收后执行最终验收");
     eprintln!("  --real --cwd <path>  用真实 Codex 执行（默认演示执行器）");
     eprintln!("  --claude --cwd <path> 用真实 Claude Code 执行");
     eprintln!("  --parallel <n>       并行执行（默认 1，即串行）");
-    eprintln!("  --task-timeout <秒>  每个任务的整体执行时限（默认 1800；串行与并行均生效）");
-    eprintln!("  --db <path>          持久化到该数据库（默认内存，仅本次有效）");
+    eprintln!("  --task-timeout <秒>  每个任务的整体执行时限（默认 1800）");
+    eprintln!("  --db <path>          持久化到该数据库（默认内存，resume 必须 --db）");
     eprintln!();
     eprintln!("可用模板: investigation | bug-fix | feature");
     ExitCode::from(2)
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+#[derive(Default)]
+struct RunOptions {
+    plan_file: Option<PathBuf>,
+    template: Option<String>,
+    objective: Option<String>,
+    yes: bool,
+    approve: bool,
+    accept: bool,
+    real: bool,
+    claude: bool,
+    parallel: usize,
+    task_timeout: Option<u64>,
+    cwd: Option<PathBuf>,
+    db: Option<PathBuf>,
+}
 
-    // 子命令：事件流服务
-    if args.first().map(String::as_str) == Some("serve") {
-        let bind = args
-            .iter()
-            .position(|a| a == "--bind")
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1:7777".to_string());
-        let db = args
-            .iter()
-            .position(|a| a == "--db")
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-            .unwrap_or_else(|| "a7gent.db".to_string());
-        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let allow_remote_writes = args.iter().any(|a| a == "--allow-remote-writes");
-        let config = a7gent::server::ServerConfig {
-            bind,
-            db_path: std::path::PathBuf::from(db),
-            allow_remote_writes,
-        };
-        println!("按 Ctrl-C 停止");
-        return match a7gent::server::serve(config, shutdown) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("服务启动失败: {e}");
-                ExitCode::FAILURE
+fn has(args: &[String], name: &str) -> bool {
+    args.iter().any(|arg| arg == name)
+}
+
+fn value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn positive_u64(args: &[String], name: &str) -> Result<Option<u64>, String> {
+    if !has(args, name) {
+        return Ok(None);
+    }
+    let raw = value(args, name).ok_or_else(|| format!("{name} 缺少参数；应为正整数"))?;
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|_| format!("{name} 的值“{raw}”不合法；应为正整数"))?;
+    if parsed == 0 {
+        return Err(format!("{name} 的值“{raw}”不合法；应为正整数"));
+    }
+    Ok(Some(parsed))
+}
+
+fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
+    let mut options = RunOptions {
+        yes: has(args, "--yes"),
+        approve: has(args, "--approve"),
+        accept: has(args, "--accept"),
+        real: has(args, "--real"),
+        claude: has(args, "--claude"),
+        parallel: positive_u64(args, "--parallel")?
+            .map(|n| n as usize)
+            .unwrap_or(1),
+        task_timeout: positive_u64(args, "--task-timeout")?,
+        plan_file: value(args, "--plan").map(PathBuf::from),
+        cwd: value(args, "--cwd").map(PathBuf::from),
+        db: value(args, "--db").map(PathBuf::from),
+        ..Default::default()
+    };
+
+    let mut positional = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index].starts_with("--") {
+            index += match args[index].as_str() {
+                "--plan" | "--cwd" | "--db" | "--parallel" | "--task-timeout" => 2,
+                _ => 1,
+            };
+            continue;
+        }
+        positional.push(args[index].clone());
+        index += 1;
+    }
+    if options.plan_file.is_none() {
+        options.template = positional.first().cloned();
+        options.objective = positional.get(1).cloned();
+    }
+    Ok(options)
+}
+
+fn canonical_workspace(path: Option<&Path>) -> Result<PathBuf, String> {
+    let path = path.unwrap_or_else(|| Path::new("."));
+    path.canonicalize()
+        .map_err(|e| format!("工作目录 `{}` 无法规范化: {e}", path.display()))
+}
+
+fn deadline_millis_for(plan: &a7gent::plan::Plan) -> i64 {
+    a7gent::engine::now_millis().saturating_add(plan.tasks.iter().fold(0_i64, |acc, task| {
+        acc.saturating_add(task.timeout_secs.saturating_mul(1_000) as i64)
+    }))
+}
+
+fn plan_from_file(path: &Path) -> Result<(a7gent::plan::Plan, String), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("无法读取计划文件 `{}`: {e}", path.display()))?;
+    let plan: a7gent::plan::Plan =
+        serde_json::from_str(&text).map_err(|e| format!("计划文件 JSON 不合法: {e}"))?;
+    plan.validate()
+        .map_err(|e| format!("计划文件不合法: {e}"))?;
+    Ok((plan, text))
+}
+
+fn print_risky_plan(text: &str) {
+    let annotated = a7gent::risk::annotate_plan_text(text);
+    print!("{annotated}");
+}
+
+fn open_run_store(path: Option<&Path>) -> Result<Store, String> {
+    match path {
+        Some(path) => Store::open(path).map_err(|e| format!("打开存储失败: {e}")),
+        None => Store::open_in_memory().map_err(|e| format!("打开内存存储失败: {e}")),
+    }
+}
+
+struct DriveOptions {
+    approve: bool,
+    accept: bool,
+    parallel: usize,
+    real: bool,
+    claude: bool,
+    cwd: PathBuf,
+    approve_plan: bool,
+}
+
+fn drive_supervisor(
+    supervisor: &mut RunSupervisor,
+    plan: &a7gent::plan::Plan,
+    options: &DriveOptions,
+) -> Result<Option<RunState>, String> {
+    let mut sink = CliSink;
+    let max_rounds = 512usize;
+    let mut awaiting = Vec::new();
+    let ttl = lease_ttl_for_plan(plan);
+    let mut approve_plan = options.approve_plan;
+    supervisor
+        .acquire(ttl)
+        .map_err(|e| format!("获取执行租约失败: {e}"))?;
+    supervisor
+        .recover_for_resume(a7gent::engine::now_millis())
+        .map_err(|e| format!("续跑恢复失败: {e}"))?;
+
+    let last_state;
+    loop {
+        let reports = {
+            let mut engine = supervisor
+                .engine()
+                .map_err(|e| format!("初始化引擎失败: {e}"))?;
+            engine = engine.with_workspace(&options.cwd);
+            if approve_plan {
+                engine
+                    .approve_plan()
+                    .map_err(|e| format!("批准计划失败: {e}"))?;
+                approve_plan = false;
+            }
+            if options.real || options.claude {
+                let factory = CliFactory {
+                    cwd: options.cwd.to_string_lossy().into_owned(),
+                    claude: options.claude,
+                    real: options.real,
+                };
+                if options.parallel > 1 {
+                    drive_parallel_with_sink(
+                        &mut engine,
+                        &factory,
+                        &mut sink,
+                        options.parallel,
+                        max_rounds,
+                    )
+                    .map_err(|e| format!("运行失败: {e}"))?
+                } else {
+                    let mut exec = factory.create();
+                    drive_with_sink(&mut engine, exec.as_mut(), &mut sink, max_rounds)
+                        .map_err(|e| format!("运行失败: {e}"))?
+                }
+            } else {
+                let mut exec = DemoExecutor::for_plan(plan);
+                drive_with_sink(&mut engine, &mut exec, &mut sink, max_rounds)
+                    .map_err(|e| format!("运行失败: {e}"))?
             }
         };
-    }
 
-    if args.len() < 3 || args[0] != "run" {
-        return usage();
-    }
-    let template = &args[1];
-    let objective = &args[2];
-    let auto_approve = args.iter().any(|a| a == "--approve");
-    let real = args.iter().any(|a| a == "--real");
-    let claude = args.iter().any(|a| a == "--claude");
-    let task_timeout = if let Some(index) = args.iter().position(|a| a == "--task-timeout") {
-        let value = args.get(index + 1);
-        let Some(value) = value else {
-            eprintln!("--task-timeout 缺少参数；应为正整数秒");
-            return ExitCode::FAILURE;
-        };
-        let Ok(secs) = value.parse::<u64>() else {
-            eprintln!("--task-timeout 的值“{value}”不合法；应为正整数秒");
-            return ExitCode::FAILURE;
-        };
-        if secs == 0 {
-            eprintln!("--task-timeout 的值“{value}”不合法；应为正整数秒");
-            return ExitCode::FAILURE;
-        }
-        Some(secs)
-    } else {
-        None
-    };
-    let cwd = args
-        .iter()
-        .position(|a| a == "--cwd")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    let configured_workspace = match cwd.as_deref() {
-        Some(path) => match std::path::Path::new(path).canonicalize() {
-            Ok(path) => Some(path),
-            Err(e) => {
-                eprintln!("工作目录 `{path}` 无法规范化: {e}");
-                return ExitCode::FAILURE;
+        let report = reports
+            .last()
+            .ok_or_else(|| "推进失败：没有产生任何报告".to_string())?;
+
+        supervisor
+            .renew(ttl)
+            .map_err(|e| format!("续租失败（已停止推进）: {e}"))?;
+
+        awaiting.clear();
+        for id in &report.awaiting_human {
+            if !awaiting.contains(id) {
+                awaiting.push(*id);
             }
-        },
-        None => None,
-    };
+        }
+        if !options.approve || awaiting.is_empty() {
+            last_state = report.run_state;
+            break;
+        }
 
-    let Some(mut plan) = workflow::by_name(template, objective) else {
-        eprintln!("未知模板: {template}");
-        return usage();
-    };
-    if let Some(secs) = task_timeout {
-        for task in &mut plan.tasks {
-            task.timeout_secs = secs;
+        {
+            let mut engine = supervisor
+                .engine()
+                .map_err(|e| format!("初始化引擎失败: {e}"))?;
+            for id in awaiting.clone() {
+                if let Err(e) = engine.approve(id) {
+                    return Err(format!("放行 {id} 失败: {e}"));
+                }
+                println!("已放行人工门禁: {id}");
+            }
         }
     }
-    if let Err(e) = plan.validate() {
-        eprintln!("模板生成的计划不合法: {e}");
-        return ExitCode::FAILURE;
-    }
 
-    let db_path = args
-        .iter()
-        .position(|a| a == "--db")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    let deadline_millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-        .saturating_add(plan.tasks.iter().fold(0_i64, |acc, task| {
-            acc.saturating_add(task.timeout_secs as i64 * 1_000)
-        }));
-    let store = match &db_path {
-        Some(path) => {
-            println!("持久化: {path}");
-            Store::open(path)
+    if options.accept {
+        let mut engine = supervisor
+            .engine()
+            .map_err(|e| format!("初始化引擎失败: {e}"))?;
+        if let Err(e) = engine.accept() {
+            println!("未执行验收: {e}");
         }
-        None => {
-            println!("持久化: 内存（本次运行结束后丢弃；用 --db 保留以便订阅）");
-            Store::open_in_memory()
-        }
-    };
-    let mut store = match store {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("打开存储失败: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    }
+    let state = supervisor
+        .store()
+        .run_state(supervisor.run_id())
+        .map_err(|e| format!("读取状态失败: {e}"))?;
+    let _ = last_state;
+    Ok(state)
+}
+
+fn execute_plan(
+    mut store: Store,
+    plan: a7gent::plan::Plan,
+    workspace: PathBuf,
+    options: &RunOptions,
+) -> Result<RunId, String> {
     let run = RunId::new();
     let runtime_snapshot = RuntimeSnapshot {
-        provider: if claude {
+        provider: if options.claude {
             "claude"
-        } else if real {
+        } else if options.real {
             "codex"
         } else {
             "demo"
         }
         .into(),
         supports_mailbox: false,
-        supports_cancel: real || claude,
+        supports_cancel: options.real || options.claude,
     };
-    if let Err(e) = store.create_run_with_config(
-        run,
-        &plan,
-        RunState::Draft,
-        configured_workspace.as_deref(),
-        Some(&runtime_snapshot),
-        Some(deadline_millis),
-    ) {
-        eprintln!("创建 run 失败: {e}");
-        return ExitCode::FAILURE;
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            Some(&workspace),
+            Some(&runtime_snapshot),
+            Some(deadline_millis_for(&plan)),
+        )
+        .map_err(|e| format!("创建 run 失败: {e}"))?;
+    if options.db.is_none() {
+        println!("持久化: 内存（此 Run 无法 resume；用 --db 保留）");
     }
+
+    let _lock =
+        WorkspaceLock::acquire(&plan, &workspace).map_err(|e| format!("工作区锁获取失败: {e}"))?;
+
+    let mut supervisor = RunSupervisor::new(store, run, format!("cli-{}", std::process::id()));
+    let drive_options = DriveOptions {
+        approve: options.approve,
+        accept: options.accept,
+        parallel: options.parallel,
+        real: options.real,
+        claude: options.claude,
+        cwd: workspace.clone(),
+        approve_plan: true,
+    };
+    let final_state = drive_supervisor(&mut supervisor, &plan, &drive_options)?;
 
     println!("Run {run}");
-    println!("Workflow {} v{}", plan.workflow, plan.workflow_version);
-    println!("目标: {objective}");
-
-    let mut parallel: usize = args
-        .iter()
-        .position(|a| a == "--parallel")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    if !real && !claude && parallel > 1 {
-        println!("演示执行器不支持并行，已回退串行");
-        parallel = 1;
-    }
-
-    let mut real_exec;
-    let mut claude_exec;
-    let mut demo_exec;
-    let exec: &mut dyn Executor = if real || claude {
-        let path = cwd.clone().unwrap_or_else(|| ".".to_string());
-        if !std::path::Path::new(&path).is_dir() {
-            eprintln!("工作目录不存在: {path}");
-            return ExitCode::FAILURE;
-        }
-        if claude {
-            println!("执行器: 真实 Claude Code（{}）", path);
-            claude_exec = a7gent::runtime::claude_exec::ClaudeExecExecutor::new(&path);
-            &mut claude_exec
-        } else {
-            println!("执行器: 真实 Codex（{}）", path);
-            real_exec = a7gent::runtime::codex_exec::CodexExecExecutor::new(&path);
-            &mut real_exec
-        }
-    } else {
-        println!("执行器: 演示（模拟证据，不调用真实 Agent）");
-        demo_exec = DemoExecutor::for_plan(&plan);
-        &mut demo_exec
-    };
-    let factory = CliFactory {
-        cwd: cwd.clone().unwrap_or_else(|| ".".to_string()),
-        claude,
-        real,
-    };
-    let mut awaiting: Vec<TaskId> = Vec::new();
-    let final_state = {
-        // CLI 是接管执行的路径：恢复上一个进程遗留的 Running 任务。
-        let workspace = cwd.clone().unwrap_or_else(|| ".".to_string());
-        let owner = format!("cli-{}", std::process::id());
-        let engine = match Engine::recover_stale(&mut store, run, Some(&owner)) {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("初始化引擎失败: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-        let mut engine = engine.with_workspace(&workspace);
-        if let Some(path) = &db_path {
-            engine = engine.with_cancellation_db(path);
-        }
-        if let Err(e) = engine.approve_plan() {
-            eprintln!("批准计划失败: {e}");
-            return ExitCode::FAILURE;
-        }
-        println!("已批准计划，开始执行");
-
-        let mut sink = CliSink;
-        loop {
-            let reports = if parallel > 1 {
-                match drive_parallel_with_sink(&mut engine, &factory, &mut sink, parallel, 32) {
-                    Err(e) => {
-                        eprintln!("运行失败: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                    Ok(reports) => reports,
-                }
-            } else {
-                match drive_with_sink(&mut engine, exec, &mut sink, 32) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("运行失败: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            };
-            awaiting.clear();
-            for report in &reports {
-                for id in &report.awaiting_human {
-                    if !awaiting.contains(id) {
-                        awaiting.push(*id);
-                    }
-                }
-            }
-            if !auto_approve || awaiting.is_empty() {
-                break;
-            }
-            for id in awaiting.clone() {
-                if let Err(e) = engine.approve(id) {
-                    eprintln!("放行 {id} 失败: {e}");
-                    return ExitCode::FAILURE;
-                }
-                println!("已放行人工门禁: {id}");
-            }
-        }
-
-        if auto_approve {
-            if let Err(e) = engine.accept() {
-                eprintln!("验收失败: {e}");
-                return ExitCode::FAILURE;
-            }
-            println!("已验收 run");
-        }
-
-        engine.run_state().unwrap_or(None)
-    };
-
-    if !awaiting.is_empty() && !auto_approve {
-        println!("\n等待人工确认的任务:");
-        for id in &awaiting {
-            let task = plan.task(*id).expect("task exists");
-            println!("  {id}  {}", task.title);
-        }
-        println!("（加 --approve 自动放行）");
-    }
-
-    print_tasks(&store, &plan, run);
-    print_timeline(&store, run);
+    println!("目标: {}", plan.objective);
+    print_tasks(supervisor.store(), &plan, run);
+    print_timeline(supervisor.store(), run);
 
     match final_state {
         Some(RunState::Accepted) => {
             println!("\n结果: 已验收");
-            ExitCode::SUCCESS
         }
         Some(RunState::Blocked) => {
             println!("\n结果: 等待确认（未完成）");
-            ExitCode::from(3)
-        }
-        Some(state) => {
-            println!("\n结果: {state:?}");
-            if state == RunState::Failed {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::from(3)
+            if !options.approve {
+                println!("（加 --approve 自动放行；加 --accept 做最终验收）");
             }
         }
-        None => ExitCode::FAILURE,
+        Some(RunState::Failed) => {
+            println!("\n结果: Failed");
+        }
+        Some(state) => println!("\n结果: {state:?}"),
+        None => println!("\n结果: 未知"),
+    }
+    Ok(run)
+}
+
+fn resume_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
+    if !has(args, "--db") {
+        return Err("resume 必须提供 --db <path>，内存库无法跨进程续跑".into());
+    }
+    if has(args, "--plan") {
+        return Err("resume 不接受 --plan".into());
+    }
+    let run_id: RunId = run_id_str
+        .parse()
+        .map_err(|e| format!("run id 不合法: {e}"))?;
+    let db = value(args, "--db").map(PathBuf::from).expect("--db");
+    let approve = has(args, "--approve");
+    let accept = has(args, "--accept");
+    let yes = has(args, "--yes");
+    let mut parallel = 1usize;
+    if let Some(raw) = value(args, "--parallel") {
+        parallel = raw
+            .parse::<usize>()
+            .map_err(|_| format!("--parallel 的值“{raw}”不合法"))?;
+    }
+    let real = has(args, "--real");
+    let claude = has(args, "--claude");
+    let requested_provider = if claude {
+        Some("claude")
+    } else if real {
+        Some("codex")
+    } else {
+        None
+    };
+
+    let store = Store::open(&db).map_err(|e| format!("打开存储失败: {e}"))?;
+    let mut supervisor = RunSupervisor::new(store, run_id, format!("cli-{}", std::process::id()));
+    let config = supervisor
+        .load_config()
+        .map_err(|e| format!("读取执行配置失败: {e}"))?;
+    let plan = supervisor
+        .load_plan()
+        .map_err(|e| format!("读取计划失败: {e}"))?;
+    if let Some(provider) = requested_provider {
+        a7gent::supervisor::ensure_provider_matches(&config, provider)
+            .map_err(|e| format!("provider 不匹配: {e}"))?;
+    }
+    let provider = requested_provider.unwrap_or(config.runtime_snapshot.provider.as_str());
+    let drive_options = DriveOptions {
+        approve,
+        accept,
+        parallel,
+        real: provider == "codex",
+        claude: provider == "claude",
+        cwd: config.workspace.clone(),
+        approve_plan: false,
+    };
+
+    let _lock = WorkspaceLock::acquire(&plan, &config.workspace)
+        .map_err(|e| format!("工作区锁获取失败: {e}"))?;
+    if !yes && !approve && !accept {
+        println!("Run {run_id}");
+        print_tasks(supervisor.store(), &plan, run_id);
+        print_timeline(supervisor.store(), run_id);
+        return Err("resume 会推进执行；请加 --yes（可配 --approve/--accept）".into());
+    }
+
+    let final_state = drive_supervisor(&mut supervisor, &plan, &drive_options)?;
+    println!("Run {run_id}");
+    print_tasks(supervisor.store(), &plan, run_id);
+    print_timeline(supervisor.store(), run_id);
+    match final_state {
+        Some(RunState::Accepted) => println!("\n结果: 已验收"),
+        Some(RunState::Blocked) => println!("\n结果: 等待确认（未完成）"),
+        Some(RunState::Failed) => println!("\n结果: Failed"),
+        Some(state) => println!("\n结果: {state:?}"),
+        None => println!("\n结果: 未知"),
+    }
+    Ok(())
+}
+
+fn show_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
+    let db = value(args, "--db")
+        .ok_or_else(|| "show 需要 --db <path>（当前没有内存 Show 路径）".to_string())?;
+    let run_id: RunId = run_id_str
+        .parse()
+        .map_err(|e| format!("run id 不合法: {e}"))?;
+    let store = Store::open(&db).map_err(|e| format!("打开存储失败: {e}"))?;
+    let plan = store
+        .load_plan(run_id)
+        .map_err(|e| format!("读取 run 失败: {e}"))?;
+    let Some(plan) = plan else {
+        return Err(format!("run {run_id} 不存在"));
+    };
+    let state = store.run_state(run_id).map_err(|e| e.to_string())?;
+    println!("Run {run_id}");
+    if store.needs_config(run_id).map_err(|e| e.to_string())? {
+        println!("配置: 需要补配置（缺 workspace/runtime_snapshot）");
+    } else {
+        let workspace = store.run_workspace(run_id).map_err(|e| e.to_string())?;
+        let snapshot = store
+            .run_runtime_snapshot(run_id)
+            .map_err(|e| e.to_string())?;
+        let deadline = store.run_deadline(run_id).map_err(|e| e.to_string())?;
+        println!(
+            "配置: workspace={} provider={:?} deadline={:?} 状态={:?}",
+            workspace
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "无".into()),
+            snapshot.map(|s| s.provider),
+            deadline,
+            state,
+        );
+    }
+    print_tasks(&store, &plan, run_id);
+    print_timeline(&store, run_id);
+    Ok(())
+}
+
+fn serve(args: &[String]) -> ExitCode {
+    let bind = value(args, "--bind").unwrap_or_else(|| "127.0.0.1:7777".to_string());
+    let db = value(args, "--db").unwrap_or_else(|| "a7gent.db".to_string());
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_remote_writes = has(args, "--allow-remote-writes");
+    let config = a7gent::server::ServerConfig {
+        bind,
+        db_path: PathBuf::from(db),
+        allow_remote_writes,
+    };
+    println!("按 Ctrl-C 停止");
+    match a7gent::server::serve(config, shutdown) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("服务启动失败: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_command(args: &[String]) -> Result<(), String> {
+    let options = parse_run_args(args)?;
+    let plan = if let Some(path) = &options.plan_file {
+        let (mut plan, text) = plan_from_file(path)?;
+        if let Some(secs) = options.task_timeout {
+            for task in &mut plan.tasks {
+                task.timeout_secs = secs;
+            }
+        }
+        let hits = a7gent::risk::scan_plan(&plan);
+        if !hits.is_empty() {
+            println!("危险命令检测命中:");
+            for hit in &hits {
+                println!("  - {}: {}", hit.rule, hit.detail);
+            }
+            print_risky_plan(&text);
+            if !options.yes {
+                return Err("计划含危险命令，已拒绝执行；确认风险后加 --yes 放行".into());
+            }
+        } else {
+            print_risky_plan(&text);
+            if !options.yes {
+                println!("\n（未执行；加 --yes 执行此计划）");
+                return Ok(());
+            }
+        }
+        plan
+    } else {
+        let (Some(template), Some(objective)) = (&options.template, &options.objective) else {
+            return Err("run 需要 <template> 与 <objective>，或使用 --plan <file>".into());
+        };
+        let Some(mut plan) = workflow::by_name(template, objective) else {
+            return Err(format!("未知模板: {template}"));
+        };
+        if let Some(secs) = options.task_timeout {
+            for task in &mut plan.tasks {
+                task.timeout_secs = secs;
+            }
+        }
+        plan.validate()
+            .map_err(|e| format!("模板生成的计划不合法: {e}"))?;
+        print_plan(&plan);
+        if !options.yes {
+            println!("\n（未执行；加 --yes 执行此计划）");
+            return Ok(());
+        }
+        plan
+    };
+
+    let workspace = canonical_workspace(options.cwd.as_deref())?;
+    let store = open_run_store(options.db.as_deref())?;
+    if let Some(path) = &options.db {
+        println!("持久化: {}", path.display());
+    }
+    execute_plan(store, plan, workspace, &options)?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = args.first().map(String::as_str) else {
+        return usage();
+    };
+    let rest = &args[1..];
+
+    let result = match command {
+        "serve" => return serve(rest),
+        "run" => run_command(rest),
+        "resume" => {
+            let Some(id) = rest.first() else {
+                return usage();
+            };
+            resume_run(id, &rest[1..])
+        }
+        "show" => {
+            let Some(id) = rest.first() else {
+                return usage();
+            };
+            show_run(id, &rest[1..])
+        }
+        _ => return usage(),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
