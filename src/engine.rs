@@ -790,6 +790,33 @@ impl<'a> Engine<'a> {
         Self::build(store, run_id, true)
     }
 
+    /// 续跑恢复：只把结果未知的 Running 任务判 Failed，**不把整 run 收敛为
+    /// Failed**（留给驱动循环按任务图收敛），也不重置当前 Engine 持有的 lease。
+    ///
+    /// 调用顺序（D4）：`Engine::new → acquire_lease → recover_for_resume`。
+    /// 保留 `recover_stale` 给非续跑旧路径。
+    pub fn recover_for_resume(&mut self, now: i64) -> Result<(), EngineError> {
+        let stale: Vec<TaskId> = self
+            .store
+            .task_states(self.run_id)?
+            .into_iter()
+            .filter(|(_, state)| *state == TaskState::Running)
+            .map(|(id, _)| id)
+            .collect();
+        for id in stale {
+            self.store.reset_task_atomic(
+                self.run_id,
+                id,
+                TaskState::Failed,
+                "core",
+                "task.recovered_as_failed",
+                serde_json::json!({ "reason": "进程重启时任务仍在 Running，结果未知" }),
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
     fn build(store: &'a mut Store, run_id: RunId, recover: bool) -> Result<Self, EngineError> {
         let mut plan = store
             .load_plan(run_id)?
@@ -929,6 +956,10 @@ impl<'a> Engine<'a> {
     /// 当前持有的租约（测试与诊断用）。
     pub fn lease_info(&self) -> Option<&crate::lease::Lease> {
         self.lease.as_ref()
+    }
+
+    pub(crate) fn attach_lease(&mut self, lease: crate::lease::Lease) {
+        self.lease = Some(lease);
     }
 
     /// 指定检查与脚本的工作目录。
