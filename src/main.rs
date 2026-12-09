@@ -11,7 +11,7 @@ use a7gent::engine::{drive_parallel_with_sink, drive_with_sink, Engine};
 use a7gent::executor::{outcome, Executor, ScriptedExecutor, TaskOutcome};
 use a7gent::plan::TaskSpec;
 use a7gent::runtime::{ProcessEvent, ProcessSink};
-use a7gent::store::Store;
+use a7gent::store::{RuntimeSnapshot, Store};
 use a7gent::workflow;
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -200,6 +200,7 @@ fn main() -> ExitCode {
     let objective = &args[2];
     let auto_approve = args.iter().any(|a| a == "--approve");
     let real = args.iter().any(|a| a == "--real");
+    let claude = args.iter().any(|a| a == "--claude");
     let task_timeout = if let Some(index) = args.iter().position(|a| a == "--task-timeout") {
         let value = args.get(index + 1);
         let Some(value) = value else {
@@ -223,6 +224,16 @@ fn main() -> ExitCode {
         .position(|a| a == "--cwd")
         .and_then(|i| args.get(i + 1))
         .cloned();
+    let configured_workspace = match cwd.as_deref() {
+        Some(path) => match std::path::Path::new(path).canonicalize() {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("工作目录 `{path}` 无法规范化: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
 
     let Some(mut plan) = workflow::by_name(template, objective) else {
         eprintln!("未知模板: {template}");
@@ -243,6 +254,13 @@ fn main() -> ExitCode {
         .position(|a| a == "--db")
         .and_then(|i| args.get(i + 1))
         .cloned();
+    let deadline_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+        .saturating_add(plan.tasks.iter().fold(0_i64, |acc, task| {
+            acc.saturating_add(task.timeout_secs as i64 * 1_000)
+        }));
     let store = match &db_path {
         Some(path) => {
             println!("持久化: {path}");
@@ -261,7 +279,26 @@ fn main() -> ExitCode {
         }
     };
     let run = RunId::new();
-    if let Err(e) = store.create_run(run, &plan, RunState::Draft) {
+    let runtime_snapshot = RuntimeSnapshot {
+        provider: if claude {
+            "claude"
+        } else if real {
+            "codex"
+        } else {
+            "demo"
+        }
+        .into(),
+        supports_mailbox: false,
+        supports_cancel: real || claude,
+    };
+    if let Err(e) = store.create_run_with_config(
+        run,
+        &plan,
+        RunState::Draft,
+        configured_workspace.as_deref(),
+        Some(&runtime_snapshot),
+        Some(deadline_millis),
+    ) {
         eprintln!("创建 run 失败: {e}");
         return ExitCode::FAILURE;
     }
@@ -270,7 +307,6 @@ fn main() -> ExitCode {
     println!("Workflow {} v{}", plan.workflow, plan.workflow_version);
     println!("目标: {objective}");
 
-    let claude = args.iter().any(|a| a == "--claude");
     let mut parallel: usize = args
         .iter()
         .position(|a| a == "--parallel")

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::store::{StoreError, StoreResult};
 
 /// 当前代码期望的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
     conn.execute_batch(
@@ -63,6 +63,7 @@ fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()>
         4 => v4_rework(conn),
         5 => v5_fleet(conn),
         6 => v6_mailbox(conn),
+        7 => v7_execution_config(conn),
         other => Err(StoreError::Corrupt {
             field: "schema_meta.version",
             raw: format!("未知的迁移版本 {other}"),
@@ -212,6 +213,30 @@ fn v6_mailbox(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
     .map_err(StoreError::Db)
 }
 
+/// v7：持久化执行配置（M13'）。
+///
+/// 记录「在哪跑、怎么跑、跑到何时」：`workspace` 是规范化绝对路径，
+/// `runtime_snapshot` 是 provider + 能力快照，`deadline_millis` 是总截止
+/// 墙钟毫秒。旧 Run 三列为 `NULL`，由上层标为「需要补配置」。
+fn v7_execution_config(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    for (col, ddl) in [
+        ("workspace", "ALTER TABLE runs ADD COLUMN workspace TEXT"),
+        (
+            "runtime_snapshot",
+            "ALTER TABLE runs ADD COLUMN runtime_snapshot TEXT",
+        ),
+        (
+            "deadline_millis",
+            "ALTER TABLE runs ADD COLUMN deadline_millis INTEGER",
+        ),
+    ] {
+        if !column_exists(conn, "runs", col)? {
+            conn.execute(ddl, []).map_err(StoreError::Db)?;
+        }
+    }
+    Ok(())
+}
+
 fn column_exists(conn: &rusqlite::Transaction<'_>, table: &str, column: &str) -> StoreResult<bool> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -259,6 +284,9 @@ mod tests {
         }
         assert!(has_col(&conn, "runs", "generation"));
         assert!(has_col(&conn, "tasks", "generation"));
+        assert!(has_col(&conn, "runs", "workspace"));
+        assert!(has_col(&conn, "runs", "runtime_snapshot"));
+        assert!(has_col(&conn, "runs", "deadline_millis"));
     }
 
     /// 幂等：重复调用不报错、不改版本。
@@ -287,6 +315,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    /// v7 幂等：重复执行不报错。
+    #[test]
+    fn v7_execution_config_migration_is_idempotent() {
+        let mut conn = fresh();
+        ensure_schema(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        v7_execution_config(&tx).unwrap();
+        v7_execution_config(&tx).unwrap();
+        tx.commit().unwrap();
+        assert!(has_col(&conn, "runs", "workspace"));
+        assert!(has_col(&conn, "runs", "runtime_snapshot"));
+        assert!(has_col(&conn, "runs", "deadline_millis"));
     }
 
     /// 从 v1 升级到 v2：老数据完好，新列已补且默认 0。

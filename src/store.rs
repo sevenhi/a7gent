@@ -132,6 +132,17 @@ pub struct MailboxMessage {
     pub delivered_at: Option<i64>,
 }
 
+/// 执行 runtime 的能力快照。
+///
+/// JSON TEXT 落库；下游反序列化时忽略未知字段，因此将来加
+/// `supports_thinking` 等字段不会让旧版本拒绝新快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeSnapshot {
+    pub provider: String,
+    pub supports_mailbox: bool,
+    pub supports_cancel: bool,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -420,10 +431,24 @@ impl Store {
     }
 
     pub fn create_run(&mut self, run_id: RunId, plan: &Plan, state: RunState) -> StoreResult<()> {
+        self.create_run_with_config(run_id, plan, state, None, None, None)
+    }
+
+    pub fn create_run_with_config(
+        &mut self,
+        run_id: RunId,
+        plan: &Plan,
+        state: RunState,
+        workspace: Option<&Path>,
+        runtime_snapshot: Option<&RuntimeSnapshot>,
+        deadline_millis: Option<i64>,
+    ) -> StoreResult<()> {
         let tx = self.write_tx()?;
         tx.execute(
-            "INSERT INTO runs (id, objective, workflow, workflow_version, max_parallel, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO runs
+                (id, objective, workflow, workflow_version, max_parallel, state,
+                 workspace, runtime_snapshot, deadline_millis)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 run_id.to_string(),
                 plan.objective,
@@ -431,6 +456,9 @@ impl Store {
                 plan.workflow_version,
                 plan.max_parallel as i64,
                 json(&state),
+                workspace.map(|path| path.display().to_string()),
+                runtime_snapshot.map(json),
+                deadline_millis,
             ],
         )?;
         for task in &plan.tasks {
@@ -447,6 +475,49 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn run_workspace(&self, run_id: RunId) -> StoreResult<Option<std::path::PathBuf>> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT workspace FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(raw.flatten().map(std::path::PathBuf::from))
+    }
+
+    pub fn run_runtime_snapshot(&self, run_id: RunId) -> StoreResult<Option<RuntimeSnapshot>> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT runtime_snapshot FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        match raw.flatten() {
+            None => Ok(None),
+            Some(raw) => from_json("runs.runtime_snapshot", &raw),
+        }
+    }
+
+    pub fn run_deadline(&self, run_id: RunId) -> StoreResult<Option<i64>> {
+        let raw: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT deadline_millis FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        Ok(raw.flatten())
+    }
+
+    pub fn needs_config(&self, run_id: RunId) -> StoreResult<bool> {
+        Ok(self.run_workspace(run_id)?.is_none() || self.run_runtime_snapshot(run_id)?.is_none())
     }
 
     pub fn run_state(&self, run_id: RunId) -> StoreResult<Option<RunState>> {
@@ -2144,6 +2215,89 @@ mod tests {
                 .iter()
                 .any(|event| event.kind == "task.dispatched" && event.task_id == Some(task)),
             "{events:?}"
+        );
+    }
+
+    /// M13' slice 3：workspace/runtime/deadline 三字段 round-trip。
+    #[test]
+    fn execution_config_round_trips() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = plan();
+        let run = RunId::new();
+        let snapshot = RuntimeSnapshot {
+            provider: "codex".into(),
+            supports_mailbox: true,
+            supports_cancel: true,
+        };
+        store
+            .create_run_with_config(
+                run,
+                &p,
+                RunState::Draft,
+                Some(Path::new("/tmp/ws")),
+                Some(&snapshot),
+                Some(123_456),
+            )
+            .unwrap();
+        assert_eq!(
+            store.run_workspace(run).unwrap(),
+            Some(Path::new("/tmp/ws").to_path_buf())
+        );
+        assert_eq!(store.run_runtime_snapshot(run).unwrap(), Some(snapshot));
+        assert_eq!(store.run_deadline(run).unwrap(), Some(123_456));
+        assert!(!store.needs_config(run).unwrap());
+    }
+
+    /// 旧 Run（v6 升级上来）三字段为 NULL，标为需要补配置且不猜 cwd。
+    #[test]
+    fn legacy_run_needs_config_without_guessing_workspace() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = plan();
+        let run = RunId::new();
+        store.create_run(run, &p, RunState::Draft).unwrap();
+        assert_eq!(store.run_workspace(run).unwrap(), None);
+        assert_eq!(store.run_runtime_snapshot(run).unwrap(), None);
+        assert_eq!(store.run_deadline(run).unwrap(), None);
+        assert!(store.needs_config(run).unwrap());
+    }
+
+    /// 带未知字段的 snapshot 仍可被当前版本读取（前向兼容）。
+    #[test]
+    fn runtime_snapshot_ignores_unknown_fields() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = plan();
+        let run = RunId::new();
+        store
+            .create_run_with_config(
+                run,
+                &p,
+                RunState::Draft,
+                Some(Path::new("/tmp/ws")),
+                Some(&RuntimeSnapshot {
+                    provider: "codex".into(),
+                    supports_mailbox: false,
+                    supports_cancel: true,
+                }),
+                None,
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE runs SET runtime_snapshot = ?1 WHERE id = ?2",
+                rusqlite::params![
+                    "{\"provider\":\"codex\",\"supports_mailbox\":false,\"supports_cancel\":true,\"supports_thinking\":true}",
+                    run.to_string()
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            store.run_runtime_snapshot(run).unwrap(),
+            Some(RuntimeSnapshot {
+                provider: "codex".into(),
+                supports_mailbox: false,
+                supports_cancel: true,
+            })
         );
     }
 }
