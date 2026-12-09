@@ -181,11 +181,17 @@ pub fn approve(
 ) -> ControlResult<()> {
     store.approve_task_atomic(run_id, task_id, approved_by, reason, now())?;
 
+    // 暂停中的 Run 保持暂停：放行只持久化任务状态，恢复仍只走 resume，
+    // 与 Engine::update_run_state 里 current == Pausing 的早退防护对称。
+    let current = store.run_state(run_id)?;
+    if matches!(current, Some(RunState::Pausing) | Some(RunState::Paused)) {
+        return Ok(());
+    }
+
     // 放行后按任务状态统一收敛 Run：
     // 仍有任务等待人工输入时保持 Blocked，全部结束后进入 Reviewing 或 Failed。
     let states = store.task_states(run_id)?;
     let next = crate::domain::converge_run_state(states.iter().map(|(_, state)| *state));
-    let current = store.run_state(run_id)?;
     if current != Some(next) {
         store.transition_run_atomic(
             run_id,
@@ -495,6 +501,62 @@ mod tests {
             Some(TaskState::AwaitingInput)
         );
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Blocked));
+    }
+
+    #[test]
+    fn approve_keeps_run_paused() {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![
+                TaskSpec::new("a", "dev", Access::Read),
+                TaskSpec::new("b", "dev", Access::Read),
+            ],
+            max_parallel: 1,
+        };
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        let first = plan.tasks[0].id;
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Running,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        store
+            .transition_task_atomic_stub(run, first, TaskState::Running)
+            .unwrap();
+        let exec = store.begin_execution(run, first).unwrap();
+        store
+            .commit_execution_parts(
+                &exec,
+                TaskState::AwaitingInput,
+                &crate::domain::AgentEvidence::default(),
+                &crate::domain::AgentEvidence::default(),
+                &[],
+                "core",
+                "task.state_changed",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        pause(&mut store, run).unwrap();
+        assert!(settle_pausing(&mut store, run).unwrap());
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Paused));
+
+        approve(&mut store, run, first, "ui", None).unwrap();
+
+        assert_eq!(
+            store.task_state(run, first).unwrap(),
+            Some(TaskState::Succeeded)
+        );
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Paused));
     }
 
     #[test]
