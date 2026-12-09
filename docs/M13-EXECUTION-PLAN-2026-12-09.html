@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>a7gent M13' 执行所有权最小版 + CLI 续跑 · 执行方案 · 2026-12-09</title>
+<style>
+:root{--bg:#f3f5fa;--paper:#fff;--ink:#17243b;--muted:#58657a;--line:#dbe2ee;--blue:#2456a6;--red:#a72a34;--amber:#875515;--green:#246447}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.8 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1180px;margin:28px auto;padding:42px 48px;background:var(--paper);border:1px solid var(--line);border-radius:14px}h1{font-size:31px;line-height:1.4;margin:10px 0 14px}h2{margin:42px 0 14px;padding-top:12px;border-top:2px solid var(--line);font-size:24px}h3{margin:26px 0 10px;font-size:19px}h4{margin:18px 0 8px}p{margin:10px 0}a{color:var(--blue)}code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}code{font-size:.9em;background:#eef2f8;padding:2px 5px;border-radius:4px;overflow-wrap:anywhere}pre{padding:18px;background:#13223a;color:#e6eefb;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}th,td{text-align:left;vertical-align:top;border:1px solid var(--line);padding:10px 12px}th{background:#eaf0fa}tr:nth-child(even) td{background:#fafbfd}.muted{color:var(--muted);font-size:14px}.lead{padding:20px 24px;background:#edf3ff;border-left:5px solid var(--blue);border-radius:6px}.warning{padding:14px 20px;background:#fff3e5;border-left:4px solid #bc7a22}.good{padding:14px 20px;background:#edf7f1;border-left:4px solid var(--green)}.stop{padding:14px 20px;background:#fff0f1;border-left:4px solid var(--red)}.tag{display:inline-block;font-size:12px;font-weight:700;border-radius:4px;padding:1px 7px;margin-right:5px;background:#e7eefb;color:var(--blue)}.keep{background:#fff0d6;color:var(--amber)}.align{background:#ffeaed;color:var(--red)}nav{padding:18px 24px;background:#f5f7fb;border-radius:8px}nav ol{columns:2;margin:0;padding-left:22px}li{margin:4px 0}.slice{border:1px solid var(--line);border-radius:8px;margin:18px 0;padding:4px 20px 16px}.slice h3{margin-top:16px}footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}@media(max-width:760px){main{margin:0;padding:22px 18px;border:0;border-radius:0}nav ol{columns:1}h1{font-size:25px}table{font-size:13px}th,td{padding:7px}}@media print{body{background:white}main{max-width:none;margin:0;padding:0;border:0}nav{display:none}.slice{break-inside:avoid}a{color:inherit}pre{background:#eee;color:#111}h2{break-after:avoid}}
+</style>
+</head>
+<body><main>
+<div class="muted">开发阶段文档 · 执行方案 · 2026-12-09 · 编写时未修改任何代码 · 已经双评审收敛，冻结待执行</div>
+<h1>a7gent：M13' 执行所有权最小版 + CLI 续跑<br>执行方案</h1>
+<p class="muted">上位依据：<a href="a7gent-plan-2026-12-07.html">深度评审与整体方案</a> 第 6.2 节（M13' 内容、退出标准、风险）；架构师大观（2026-12-09）。本文把该里程碑拆成可逐片验收、逐片提交的步骤，供 Executor 执行、Reviewer / Security Reviewer 评审。本文只引用函数名，不写行号；基线是 M12' 单一执行循环收敛完成后的 <code>main</code>。</p>
+
+<div class="lead"><strong>一句话：先关 R4 缺口，再接线续跑。</strong><p>生产路径现在<strong>根本没有执行所有权</strong>——<code>main.rs</code> 全文无 <code>acquire_lease</code>，Engine 以 <code>lease: None</code> 运行，<code>renew_lease</code> 无生产调用方（深度评审 R4）。所以顺序是 <strong>单调时钟兜底 → 租约正确性（关 R4）→ 持久化执行配置 → RunSupervisor → 单写者文件锁 → CLI 人工在环 → 双进程验收</strong>。前两个切片只改基础设施、再接行为，保证续跑开放前所有权边界先成立。</p></div>
+
+<nav aria-label="目录"><ol>
+<li><a href="#scope">目的与范围</a></li>
+<li><a href="#baseline">前置条件与基线</a></li>
+<li><a href="#design">设计决策</a></li>
+<li><a href="#slices">逐切片执行流程</a></li>
+<li><a href="#accept">验收标准映射（E4）</a></li>
+<li><a href="#stop">停止规则</a></li>
+<li><a href="#review">评审记录</a></li>
+<li><a href="#verify">验证命令汇总</a></li>
+</ol></nav>
+
+<section id="scope"><h2>1. 目的与范围</h2>
+<table><thead><tr><th>本文要达成</th><th>明确不做（留给 M14' / v0.6）</th></tr></thead><tbody>
+<tr><td>关闭 R4 缺口：claim / renew / release 在存储层形成真正的所有权边界</td><td>不引入 ArtifactStore / 有效代证据视图 / baseline 显式选定</td></tr>
+<tr><td>持久化执行配置（workspace、runtime、deadline），持久化模式禁止从 cwd 猜工作区</td><td>不做 <code>serve --worker</code> 常驻 owner</td></tr>
+<tr><td>引入 <code>RunSupervisor</code>：<code>resume</code> 先取租约再恢复，结果未知任务判失败不自动重跑</td><td>不做 role→profile 路由与被审任务换 runtime</td></tr>
+<tr><td>同目录单写者文件锁（只此一级，不隔离不 quarantine）</td><td>不做 UI 闭环、控制命令三态、活动即时入库</td></tr>
+<tr><td>CLI 人工在环：两阶段 <code>run</code>、<code>run --plan</code>、<code>--approve</code>/<code>--accept</code> 拆分、<code>resume</code>、<code>show</code></td><td>不做 Planner、不做完整 WorkspaceClaim / quarantine（v0.6）</td></tr>
+</tbody></table>
+<p class="muted">M13' 的全部退出标准（E4）见上位方案 6.2 节，本文第 5 节把它们映射到具体测试。</p>
+</section>
+
+<section id="baseline"><h2>2. 前置条件与基线</h2>
+<p>开始切片 0 之前先确认。任何一件不成立就停下报告。</p>
+<table><thead><tr><th>检查</th><th>命令</th><th>要求</th></tr></thead><tbody>
+<tr><td>工作区干净</td><td><code>git status --short</code></td><td>除<strong>本方案文档</strong> <code>docs/M13-EXECUTION-PLAN-2026-12-09.html</code>（本里程碑新产物、先作为唯一未跟踪项保留，随切片收尾入库）外无其它改动；M12' 的提交都在 <code>main</code> 上</td></tr>
+<tr><td>基线是 M12' 之后</td><td><code>git log --oneline -6</code></td><td>包含 M12' 单一执行循环收敛提交（如 <code>f9174af</code>）</td></tr>
+<tr><td>全量测试通过</td><td><code>cargo test</code></td><td>全部通过；README 标称 326 通过 / 3 忽略，以实测为准</td></tr>
+<tr><td>静态检查零告警</td><td><code>cargo clippy --all-targets -- -D warnings</code>；<code>cargo fmt --check</code></td><td>通过</td></tr>
+</tbody></table>
+<p>四项都成立后从当前提交切分支 <code>feat/m13-ownership-and-resume</code>，并记录冻结值（填进<a href="#review">执行记录</a>区）：基线提交 <code>git rev-parse HEAD</code>；<code>engine.rs</code> 生产行数；各测试二进制通过数；<code>src/lease.rs</code> 与 <code>src/store.rs</code> 里 lease 相关函数个数。</p>
+</section>
+
+<section id="design"><h2>3. 设计决策</h2>
+<table><thead><tr><th style="width:52px">编号</th><th>决策</th><th>理由</th></tr></thead><tbody>
+<tr><td><strong>D1</strong></td><td><strong>claim 是生产里产生执行身份的唯一入口。</strong>在 <code>store</code> 新增 <code>claim_execution(run_id, task_id, owner)</code>，在<strong>同一个 IMMEDIATE 事务（用 <code>write_tx()</code>，避免 READ→upgrade 死锁）</strong>内校验：租约 owner 匹配、<code>generation</code> 匹配、<code>expires_at &gt; now</code>、Run 处于可派发态（<strong>正向列表 <code>{Ready, Running, Blocked}</code></strong>）、Task 处于待派发态（<code>Pending|Ready</code>）；全部满足才 <code>attempts+1</code> 并写一条派发事件。<code>Engine::begin_execution</code> 在持租约时改走本函数，store 的派发入口降为 <code>pub(crate)</code>。</td><td>深度评审 R4：现有 <code>begin_execution_for</code> 只查 owner+generation，不查 <code>expires_at</code>，也不查 Run/Task 状态，随后无条件 <code>attempts+1</code>。「过期租约仍能派发」在 API 层可达；resume 一旦开放就变成生产事实。用正向可派发态列表比「非终态非暂停」更贴意图，并明确断言 Pausing/Paused/终态不可派发。</td></tr>
+<tr><td><strong>D2</strong></td><td><strong><code>renew</code>/<code>release</code> 代际化。</strong>WHERE 条件从「仅 <code>lease_owner</code>」改为「<code>lease_owner</code> + <code>generation</code>」。</td><td>R4：同名 owner 重获之后，旧 token 能清掉新持有者的租约、也能把到期时间改得更早。代际化让旧持有者对新代租约无操作能力。</td></tr>
+<tr><td><strong>D3</strong></td><td><strong>单调时钟兜底。</strong>引入 <code>LeaseClock</code>（补上 <code>lease.rs</code> 注释里引用了但不存在的 <code>LeaseGuard</code>）：本地续租调度用 <code>Instant</code>；<strong>持久化的 <code>expires_at_millis</code> 仍是墙钟</strong>（跨进程共享帧），但进程内取「now」用单调下有界（不回退），回拨不得延长租约、不得让过期租约被误判为有效。</td><td>跨进程比较必须用墙钟；回拨风险只能靠进程内的单调下界兜。这是租约接线前的安全前提，也是实现里最容易做错的点。</td></tr>
+<tr><td><strong>D4</strong></td><td><strong>现在就引入 <code>RunSupervisor</code>，即使暂时只有 CLI 用。</strong>职责与<strong>固定顺序</strong>：<code>Engine::new</code> → <code>acquire_lease</code> → <code>recover_for_resume</code> → 驱动循环（内联续租，见 D10）→ 释放租约。<strong>取租约必须在恢复之前</strong>，且恢复方法必须<strong>接住已持有的 lease、不得重置为 <code>None</code></strong>（现有 <code>recover_stale</code> 构造出的 Engine 固定 <code>lease: None</code>，若先取后调会静默丢弃租约、派发/提交全无所有权校验）。<code>resume</code> 走它；M14' 的 <code>serve --worker</code> 复用它。</td><td>上位方案 6.2 与风险表：常驻 owner 与 resume 各写一套续跑逻辑会立刻分叉，必须共用 supervisor。现在不引入，M14' 必然出现第二套。<code>lease: None</code> 陷阱是双评审共同指出的续跑安全前提。</td></tr>
+<tr><td><strong>D5</strong></td><td><strong>持久化执行配置。</strong><code>run</code> 把规范化 workspace 绝对路径、runtime 快照（codex/claude/demo + 有无 mailbox/cancel 能力）、每任务 timeout 上限、总 deadline 落库；<code>resume</code>/<code>show</code> 读回。旧 Run 缺这些字段时标「需要补配置」，禁止猜 cwd 续跑。</td><td>R3 的续跑需要知道「在哪跑、怎么跑」；进程退出后没有 cwd 可猜。猜 cwd 会把补配置的隐患藏起来。</td></tr>
+<tr><td><strong>D6</strong></td><td><strong>同目录单写者文件锁覆盖「会动到工作区的 Run」。</strong>谓词 = 该 Run 含 <code>Access::Write</code> 任务 <strong>或</strong> <code>TaskKind::Script</code> 任务 <strong>或</strong> 非空 <code>CheckSpec</code> 命令（脚本与检查命令同样交裸 <code>/bin/sh -c</code> 执行，不止 Write 访问）。实现用 <code>std::fs::File::try_lock</code>（1.100 已稳定，不引入 libc）；键 = 加锁时刻实时 <code>canonicalize</code> 的工作区路径的稳定哈希；锁文件放<strong>用户私有目录</strong>（<code>$XDG_RUNTIME_DIR</code> 或 <code>~/.local/share/a7gent/locks</code>，权限 0700）。锁在驱动前加、进程退出自动释放。谓词在同一份 <code>validate()</code> 后的 plan 上判定。</td><td>上位方案 5.5/7.5：单用户单机下，这一级 + 进程组回收已覆盖主要风险；完整隔离价值在远程/多 worktree 才兑现，留 v0.6。<strong>已知限制</strong>：symlink 指向、嵌套目录两种绕过面在 v0.6 的完整 WorkspaceClaim 才关闭；advisory 锁与 DB 租约是两把互不知情的锁，split-brain 残余由 D2 generation 栅栏 + 失租自我终止兜底。</td></tr>
+<tr><td><strong>D7</strong></td><td><strong>CLI 语义拆分。</strong><code>run</code> 默认只生成并打印计划，加 <code>--yes</code> 才执行；<code>run --plan &lt;file&gt;</code> 读用户改过的计划、重新 <code>validate()</code>、并跑<strong>最小危险命令检测</strong>后才执行；<code>--approve</code> 只放行人工门禁、不再兼验收；新增 <code>--accept</code> 做最终验收；新增 <code>resume &lt;run_id&gt;</code> 与 <code>show &lt;run_id&gt;</code>。</td><td>上位方案 M13' 的 CLI 人工在环形态；当前 <code>--approve</code> 是演示语义（自动放行＋直接验收），与「人工在环」冲突。</td></tr>
+<tr><td><strong>D7b</strong></td><td><strong><code>run --plan</code> 的信任边界止损（本次评审最高价值项）。</strong>用户文件里的 <code>Script.body</code>/<code>CheckSpec.command</code> 会被 <code>runner.rs</code> 交裸 <code>/bin/sh -c</code>、且 <code>Plan::validate</code> 对 Script 只查非空——信任边界从「内置模板」扩到「任意文件」。M13' 加最小危险命令检测：同时扫 <code>Script.body</code> 与 <code>CheckSpec.command</code>，命中 <code>rm -rf</code>/递归删除、<code>sudo</code>/<code>su</code>、<code>curl … | sh</code>/<code>wget … | sh</code>、写 <code>~/</code>·<code>$HOME</code>·<code>/etc</code>·<code>/</code> 等规则时，<strong>在打印的计划里逐行标出命中行与规则名</strong>，默认拒绝，<code>--yes</code> 才放行；拒绝给出具体原因（不静默）。blocklist 保持最小，完整命令白名单留 M14'/v0.6。</td><td>上位方案 3/589/892 行的「计划显式批准 + 命令白名单 + 可信 diff」三件套：M13' 落「显式批准 + 最小危险检测」两角，命令白名单归 M14' 项目级检查配置。无此项则 <code>run --plan</code> 等于任意命令执行入口。</td></tr>
+<tr><td><strong>D8</strong></td><td><strong>超时语义统一留给本片收尾。</strong><code>--task-timeout</code> 已有；M12' 遗留的「线程后端 600 秒波次截止」降级为留在线程后端的防御性 floor，<code>RunSupervisor</code> 的总 deadline 与 per-task timeout 成为主语义。不额外新增波次级可配置项。</td><td>避免把 M13' 摊成「超时系统重构」；上位 M12' D2 已把该问题标记留到 M13'。</td></tr>
+<tr><td><strong>D9</strong></td><td><strong>提交侧也校验过期（双评审共识，修本方案原措辞错误）。</strong><code>Engine::commit_task</code> 的租约校验增加 <code>expires_at &gt; now(LeaseClock)</code>，与 D1 派发侧对称，使「过期租约既不派发也不提交」在库层成立。<strong>诚实标注这是必要非充分</strong>：因 <code>renew</code>/<code>release</code> 的 WHERE 已带 <code>generation</code>（D2），「同名旧持有者把新代租约改期/清除」已关闭；剩余窗口是「一个<strong>已过期但进程未退出</strong>的旧持有者趁无人接管时提交」——靠 commit 过期校验 + generation 栅栏 + 同目录文件锁（D6）+ supervisor 失租即自我终止（D10）共同兜底，无单点安全旁路。</td><td>本方案原切片 2 把「过期租约提交仍被栅栏拒绝」当作既有事实是<strong>错的</strong>：generation 栅栏只拦接管后的旧提交，不拦「过期但未接管」。E4-5 措辞按本决策的残留下界一起写，不写半句。</td></tr>
+<tr><td><strong>D10</strong></td><td><strong>心跳与 TTL 模型（S1-min 取舍，架构师裁定）。</strong>M13' <strong>不引入独立心跳线程</strong>（真心跳需共享 Store，归 v0.6 S1-full）。驱动循环在<strong>并行主循环每次 <code>next_finished</code> 醒来的间隙</strong>、以及<strong>每波首尾</strong>内联 <code>renew</code>；<code>renew</code> 失败即 fail closed，绝不把「已失租」当「还握着」，并触发进程自我终止。为使单任务运行期间所有权成立，<strong>租约 TTL 取 <code>max(默认TTL, 本 run 每任务 timeout 上限)</code></strong>。</td><td>Engine 持 <code>&amp;mut Store</code> 非 Sync，无法在串行长任务执行中并发续租；TTL 抬到覆盖单任务，是用「接管延迟 = 粗 TTL」换「单任务期间所有权持续成立」。代价与无独立心跳一并登记为 M13' 已知限制（见 §7 与本节末）。</td></tr>
+</tbody></table>
+<div class="warning"><strong>M13' 已知限制（评审确认，写入文档而非隐藏）：</strong>① 进程崩溃后其他进程需等整段粗 TTL 才能接管；② 串行长任务中途无独立心跳，仅靠内联续租 + TTL 覆盖单任务维持所有权；③ 文件锁与 DB 租约是两把锁，symlink/嵌套目录可绕过单写者锁；④ D9 的过期校验必要非充分。以上四条 v0.6（共享 Store 心跳 + 完整 WorkspaceClaim）才彻底关闭。</div>
+</section>
+
+<section id="slices"><h2>4. 逐切片执行流程</h2>
+<p>每片：实现 → 测试 → <code>cargo fmt --check</code> + <code>cargo clippy --all-targets -- -D warnings</code> + <code>cargo test</code> → 单独提交。任一门禁失败即停，不带着红进入下一片。</p>
+
+<div class="slice"><h3>切片 0 · 分支与冻结值</h3>
+<ol>
+<li>按<a href="#baseline">前置条件</a>核对四项。</li>
+<li><code>git checkout -b feat/m13-ownership-and-resume</code>。</li>
+<li>记录冻结值到<a href="#review">执行记录</a>：基线提交、测试通过数、<code>engine.rs</code> 生产行数、lease 相关函数个数。</li>
+</ol>
+<p class="stop">不产出代码，但冻结值不齐则不进切片 1。</p></div>
+
+<div class="slice"><h3>切片 1 · LeaseClock 单调时钟兜底</h3>
+<ol>
+<li>新增 <code>src/lease.rs</code> 内的 <code>LeaseClock</code>（或独立小模块）：构造时锚定 <code>Instant</code>；对外提供 <code>now_wall_ms()</code> 与 <code>now_lease_ms()</code>——后者对墙钟回拨做单调下有界（本进程内不回退）。</li>
+<li><code>Engine</code> 现有的 <code>clock</code>（<code>Box&lt;dyn FnMut() -&gt; i64&gt;</code>）保留；<code>RunSupervisor</code> 相关调用统一走 <code>LeaseClock</code>，<strong>不改</strong>业务事件的时间戳语义。</li>
+<li>测试：模拟墙钟回拨时，<code>now_lease_ms</code> 不回退；<code>expires_at</code> 计算不被回拨拉长。</li>
+</ol>
+<p class="warning">这是「先立尺子」。别在这里顺手改 <code>store</code> 行为；只交付一个可测试的时钟源。</p></div>
+
+<div class="slice"><h3>切片 2 · 关 R4：claim / renew / release 正确性</h3>
+<ol>
+<li><strong>本片不动 schema</strong>：<code>runs.lease_owner / lease_expires_at / generation</code> 已分别存在（v3/v2 迁移，当前 <code>SCHEMA_VERSION=6</code>），本片纯行为修正。schema 迁移在切片 3（6→7）。</li>
+<li><code>lease::renew</code> / <code>lease::release</code> 与 <code>store</code> 的对应方法：WHERE 加 <code>AND generation = ?</code>（D2）。</li>
+<li>新增 <code>store::claim_execution</code>：单 <code>write_tx()</code>（IMMEDIATE）事务内校验 owner+generation+expiry+Run 可派发（正向列表 <code>{Ready, Running, Blocked}</code>）+Task 待派发（<code>Pending|Ready</code>），再 <code>attempts+1</code> 并写事件（D1）。保留 <code>begin_execution</code>/<code>begin_execution_for</code> 作为测试与无租约场景的低层入口，但生产进 claim。</li>
+<li>新增<strong>提交侧过期校验</strong>（D9）：<code>Engine::commit_task</code> 在 owner+generation 之外增加 <code>expires_at &gt; now(LeaseClock)</code>。</li>
+<li>测试（R4 探针反转）：① 过期租约 claim 拒绝；② <strong>过期租约提交结果被新增的 D9 校验拒绝</strong>（原方案误称「已被栅栏拒绝」——既有 generation 栅栏只拦接管后的旧提交，不拦「过期未接管」，故本条是新增强制而非回归保护）；③ 同名 owner 重获后旧持有者 renew/release 均 no-op；④ Pausing/Paused/终态 Run 不可派发。</li>
+</ol>
+<p class="good">退出标准 5 在本片被库级测试锁定：过期租约不得派发（D1）、不得提交（D9 新增）、旧持有者无法续租/释放新代租约（D2）。E4-5 措辞连同 D9 的「必要非充分」残留下界一起写，不只写半句。</p></div>
+
+<div class="slice"><h3>切片 3 · 持久化执行配置</h3>
+<ol>
+<li><strong>schema v6 → v7</strong> 迁移（当前 <code>SCHEMA_VERSION=6</code>，本片升到 7）：给 <code>runs</code> 增加 <code>workspace</code>（TEXT，规范化绝对路径，可空）、<code>runtime_snapshot</code>（TEXT JSON，可空）、<code>deadline_millis</code>（INTEGER，可空）三列；缺省 <code>NULL</code> 表示「未配置」。迁移进 <code>migrations.rs</code>。</li>
+<li><code>run</code> 建 run 时把这几个字段写进去（workspace 用 <code>canonicalize</code>；失败即报错不静默回退）。<code>runtime_snapshot</code> = <code>{provider, supports_mailbox, supports_cancel}</code>，以 <strong>JSON TEXT 存储、反序列化忽略未知字段直接透传</strong>（将来加字段如 <code>supports_thinking</code> 不得让旧版 resume 误拒）。</li>
+<li><code>store</code> 提供读取 + <code>needs_config(run_id)</code> 判定；缺 workspace 或 runtime 的旧 Run 一律视为「需要补配置」。</li>
+<li>测试：round-trip；旧库升级（<strong>v6→v7</strong>）后旧 Run 三字段为 <code>NULL</code> 且被标「需要补配置」；禁止 cwd 推断（不提供 <code>--cwd</code> 时 <code>resume</code> 不得用进程 cwd 兜底）；带未知字段的 snapshot 仍能被旧版读取（前向兼容）。</li>
+</ol></div>
+
+<div class="slice"><h3>切片 4 · RunSupervisor 抽象 + resume 命令</h3>
+<ol>
+<li>新增 <code>src/supervisor.rs</code>：<code>RunSupervisor</code> <strong>自持 Store 与 owner+generation</strong>（不构造自引用结构；进入驱动时才以 <code>&amp;mut self.store</code> 构造 Engine）。提供 <code>acquire</code>（取租约，失败报 <code>LeaseHeld</code>）、<code>resume_and_drive</code>、<code>DriveOutcome</code>、<code>Drop</code> 时用 <code>release_lease(owner, generation)</code> <strong>代际幂等释放</strong>（旧代 supervisor 不得清掉新代租约）。</li>
+<li>固定顺序（D4）：<code>Engine::new → acquire_lease → recover_for_resume → 驱动循环 → Drop 释放</code>。新增 <code>Engine::recover_for_resume</code>：<strong>接住已持有的 lease、不 reset 为 None</strong>；接受 <code>now</code> 注入并走 <code>LeaseClock</code>（D3/AD-10）；只把结果未知的 <code>Running</code> 残留任务判 <code>Failed</code>、<strong>不把整 run 收敛为 Failed</strong>（留给驱动循环按任务图收敛），剩余 Pending/Ready 任务继续派发。现有保守的 <code>recover_stale</code>（整 run→Failed）保留给非续跑旧路径，不改。</li>
+<li>心跳与 TTL（D10）：<strong>不引入独立心跳线程</strong>；TTL 取 <code>max(默认TTL, 每任务 timeout 上限)</code>；在并行主循环每次 <code>next_finished</code> 醒来的间隙、每波首尾内联 <code>renew</code>；<code>renew</code> 失败即 fail closed 并触发进程自我终止。</li>
+<li>接线：<code>run</code> 与新增 <code>resume</code> 都走 supervisor；<code>Engine::begin_execution</code> 在持租约时改走 <code>store::claim_execution</code>（D1/AD-4）；据 <code>runtime_snapshot</code> 重建同一 executor，provider 不匹配即 <code>needs_config</code> 拒绝（AD-12）。<code>resume</code> = 读执行配置 → 取租约 → <code>recover_for_resume</code> → 驱动 → 释放。</li>
+<li>测试：① 租约被他人持有时 <code>resume</code> 拒绝；② <strong>「先取租约再恢复」租约不被丢弃</strong>（断言恢复后 Engine 仍持 owner+generation）；③ resume 只判被中断 Running 任务失败、剩余任务仍能续跑到 <code>Reviewing</code>、整 run 不被误置 Failed；④ <strong>文件锁谓词命中 Script/Check 节点</strong>的续跑用例；⑤ provider 不匹配的 snapshot → needs_config。</li>
+</ol>
+<p class="good">退出标准 1（停在人工门禁 → 退出 → resume 续跑到待验收）、3 的续跑路径在本片打通。</p></div>
+
+<div class="slice"><h3>切片 5 · 同目录单写者文件锁</h3>
+<ol>
+<li>新增文件锁模块（D6）：以<strong>加锁时刻实时 <code>canonicalize</code></strong> 的 workspace 路径稳定哈希为键，在锁文件上 <code>try_lock</code>。<strong>谓词 = 含 Write 任务 或 Script 任务 或 非空 CheckSpec 命令</strong>的 Run 才加锁（脚本/检查命令同样裸跑 <code>/bin/sh -c</code>，不止 Write 访问）。</li>
+<li>实现用 <strong><code>std::fs::File::try_lock</code></strong>（核对 1.100 已稳定，<strong>不引入 libc</strong>，也不再用 kill(2) 式手写 FFI）；锁文件放<strong>用户私有目录</strong>（<code>$XDG_RUNTIME_DIR</code> 或 <code>~/.local/share/a7gent/locks</code>，建目录权限 <code>0700</code>），避免 <code>/tmp</code> 共享目录的抢锁/符号链接攻击面。</li>
+<li>在 <code>run</code>/<code>resume</code> 驱动前尝试加锁，拿不到即报「同目录已有写 Run 在跑」并退出；<code>Drop</code>/进程退出自动释放。锁生命周期与 supervisor 租约生命周期绑定（持锁期间若失租，按 D10 自我终止）。</li>
+<li>测试：① 第二个写 Run 指向同一实际目录被拒（含不同相对路径指向同一目录的归一化用例）；② 只含 Script / 只含非空 CheckSpec 的 Run 同样纳入锁谓词；③ symlink/嵌套目录绕过记为 v0.6 已知限制、不断言关闭。</li>
+</ol>
+<p class="good">退出标准 6 在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 6 · CLI 人工在环与子命令</h3>
+<ol>
+<li><code>run</code> 两阶段：默认生成计划 → 打印 → 不执行；<code>--yes</code> 才执行。</li>
+<li><code>run --plan &lt;file&gt;</code>（D7/D7b）：读 JSON 计划 → <code>Plan::validate()</code> → 跑<strong>最小危险命令检测</strong>（下表）→ 在打印的计划里<strong>逐行标出命中行与规则名</strong> → <strong>默认拒绝、命中需 <code>--yes</code> 才执行</strong>；非法计划或命中且未 <code>--yes</code> 报出具体原因（不 panic、不静默）。</li>
+<li><code>--approve</code> 只放行人工门禁；新增 <code>--accept</code> 做最终验收；二者互不兼任。</li>
+<li>新增 <code>show &lt;run_id&gt;</code>：只读打印 run/task/证据/时间线，不持有租约、不触发执行。<code>show</code> 不需 <code>--db</code> 之外的新参数；<code>resume</code> 强制 <code>--db</code>（AD-8，见切片收尾说明）。</li>
+<li><strong>本片不改「未知参数」行为</strong>（AD-9）：严格报错退回 M15'。本片只保证 <code>run/resume/show/approve/accept</code> 自身参数解析正确，不重写全局 CLI 解析器，避免范围蔓延。</li>
+<li>危险命令最小规则表（M13' 落表，完整白名单留 M14'/v0.6；实现放 <code>runner.rs</code>/新 <code>risk.rs</code> 的常量，附单测）：<code>rm -rf</code> / 递归删除、<code>sudo</code> / <code>su </code>、<code>curl …|sh</code> / <code>wget …|sh</code> 等管道执行、写 <code>~/</code>·<code>$HOME</code>·<code>/etc</code>·<code>/</code> 根路径、<code>mkfs</code>/<code>dd of=/dev/</code>。命中=拒绝需 <code>--yes</code>；同时扫 <code>Script.body</code> 与 <code>CheckSpec.command</code>。</li>
+<li>测试：全流程 CLI 用例沿现有 <code>tests/acceptance.rs</code>/<code>tests/cli_timeout.rs</code> 扩展；<strong>新增「含 <code>rm -rf</code> 的 plan 文件默认被拒、加 <code>--yes</code> 才跑」与「命中行带规则名标注」</strong>两条用例。</li>
+</ol>
+<p class="good">退出标准 2（无显式验收不进 Accepted）、3（坏计划文件拒绝并说明原因）在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 7 · 双进程验收与收尾</h3>
+<ol>
+<li>双进程真实争抢测试：两个真实 OS 进程同时 <code>resume</code> 同一 run（用 <code>std::process::Command</code> 拉起编译产物，或 <code>tests/</code> 下 <code>env!("CARGO_BIN_EXE_a7gent")</code>），断言只发生一次派发。</li>
+<li>不带 <code>--yes</code> 的 <code>run</code>、<code>run --plan</code> 坏文件、<code>run --plan</code> 危险命令默认拒绝、<code>show</code> 只读、缺配置旧 Run 拒绝续跑等 E4 项全部跑通。<code>resume</code> 无 <code>--db</code> 时报错要求持久库；<code>run</code> 无 <code>--db</code> 仍走内存库但打印「此 Run 无法 resume」提示（AD-8）。</li>
+<li>更新 <code>README.md</code>：Roadmap 改 M13' 已完成 / 下一步 M14'；已知限制去掉「没有执行所有权」「<code>--approve</code> 是演示语义」两条已闭合项，<strong>保留「未知参数被静默忽略」（按 AD-9 退回 M15'）</strong>；新增本方案 §3 末登记的四条已知限制（粗 TTL 接管延迟、串行长任务无独立心跳、文件锁 symlink/嵌套绕过、D9 过期校验必要非充分）；文档表加本文档。</li>
+<li>全量 <code>cargo test</code> + <code>clippy -D warnings</code> + <code>fmt --check</code> 通过后，整理提交记录。</li>
+</ol></div>
+</section>
+
+<section id="accept"><h2>5. 验收标准映射（E4）</h2>
+<table><thead><tr><th>上位方案退出标准</th><th>落点</th><th>测试</th></tr></thead><tbody>
+<tr><td>1 · 停在人工门禁 → 退出 → resume 续跑到待验收</td><td>切片 4</td><td>CLI 全流程（真实 demo executor）</td></tr>
+<tr><td>2 · 无显式验收不进 Accepted；--approve 不再兼验收</td><td>切片 6</td><td>CLI 行为断言</td></tr>
+<tr><td>3 · 非法计划文件被拒且说明原因</td><td>切片 6</td><td><code>run --plan</code> 坏文件</td></tr>
+<tr><td>4 · 双进程同时 resume 同一 run 只发生一次派发</td><td>切片 7</td><td>两真实进程争抢</td></tr>
+<tr><td>5 · 过期租约不得派发/提交；旧持有者无法续租/释放新租约</td><td>切片 2（D1 派发 + D9 提交 + D2 代际）</td><td>R4 探针反转：过期 claim 拒、过期提交被 D9 新校验拒、旧代 renew/release no-op</td></tr>
+<tr><td>6 · 同目录第二个写 Run 被拒</td><td>切片 5</td><td>文件锁归一化用例（谓词含 Script/Check）</td></tr>
+<tr><td>7 · 旧库升级通过；缺 workspace/runtime 标「需要补配置」，禁止猜 cwd</td><td>切片 3（v6→v7）</td><td>迁移升级测试</td></tr>
+<tr><td>E4 之外 · 安全止损：<code>run --plan</code> 危险命令默认拒绝并标注规则</td><td>切片 6（D7b）</td><td>含 <code>rm -rf</code> 的 plan 默认拒、<code>--yes</code> 才跑、命中行带规则名</td></tr>
+</tbody></table>
+</section>
+
+<section id="stop"><h2>6. 停止规则</h2>
+<ul>
+<li>任一 <code>cargo test</code>/<code>clippy</code>/<code>fmt</code> 红，先修再进下一片；不得积压。</li>
+<li>发现「改了 claim 后旧栅栏 / 旧租约行为回退」以外的行为变化，停下报告，不得自行扩大范围。</li>
+<li>D3 / D8 / D10 三个设计点若实现时发现与现状冲突（现有 <code>Engine::clock</code> 用法、线程后端 600 秒截止的测试断言、并行主循环无续租间隙），停下并回报架构师，不改现有测试断言、不擅自引入心跳线程。</li>
+<li>不提交与本里程碑无关的改动；不擅自改 HTML 文档体系约定的「非 README 一律 HTML」。</li>
+</ul>
+</section>
+
+<section id="review"><h2>7. 评审记录</h2>
+<table><thead><tr><th>项</th><th>值 / 结论</th></tr></thead><tbody>
+<tr><td>基线提交</td><td><code>f9174afc587e08d2ffd6c44fe59ee6fd071b00f8</code>（2026-12-10 实测）</td></tr>
+<tr><td>冻结值</td><td><code>cargo test</code>：326 passed / 3 ignored（lib 251、acceptance 34、adapter_contract 15、cli_timeout 5、server 16、server_security 5）；<code>src/engine.rs</code> 生产行数 2793（<code>wc -l</code>；非空非注释 2454）；lease 生产函数：<code>src/lease.rs</code> 3 个（acquire/renew/release），<code>src/store.rs</code> 5 个（lease/acquire_lease_cas/renew_lease/release_lease/generation）</td></tr>
+<tr><td>评审方式</td><td>Paseo 委员会：两位跨 provider 家族的只读评审（Reviewer / claude 家族、Security Reviewer / opencode 家族），独立评审 + 一轮收敛。</td></tr>
+<tr><td>Reviewer 评审</td><td>方案切片顺序、逐片退出标准、改动面、测试落点、范围越界与长期分叉风险均<strong>同意</strong>；要求交付前先补「提交侧过期检查 + claim 接入 <code>Engine::begin_execution</code> + recover 语义重构 + 心跳并发裁定」四件，已在 D9/D1/D4/D10 落实。schema 版本号（切片 2 不动 / 切片 3 为 6→7）、resume 需持久库、<code>recover_stale</code> 的 <code>lease:None</code> 陷阱、整 run→Failed 与续跑冲突、未知参数越界（退 M15'）均被采纳。</td></tr>
+<tr><td>Security Reviewer 评审</td><td>提出 <code>run --plan</code> 任意命令执行（P0）、提交侧不校验过期（P0）、now 来源不统一（P0）、文件锁谓词/放置/身份键（P1）、锁↔租约生命周期绑定（P1）、workspace 身份复校验 + 同事务续租代际（P2）。除「完整命令白名单 / 完整 WorkspaceClaim 留 M14'/v0.6」外，P0/P1 全部纳入 D7b/D9/D3/D6/D10。</td></tr>
+<tr><td>最终方案变更（收敛后）</td><td>新增 <strong>D9</strong>（提交侧过期校验，必要非充分，附精确残留下界）、<strong>D10</strong>（无独立心跳 + TTL 取 max 覆盖单任务 + 失租自我终止，裁定 S1-min 取舍）、<strong>D7b</strong>（<code>run --plan</code> 危险命令检测，覆盖 <code>Script.body</code>+<code>CheckSpec.command</code>，命中逐行标注）；收紧 <strong>D1</strong>（可派发态正向列表 <code>{Ready,Running,Blocked}</code> + <code>write_tx()</code>）、<strong>D4</strong>（固定顺序 + 恢复不得 reset lease + <code>recover_for_resume</code>）、<strong>D6</strong>（谓词含 Script/Check + <code>try_lock</code> + 0700 私有目录 + 实时 canonicalize）；订正 schema 版本（切片 3 = 6→7）；AD-9 未知参数退回 M15'；§3 末登记四条已知限制。</td></tr>
+<tr><td>收敛结论</td><td>两评审对 AD-1..AD-12 <strong>逐条全同意、无阻塞项</strong>，一致判定<strong>可冻结交付 Executor</strong>。剩余窗口（粗 TTL、symlink、无独立心跳、D9 必要非充分）已诚实登记为 M13' 已知限制，留 v0.6 关闭。</td></tr>
+</tbody></table>
+</section>
+
+<section id="verify"><h2>8. 验证命令汇总</h2>
+<pre>cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                                # 单测 + 集成（3 忽略）
+cargo test --tests                        # 目录级集成测试
+cargo test -p a7gent --lib                # 库单测
+# 真实模型纵向验收（E5）不在 M13'，显式留待 M14'</pre>
+</section>
+
+<footer>a7gent · M13' 执行方案 · 2026-12-09（评审收敛 2026-12-10）· 架构师已裁定 D9/D10/D7b · 双评审全同意、无阻塞项 · <strong>冻结，交付 Executor</strong></footer>
+</main></body>
+</html>
