@@ -3,6 +3,7 @@
 //! v0.1 只实现不依赖真实 Agent 的部分：领域模型、计划校验、调度、
 //! 门禁求值与持久化。执行器是可替换边界，后续里程碑接入 ACP/CLI。
 
+pub mod context;
 pub mod control;
 pub mod domain;
 pub mod engine;

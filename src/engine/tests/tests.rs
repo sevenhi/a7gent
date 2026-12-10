@@ -584,7 +584,7 @@ impl ReproCoop {
             released: std::sync::Arc<std::sync::atomic::AtomicBool>,
         }
         impl crate::executor::ExecutorFactory for F {
-            fn create(&self) -> Box<dyn Executor + Send> {
+            fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
                 Box::new(ReproCoop {
                     results: self.results.clone(),
                     hold_title: self.hold_title.clone(),
@@ -1216,7 +1216,7 @@ struct ReproMarkerExecutor {
 }
 
 impl crate::executor::ExecutorFactory for std::sync::Arc<ReproMarkerExecutor> {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(ReproMarkerExecutor {
             marker: self.marker.clone(),
             a_delay: self.a_delay,

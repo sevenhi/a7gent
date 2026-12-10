@@ -1070,7 +1070,7 @@ fn c4_panicking_task_does_not_kill_others() {
     }
     struct F;
     impl ExecutorFactory for F {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &a7gent::plan::TaskSpec) -> Box<dyn Executor + Send> {
             Box::new(Panicky)
         }
     }

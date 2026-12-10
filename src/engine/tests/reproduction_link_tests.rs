@@ -19,7 +19,7 @@ struct MapFactory {
 }
 
 impl crate::executor::ExecutorFactory for MapFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         let mut exec = crate::executor::ScriptedExecutor::new();
         for (title, outcome) in &self.outcomes {
             exec = exec.with(title, outcome.clone());

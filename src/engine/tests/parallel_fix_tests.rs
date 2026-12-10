@@ -24,7 +24,7 @@ struct F {
     calls: Arc<AtomicUsize>,
 }
 impl ExecutorFactory for F {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(CountingExec {
             calls: self.calls.clone(),
         })

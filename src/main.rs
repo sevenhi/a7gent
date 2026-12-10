@@ -8,7 +8,7 @@
 
 use a7gent::domain::{CheckPhase, RunId, RunState, TaskId, TaskState, Verdict};
 use a7gent::engine::{drive_parallel_with_sink, drive_with_sink};
-use a7gent::executor::{outcome, Executor, ExecutorFactory, ScriptedExecutor, TaskOutcome};
+use a7gent::executor::{outcome, Executor, ScriptedExecutor, TaskOutcome};
 use a7gent::filelock::WorkspaceLock;
 use a7gent::plan::TaskSpec;
 use a7gent::runtime::{ProcessEvent, ProcessSink};
@@ -84,19 +84,19 @@ struct CliFactory {
     real: bool,
 }
 
+fn cli_executor(cwd: &str, claude: bool, real: bool) -> Box<dyn Executor + Send> {
+    if claude {
+        Box::new(a7gent::runtime::claude_exec::ClaudeExecExecutor::new(cwd))
+    } else if real {
+        Box::new(a7gent::runtime::codex_exec::CodexExecExecutor::new(cwd))
+    } else {
+        Box::new(ScriptedExecutor::new())
+    }
+}
+
 impl a7gent::executor::ExecutorFactory for CliFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
-        if self.claude {
-            Box::new(a7gent::runtime::claude_exec::ClaudeExecExecutor::new(
-                &self.cwd,
-            ))
-        } else if self.real {
-            Box::new(a7gent::runtime::codex_exec::CodexExecExecutor::new(
-                &self.cwd,
-            ))
-        } else {
-            Box::new(ScriptedExecutor::new())
-        }
+    fn create(&self, _task: &TaskSpec) -> Box<dyn Executor + Send> {
+        cli_executor(&self.cwd, self.claude, self.real)
     }
 }
 
@@ -369,7 +369,11 @@ fn drive_supervisor(
                         )
                         .map_err(|e| format!("运行失败: {e}"))?
                     } else {
-                        let mut exec = factory.create();
+                        let mut exec = cli_executor(
+                            &options.cwd.to_string_lossy(),
+                            options.claude,
+                            options.real,
+                        );
                         drive_with_sink(
                             &mut engine,
                             exec.as_mut(),

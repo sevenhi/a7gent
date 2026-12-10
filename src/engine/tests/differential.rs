@@ -160,7 +160,7 @@ struct TimeoutFactory {
 }
 
 impl ExecutorFactory for TimeoutFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(TimeoutExecutor { delay: self.delay })
     }
 }
@@ -176,7 +176,7 @@ struct CancelDuringCheckFactory {
 }
 
 impl ExecutorFactory for CancelDuringCheckFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         // S15：并发 1 时读任务线程可能先取得唯一许可，导致检查任务无法开始。
         // create() 在引擎线程上、读任务线程启动前调用；这里等检查任务写出 marker，
         // 保证检查任务已持有许可并进入检查，读任务只能等许可或与检查并发。
@@ -279,7 +279,7 @@ impl Executor for TimeoutExecutor {
 }
 
 impl ExecutorFactory for DifferentialFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(DifferentialExecutor {
             script: self.script.clone(),
         })
@@ -930,7 +930,7 @@ fn script_self_report_is_identical_in_serial_and_parallel() {
 struct EmptyOutcomeFactory;
 
 impl ExecutorFactory for EmptyOutcomeFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(EmptyOutcomeExecutor)
     }
 }

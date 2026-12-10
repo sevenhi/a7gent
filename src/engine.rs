@@ -279,6 +279,8 @@ struct ThreadBackend<'factory> {
     deadline: i64,
     tx: Option<std::sync::mpsc::Sender<ThreadMessage>>,
     rx: std::sync::mpsc::Receiver<ThreadMessage>,
+    activity_tx: std::sync::mpsc::Sender<(TaskId, crate::runtime::ProcessEvent)>,
+    activity_rx: std::sync::mpsc::Receiver<(TaskId, crate::runtime::ProcessEvent)>,
     permits: std::sync::Arc<std::sync::Mutex<usize>>,
     registrations: std::collections::BTreeMap<TaskId, crate::executor::CancelRegistration>,
     cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken>,
@@ -447,6 +449,17 @@ type ThreadMessage = (
     Option<DiffWindow>,
 );
 
+/// 并行执行线程把过程事件转发给驱动线程的 mpsc（D7）。
+struct ActivityForwarder {
+    tx: std::sync::mpsc::Sender<(TaskId, crate::runtime::ProcessEvent)>,
+}
+
+impl crate::runtime::ProcessSink for ActivityForwarder {
+    fn on_event(&mut self, task_id: TaskId, event: &crate::runtime::ProcessEvent) {
+        let _ = self.tx.send((task_id, event.clone()));
+    }
+}
+
 impl<'factory> ThreadBackend<'factory> {
     fn new(
         factory: &'factory (dyn crate::executor::ExecutorFactory + Sync),
@@ -454,11 +467,14 @@ impl<'factory> ThreadBackend<'factory> {
         deadline: i64,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (activity_tx, activity_rx) = std::sync::mpsc::channel();
         Self {
             factory,
             deadline,
             tx: Some(tx),
             rx,
+            activity_tx,
+            activity_rx,
             permits: std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1))),
             registrations: Default::default(),
             cancels: Default::default(),
@@ -494,7 +510,7 @@ impl<'factory> ThreadBackend<'factory> {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
             );
-            let mut sink_events = Vec::new();
+            let activity_tx = self.activity_tx.clone();
             let poller = engine.spawn_cancellation_poller(cancel.clone());
             // Script 节点只能在工作目录下执行；与串行路径共用同一校验。
             let ws = engine.script_workspace(&task)?;
@@ -513,18 +529,19 @@ impl<'factory> ThreadBackend<'factory> {
                         Engine::run_script_body(&task, timeout_secs, &ws, &rerun, &cancel);
                     deadline.disarm();
                     drop(poller);
-                    sink_events.push((id, event));
+                    let _ = activity_tx.send((id, event));
                     // 先释放槽位，再回传结果：与 Agent 线程一致。
                     release_permit(&permits);
-                    let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox, None));
+                    let _ = tx.send((id, exec_id, Ok((outcome, Vec::new())), mailbox, None));
                 })
                 .map_err(|e| EngineError::Store(format!("无法创建脚本线程: {e}")))?;
             self.threads.push((id, thread));
             return Ok(());
         }
 
-        let exec = self.factory.create();
+        let exec = self.factory.create(&task);
         let supports_cancel = exec.supports_cancel();
+        let activity_tx = self.activity_tx.clone();
         let diff_ws = engine
             .workspace
             .clone()
@@ -544,7 +561,7 @@ impl<'factory> ThreadBackend<'factory> {
             .spawn(move || {
                 acquire_permit(&permits);
                 let mut exec = exec;
-                let mut buf = crate::runtime::CollectingSink::default();
+                let mut forwarder = ActivityForwarder { tx: activity_tx };
                 let cancel_inner = cancel.clone();
                 let deadline =
                     crate::executor::spawn_deadline_watch(cancel_inner.clone(), task_timeout_secs);
@@ -557,7 +574,7 @@ impl<'factory> ThreadBackend<'factory> {
                     exec.execute_full(
                         &task,
                         &upstream,
-                        &mut buf,
+                        &mut forwarder,
                         &cancel_inner,
                         mailbox_session.receiver(),
                     )
@@ -566,7 +583,7 @@ impl<'factory> ThreadBackend<'factory> {
                 // 看门狗触发的取消是超时：失败原因必须写明时限，写法与串行路径相同。
                 let timed_out = deadline.timed_out();
                 let payload = match result {
-                    Ok(Ok(outcome)) => Ok((outcome, buf.events)),
+                    Ok(Ok(outcome)) => Ok((outcome, Vec::new())),
                     Ok(Err(e)) if timed_out => {
                         Err(format!("超过 {task_timeout_secs} 秒任务时限；{e}"))
                     }
@@ -661,7 +678,7 @@ impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
     fn next_finished(
         &mut self,
         engine: &mut Engine<'_>,
-        _sink: &mut dyn crate::runtime::ProcessSink,
+        sink: &mut dyn crate::runtime::ProcessSink,
         _report: &mut StepReport,
     ) -> Result<Option<FinishedJob>, EngineError> {
         // 本波任务按计划顺序排列；plan 不可变、pending 只缩不增，无需每轮重算。
@@ -673,6 +690,11 @@ impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
             .filter(|id| self.pending.contains(id))
             .collect();
         loop {
+            // 每个 20ms 醒隙 drain 一次活动事件，驱动线程是唯一落库写者。
+            while let Ok((task_id, event)) = self.activity_rx.try_recv() {
+                sink.on_event(task_id, &event);
+                engine.record_activity(task_id, &event)?;
+            }
             if let Some(&task_id) = order.iter().find(|id| self.pending.contains(id)) {
                 if let Some((_, exec_id, payload, mailbox, diff_window)) =
                     self.results.remove(&task_id)
@@ -950,6 +972,30 @@ impl<'a> Engine<'a> {
         crate::control::apply_pending(self.store, self.run_id)
             .map(|_| ())
             .map_err(|error| EngineError::Store(error.to_string()))
+    }
+
+    /// 驱动线程把执行线程经 mpsc 送达的过程事件即时落库（D7）。
+    ///
+    /// 唯一写者 = 驱动循环自身；执行线程只管发 channel，不直接碰 Store。
+    pub fn record_activity(
+        &mut self,
+        task_id: TaskId,
+        event: &crate::runtime::ProcessEvent,
+    ) -> Result<(), EngineError> {
+        self.store.append_event(
+            self.run_id,
+            Some(task_id),
+            "agent",
+            "task.activity",
+            serde_json::json!({
+                "seq": event.seq,
+                "activity": event.activity,
+                "summary": event.summary,
+                "detail": event.detail,
+            }),
+            (self.clock)(),
+        )?;
+        Ok(())
     }
 
     /// 释放租约。
@@ -3020,6 +3066,9 @@ pub fn drive_parallel_with_sink(
     }
     Ok(reports)
 }
+#[cfg(test)]
+#[path = "engine/tests/activity_tests.rs"]
+mod activity_tests;
 #[cfg(test)]
 #[path = "engine/tests/check_source_tests.rs"]
 mod check_source_tests;

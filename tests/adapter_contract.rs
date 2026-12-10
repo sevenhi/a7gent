@@ -445,7 +445,7 @@ struct ParallelDiffFactory {
 }
 
 impl a7gent::executor::ExecutorFactory for ParallelDiffFactory {
-    fn create(&self) -> Box<dyn a7gent::executor::Executor + Send> {
+    fn create(&self, _task: &a7gent::plan::TaskSpec) -> Box<dyn a7gent::executor::Executor + Send> {
         Box::new(ParallelDiffExecutor {
             ws: self.ws.clone(),
             writes: self.writes.clone(),
