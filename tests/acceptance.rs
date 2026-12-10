@@ -25,7 +25,22 @@ fn minimal_workspace() -> tempfile::TempDir {
 
 fn new_run(store: &mut Store, plan: &Plan) -> RunId {
     let run = RunId::new();
-    store.create_run(run, plan, RunState::Draft).unwrap();
+    // 验收测试用脚本化执行器扮演 demo provider；落 demo 快照让引擎对
+    // `diff` 门禁启用 demo 兼容回退（生产路径仍只认受管 git_diff）。
+    store
+        .create_run_with_config(
+            run,
+            plan,
+            RunState::Draft,
+            None,
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+            }),
+            None,
+        )
+        .unwrap();
     run
 }
 

@@ -5,7 +5,13 @@ use crate::plan::{Gate, Plan, TaskSpec};
 use crate::store::Store;
 
 fn workspace() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
+    let dir = tempfile::tempdir().unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .output()
+        .expect("git init");
+    dir
 }
 
 struct MapFactory {

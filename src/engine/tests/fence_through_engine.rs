@@ -11,7 +11,7 @@ fn plan_one() -> Plan {
         workflow_version: 1,
         tasks: vec![
             TaskSpec::new("t", "dev", Access::Read).gate(Gate::ArtifactRequired {
-                kind: "diff".into(),
+                kind: "report".into(),
             }),
         ],
         max_parallel: 1,
@@ -129,7 +129,7 @@ fn step_pipeline_uses_fence() {
 
     let mut engine = Engine::new(&mut store, run).unwrap();
     engine.approve_plan().unwrap();
-    let mut exec = ScriptedExecutor::new().with("t", crate::executor::outcome().artifact("diff"));
+    let mut exec = ScriptedExecutor::new().with("t", crate::executor::outcome().artifact("report"));
     let report = engine.step(&mut exec).unwrap();
     assert_eq!(report.succeeded.len(), 1, "{report:?}");
     assert_eq!(

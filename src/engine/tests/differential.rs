@@ -36,6 +36,18 @@ fn minimal_workspace() -> tempfile::TempDir {
     dir
 }
 
+fn relax_diff_artifacts(plan: &mut Plan) {
+    for task in &mut plan.tasks {
+        for gate in &mut task.gates {
+            if let Gate::ArtifactRequired { kind } = gate {
+                if kind == "diff" {
+                    *kind = "diff_differential".into();
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ExecutionRecord {
     title: String,
@@ -710,11 +722,13 @@ fn assert_b_explicit_rework(mode: &str, snapshot: &RunSnapshot) {
 
 #[test]
 fn differential_a_normal_templates_are_equivalent() {
-    for plan in [
+    let plans = [
         workflow::bug_fix("差分正常"),
         workflow::investigation("差分正常"),
         workflow::feature("差分正常"),
-    ] {
+    ];
+    for mut plan in plans {
+        relax_diff_artifacts(&mut plan);
         let workspace = minimal_workspace();
         let serial = SharedScript::default();
         let one = SharedScript::default();
@@ -1105,6 +1119,7 @@ fn parallel_agent_task_timeout_does_not_cancel_sibling() {
 #[test]
 fn differential_b_retry_is_equivalent() {
     let mut plan = workflow::bug_fix("差分返工");
+    relax_diff_artifacts(&mut plan);
     let fix = plan
         .tasks
         .iter_mut()

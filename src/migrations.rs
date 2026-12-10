@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::store::{StoreError, StoreResult};
 
 /// 当前代码期望的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
     conn.execute_batch(
@@ -64,6 +64,7 @@ fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()>
         5 => v5_fleet(conn),
         6 => v6_mailbox(conn),
         7 => v7_execution_config(conn),
+        8 => v8_artifacts(conn),
         other => Err(StoreError::Corrupt {
             field: "schema_meta.version",
             raw: format!("未知的迁移版本 {other}"),
@@ -237,6 +238,37 @@ fn v7_execution_config(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
     Ok(())
 }
 
+/// v8：可信交付的受管产物（M14' D1）。
+///
+/// `content_ref` 是 sha256 十六进制文件名；受管目录固定在
+/// `<workspace>/.a7gent/artifacts/`。旧 `tasks.evidence` JSON 中的 artifact
+/// payload 迁移与 legacy-unverified 判定放在切片 2（schema 8→9）。
+fn v8_artifacts(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS artifacts (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            attempt INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('text_report', 'git_diff')),
+            content_ref TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            tree_hash TEXT,
+            spec_hash TEXT,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (run_id, task_id) REFERENCES tasks(run_id, id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_artifacts_run_task
+            ON artifacts(run_id, task_id, generation, attempt);
+        "#,
+    )
+    .map_err(StoreError::Db)
+}
+
 fn column_exists(conn: &rusqlite::Transaction<'_>, table: &str, column: &str) -> StoreResult<bool> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -272,6 +304,7 @@ mod tests {
             "devices",
             "device_runs",
             "mailbox",
+            "artifacts",
         ] {
             let n: i64 = conn
                 .query_row(
@@ -329,6 +362,18 @@ mod tests {
         assert!(has_col(&conn, "runs", "workspace"));
         assert!(has_col(&conn, "runs", "runtime_snapshot"));
         assert!(has_col(&conn, "runs", "deadline_millis"));
+    }
+
+    #[test]
+    fn v8_artifacts_migration_is_idempotent() {
+        let mut conn = fresh();
+        ensure_schema(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        v8_artifacts(&tx).unwrap();
+        v8_artifacts(&tx).unwrap();
+        tx.commit().unwrap();
+        assert!(has_col(&conn, "artifacts", "tree_hash"));
+        assert!(has_col(&conn, "artifacts", "spec_hash"));
     }
 
     /// 从 v1 升级到 v2：老数据完好，新列已补且默认 0。

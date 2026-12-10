@@ -12,6 +12,18 @@ fn store_with(plan: &Plan) -> (Store, RunId) {
     (store, run)
 }
 
+fn relax_diff_artifacts(plan: &mut Plan) {
+    for task in &mut plan.tasks {
+        for gate in &mut task.gates {
+            if let crate::plan::Gate::ArtifactRequired { kind } = gate {
+                if kind == "diff" {
+                    *kind = "diff_differential".into();
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn drive_parallel_with_sink_runs_multi_wave_plan_to_completion() {
     // 三波次：root → (a, b) → join
@@ -141,7 +153,7 @@ fn self_report_without_evidence_does_not_succeed() {
         workflow_version: 1,
         tasks: vec![TaskSpec::new("a", "dev", Access::Read).gate(
             crate::plan::Gate::ArtifactRequired {
-                kind: "diff".into(),
+                kind: "report".into(),
             },
         )],
         max_parallel: 1,
@@ -171,7 +183,7 @@ fn evidence_satisfying_gates_marks_success() {
         workflow_version: 1,
         tasks: vec![TaskSpec::new("a", "dev", Access::Read).gate(
             crate::plan::Gate::ArtifactRequired {
-                kind: "diff".into(),
+                kind: "report".into(),
             },
         )],
         max_parallel: 1,
@@ -180,7 +192,7 @@ fn evidence_satisfying_gates_marks_success() {
     let task_id = plan.tasks[0].id;
     let mut engine = Engine::new(&mut store, run).unwrap();
     engine.approve_plan().unwrap();
-    let mut exec = ScriptedExecutor::new().with("a", outcome().artifact("diff"));
+    let mut exec = ScriptedExecutor::new().with("a", outcome().artifact("report"));
     let report = engine.step(&mut exec).unwrap();
     assert_eq!(report.succeeded, vec![task_id]);
     assert_eq!(
@@ -249,7 +261,8 @@ fn failed_dependency_skips_downstream_and_fails_run() {
 
 #[test]
 fn human_gate_blocks_then_approve_completes() {
-    let plan = workflow::bug_fix("fix scroll");
+    let mut plan = workflow::bug_fix("fix scroll");
+    relax_diff_artifacts(&mut plan);
 
     let (mut store, run) = store_with(&plan);
     let tasks: BTreeMap<String, TaskId> =
@@ -267,7 +280,7 @@ fn human_gate_blocks_then_approve_completes() {
         .with(
             "实施修复",
             outcome()
-                .artifact("diff")
+                .artifact("diff_differential")
                 .check("repro", CheckPhase::After, true),
         )
         .with("独立审查", outcome().review("reviewer", Verdict::Pass));

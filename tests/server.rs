@@ -326,7 +326,20 @@ fn f5_snapshot_reports_pending_human_gate() {
     let plan = workflow::bug_fix("x");
     let mut store = Store::open(&db).unwrap();
     let run = RunId::new();
-    store.create_run(run, &plan, RunState::Draft).unwrap();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            None,
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+            }),
+            None,
+        )
+        .unwrap();
     {
         let ws = minimal_workspace();
         let mut engine = Engine::new(&mut store, run)
@@ -467,7 +480,20 @@ fn u3_approve_advances_state() {
     let plan = workflow::bug_fix("x");
     let mut store = Store::open(&db).unwrap();
     let run = RunId::new();
-    store.create_run(run, &plan, RunState::Draft).unwrap();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            None,
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+            }),
+            None,
+        )
+        .unwrap();
     let awaiting = {
         let ws = minimal_workspace();
         let mut engine = Engine::new(&mut store, run)

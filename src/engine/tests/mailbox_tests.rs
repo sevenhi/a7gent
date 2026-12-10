@@ -8,7 +8,7 @@ use std::time::Duration;
 
 fn setup() -> (Store, RunId, TaskId) {
     let task = TaskSpec::new("t", "dev", Access::Read).gate(Gate::ArtifactRequired {
-        kind: "diff".into(),
+        kind: "report".into(),
     });
     let task_id = task.id;
     let plan = Plan {
@@ -64,7 +64,7 @@ fn queued_messages_are_prefix_input_and_success_clears_queue() {
         engine.approve_plan().unwrap();
         let mut executor = CaptureExecutor {
             captured,
-            outcome: outcome().artifact("diff"),
+            outcome: outcome().artifact("report"),
         };
         engine.step(&mut executor).unwrap();
     }
@@ -84,7 +84,7 @@ fn undelivered_message_survives_task_success() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("a7.db");
     let task = TaskSpec::new("t", "dev", Access::Read).gate(Gate::ArtifactRequired {
-        kind: "diff".into(),
+        kind: "report".into(),
     });
     let task_id = task.id;
     let plan = Plan {
@@ -178,7 +178,7 @@ impl Executor for LiveMailboxExecutor {
         self.ready.send(()).unwrap();
         loop {
             if self.release.try_recv().is_ok() {
-                return Ok(outcome().artifact("diff"));
+                return Ok(outcome().artifact("report"));
             }
             mailbox.recv_timeout(self, Duration::from_millis(5)).ok();
         }
@@ -190,7 +190,7 @@ fn running_supported_executor_receives_mailbox() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("a7.db");
     let task = TaskSpec::new("t", "dev", Access::Read).gate(Gate::ArtifactRequired {
-        kind: "diff".into(),
+        kind: "report".into(),
     });
     let task_id = task.id;
     let plan = Plan {

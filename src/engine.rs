@@ -1190,7 +1190,7 @@ impl<'a> Engine<'a> {
     /// 指纹可比且未变化时不产出；指纹不同或不可比时，回退到
     /// `git status --porcelain` 非空才产出。两条执行路径共用该规则。
     fn core_diff_evidence(
-        &self,
+        &mut self,
         task: &crate::plan::TaskSpec,
         exec: &crate::domain::ExecutionId,
         diff_window: Option<DiffWindow>,
@@ -1218,14 +1218,25 @@ impl<'a> Engine<'a> {
         }
         let mut evidence = crate::domain::AgentEvidence::default();
         if status.status.success() && diff.status.success() {
+            let text = format!(
+                "== git status --porcelain ==\n{status_text}\n== git diff ==\n{}",
+                String::from_utf8_lossy(&diff.stdout)
+            );
+            let bytes = text.clone().into_bytes();
+            let record = self.store.write_artifact_at(
+                ws,
+                exec,
+                "git_diff",
+                &bytes,
+                None,
+                None,
+                (self.clock)(),
+            )?;
             evidence.artifacts.push(crate::domain::Artifact {
-                id: crate::domain::ArtifactId::new(),
+                id: record.id,
                 task_id: exec.task_id,
-                kind: "diff".into(),
-                reference: format!(
-                    "== git status --porcelain ==\n{status_text}\n== git diff ==\n{}",
-                    String::from_utf8_lossy(&diff.stdout)
-                ),
+                kind: "git_diff".into(),
+                reference: text,
                 attempt: exec.attempt,
             });
         }
@@ -1695,7 +1706,7 @@ impl<'a> Engine<'a> {
         report: &mut StepReport,
     ) -> Result<Settled, EngineError> {
         self.record_prefix_delivery(job.task.id, &job.mailbox)?;
-        let (outcome, events) = match result {
+        let (mut outcome, events) = match result {
             Ok(outcome) => outcome,
             Err(reason) => {
                 if !self.commit_task(
@@ -1718,6 +1729,27 @@ impl<'a> Engine<'a> {
         if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
             return Ok(Settled::Aborted);
         }
+
+        if !outcome.self_report.trim().is_empty() {
+            if let Some(workspace) = self.workspace.as_deref() {
+                self.store.write_artifact_at(
+                    workspace,
+                    &job.exec_id,
+                    "text_report",
+                    outcome.self_report.as_bytes(),
+                    None,
+                    None,
+                    (self.clock)(),
+                )?;
+            }
+        }
+
+        // 受管类型只由 Core 写；Agent 提供的同名 artifact 不进入证据，
+        // 防止把自述内容洗白成 `git_diff` / `text_report`。
+        outcome
+            .evidence
+            .artifacts
+            .retain(|artifact| !matches!(artifact.kind.as_str(), "git_diff" | "text_report"));
 
         let mut engine_evidence = crate::domain::AgentEvidence::default();
         let check_runs = self.run_task_checks(&job.task, &job.exec_id, &job.links, &job.cancel)?;
@@ -1748,13 +1780,7 @@ impl<'a> Engine<'a> {
         self.merge_reproduction_links_into(&mut merged, &job.links)?;
         let is_script = matches!(job.task.kind, crate::plan::TaskKind::Script { .. });
         let mut engine_increment = engine_evidence;
-        if !is_script
-            && !outcome
-                .evidence
-                .artifacts
-                .iter()
-                .any(|artifact| artifact.kind == "diff")
-        {
+        if !is_script {
             let core = self.core_diff_evidence(&job.task, &job.exec_id, job.diff_window)?;
             engine_increment.artifacts.extend(core.artifacts);
         }
@@ -1807,7 +1833,18 @@ impl<'a> Engine<'a> {
             (self.clock)(),
         )?;
 
-        match gate::evaluate(&job.task.gates, &merged, job.exec_id) {
+        let typed_artifacts = self.store.typed_artifacts_for_execution(&job.exec_id)?;
+        let demo_diff = self
+            .store
+            .run_runtime_snapshot(self.run_id)?
+            .is_some_and(|snapshot| snapshot.provider == "demo");
+        match gate::evaluate_typed(
+            &job.task.gates,
+            &merged,
+            job.exec_id,
+            &typed_artifacts,
+            demo_diff,
+        ) {
             Ok(()) => {
                 if self.commit_task(
                     &job.exec_id,
@@ -2234,17 +2271,19 @@ impl<'a> Engine<'a> {
 
         let evidence = self.store.evidence(self.run_id, task_id)?;
         let task = self.plan.task(task_id).expect("task exists").clone();
-        gate::evaluate(
-            &task.gates,
-            &evidence,
-            crate::domain::ExecutionId {
-                run_id: self.run_id,
-                task_id,
-                generation: runtime.generation,
-                attempt: runtime.attempt,
-            },
-        )
-        .map_err(|f| EngineError::Store(format!("确认后门禁仍未通过: {f:?}")))?;
+        let exec = crate::domain::ExecutionId {
+            run_id: self.run_id,
+            task_id,
+            generation: runtime.generation,
+            attempt: runtime.attempt,
+        };
+        let typed_artifacts = self.store.typed_artifacts_for_execution(&exec)?;
+        let demo_diff = self
+            .store
+            .run_runtime_snapshot(self.run_id)?
+            .is_some_and(|snapshot| snapshot.provider == "demo");
+        gate::evaluate_typed(&task.gates, &evidence, exec, &typed_artifacts, demo_diff)
+            .map_err(|f| EngineError::Store(format!("确认后门禁仍未通过: {f:?}")))?;
 
         let mut report = StepReport {
             started: vec![],
