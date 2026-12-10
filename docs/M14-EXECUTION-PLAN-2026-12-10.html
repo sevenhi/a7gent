@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>a7gent M14' 常驻 owner + 可信交付 + UI 闭环 · 执行方案 · 2026-12-10</title>
+<style>
+:root{--bg:#f3f5fa;--paper:#fff;--ink:#17243b;--muted:#58657a;--line:#dbe2ee;--blue:#2456a6;--red:#a72a34;--amber:#875515;--green:#246447}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.8 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1180px;margin:28px auto;padding:42px 48px;background:var(--paper);border:1px solid var(--line);border-radius:14px}h1{font-size:31px;line-height:1.4;margin:10px 0 14px}h2{margin:42px 0 14px;padding-top:12px;border-top:2px solid var(--line);font-size:24px}h3{margin:26px 0 10px;font-size:19px}h4{margin:18px 0 8px}p{margin:10px 0}a{color:var(--blue)}code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}code{font-size:.9em;background:#eef2f8;padding:2px 5px;border-radius:4px;overflow-wrap:anywhere}pre{padding:18px;background:#13223a;color:#e6eefb;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}th,td{text-align:left;vertical-align:top;border:1px solid var(--line);padding:10px 12px}th{background:#eaf0fa}tr:nth-child(even) td{background:#fafbfd}.muted{color:var(--muted);font-size:14px}.lead{padding:20px 24px;background:#edf3ff;border-left:5px solid var(--blue);border-radius:6px}.warning{padding:14px 20px;background:#fff3e5;border-left:4px solid #bc7a22}.good{padding:14px 20px;background:#edf7f1;border-left:4px solid var(--green)}.stop{padding:14px 20px;background:#fff0f1;border-left:4px solid var(--red)}nav{padding:18px 24px;background:#f5f7fb;border-radius:8px}nav ol{columns:2;margin:0;padding-left:22px}li{margin:4px 0}.slice{border:1px solid var(--line);border-radius:8px;margin:18px 0;padding:4px 20px 16px}.slice h3{margin-top:16px}footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}@media(max-width:760px){main{margin:0;padding:22px 18px;border:0;border-radius:0}nav ol{columns:1}h1{font-size:25px}table{font-size:13px}th,td{padding:7px}}@media print{body{background:white}main{max-width:none;margin:0;padding:0;border:0}nav{display:none}.slice{break-inside:avoid}a{color:inherit}pre{background:#eee;color:#111}h2{break-after:avoid}}
+</style>
+</head>
+<body><main>
+<div class="muted">开发阶段文档 · 执行方案 · 2026-12-10 · 已经双评审收敛，冻结待执行</div>
+<h1>a7gent：M14' 常驻 owner + 可信交付最小版 + UI 闭环<br>执行方案（评审收敛版）</h1>
+<p class="muted">上位依据：<a href="a7gent-plan-2026-12-07.html">深度评审与整体方案</a> §6.3（M14' 内容、E4×5+E5×1、风险）。基线 = M13' 合入 main（<code>4792dce</code>）。本文是经 Reviewer（claude）与 Security Reviewer（opencode）双评审收敛后的冻结版，修正了初稿多处对现状的误读（见 §7 评审记录）。</p>
+
+<div class="lead"><strong>一句话：先立「可信交付」的存储与冻结契约，再接「常驻 owner」与「UI 闭环」。</strong><p>现状关键在于：证据<strong>已经</strong>按 execution 打了 attempt 标签、门禁<strong>已经</strong>按当前 attempt 过滤（初稿误读之一），真正的缺口是<strong>产物没有 hash/内容引用、没有有效代冻结与 legacy-unverified、控制命令无三态、serve 无常驻 owner 且无文件锁</strong>。顺序：<strong>ArtifactStore-min → 有效代冻结 + baseline 冻结 → 控制命令三态 → 常驻 owner → 活动即时入库 + role 路由 → 项目检查配置（批准时冻结）→ UI 闭环 → E4/E5</strong>。可信交付在前是<strong>优先级</strong>而非硬依赖（S4 可用性不依赖 artifacts 表），但 E3/E4 的判定地基押在它上面，故排前。</p></div>
+
+<nav aria-label="目录"><ol>
+<li><a href="#scope">目的与范围</a></li>
+<li><a href="#baseline">前置条件与基线</a></li>
+<li><a href="#design">设计决策</a></li>
+<li><a href="#slices">逐切片执行流程</a></li>
+<li><a href="#accept">验收标准映射（E4/E5）</a></li>
+<li><a href="#stop">停止规则</a></li>
+<li><a href="#review">评审记录</a></li>
+<li><a href="#verify">验证命令汇总</a></li>
+</ol></nav>
+
+<section id="scope"><h2>1. 目的与范围</h2>
+<table><thead><tr><th>本文要达成</th><th>明确不做（留给 M15' / v0.6 / v0.7）</th></tr></thead><tbody>
+<tr><td>ArtifactStore-min：typed artifact（text_report/git_diff）、内容寻址 content_ref、size/sha256、受管目录读一次字节校验消费同批字节、temp+fsync+rename 原子写</td><td>不做仓库级内容寻址与完整 typed artifact 体系</td></tr>
+<tr><td>有效代冻结：tree_hash + spec_hash 随 execution 冻结、旧记录 <code>legacy-unverified</code> 结构排除、变更受检树/check spec 使旧批准失效</td><td>不做结构化 AgentReview verdict（v0.6）</td></tr>
+<tr><td>baseline 显式冻结：command/cwd/env 白名单/before 结果/错误签名冻结，危险命令单独批准</td><td>不做 PATH→可执行文件身份级冻结（v0.6）</td></tr>
+<tr><td>控制命令三态（pause/wake 入队 accepted/applied/rejected；cancel 即时并留审计行）；「已接受」不冒充「已执行」</td><td>不做跨机控制队列同步（Fleet v0.7）</td></tr>
+<tr><td>常驻 owner：<code>serve --worker</code> 与 <code>resume</code> 共用 RunSupervisor + WorkspaceLock + 稳定 device 身份；重启不新建替代 Run</td><td>不做跨机租约/secret 背书心跳（v0.7 Fleet）</td></tr>
+<tr><td>活动即时入库（驱动线程 drain，20ms 粒度）+ role→profile 最小路由（<code>ExecutorFactory::create(task)</code>）</td><td>不做 Store-actor 重构、WAL/SSE 游标（v0.6/M15'）</td></tr>
+<tr><td>项目检查配置：批准时读取并冻结进执行配置，与 <code>--plan</code> 同一风险关卡，变更→批准失效，无配置先询问不默认 Cargo</td><td>不做 Planner（v0.6 首项）</td></tr>
+<tr><td>UI 闭环 + 产物/diff 阅读端点（不透明 artifact_id、Host/Origin 校验）</td><td>不做 SSE 游标/Last-Event-ID（M15'）</td></tr>
+</tbody></table>
+<p class="muted">E5（真实模型纵向，三模板各一条含一次返工）是本里程碑退出标准 6，<strong>显式 opt-in、独立判定</strong>，依赖 provider CLI + 网络可用性（见 D12）。</p>
+</section>
+
+<section id="baseline"><h2>2. 前置条件与基线</h2>
+<p>开始切片 0 之前先确认。任何一件不成立就停下报告。</p>
+<table><thead><tr><th>检查</th><th>命令</th><th>要求</th></tr></thead><tbody>
+<tr><td>工作区干净</td><td><code>git status --short</code></td><td>除本方案文档（唯一未跟踪项）外无其它改动</td></tr>
+<tr><td>基线是 M13' 合入之后</td><td><code>git log --oneline -4</code></td><td>包含 <code>4792dce</code>（M13' 合入）</td></tr>
+<tr><td>全量测试通过</td><td><code>cargo test</code></td><td>全部通过；以实测为准（M13' 末 365 / 3 ignored）</td></tr>
+<tr><td>静态检查零告警</td><td><code>cargo clippy --all-targets -- -D warnings</code>；<code>cargo fmt --check</code></td><td>通过</td></tr>
+</tbody></table>
+<p>四项成立后切分支 <code>feat/m14-trusted-delivery-and-ui</code>，记录冻结值到<a href="#review">执行记录</a>：基线提交；<code>src/store.rs</code>/<code>src/engine.rs</code>/<code>src/server.rs</code> 生产行数；测试通过数；现有 <code>TaskEvidence</code> 的 attempt 打点函数个数、<code>ExecutorFactory</code> 实现数、<code>fleet</code> 设备函数个数、当前 <code>SCHEMA_VERSION</code>（应为 7）。</p>
+</section>
+
+<section id="design"><h2>3. 设计决策</h2>
+<table><thead><tr><th style="width:52px">编号</th><th>决策</th><th>理由</th></tr></thead><tbody>
+<tr><td><strong>D1</strong></td><td><strong>ArtifactStore-min。</strong>新增 <code>artifacts</code> 表：<code>id, run_id, task_id, generation, attempt, kind(text_report|git_diff), content_ref, size, sha256, tree_hash, spec_hash, created_at</code>。<strong>content_ref 内容寻址</strong>（= sha256 十六进制文件名，天然免跨 Run/跨任务碰撞）；内容存 <code>&lt;workspace&gt;/.a7gent/artifacts/</code>（0700，且该目录<strong>进入 .gitignore 不入 git 树</strong>）。<strong>写</strong>：Core/驱动循环是唯一写者，temp 文件 + fsync + atomic rename，写完后 size/sha256 落行。<strong>读</strong>：<code>open → 读全字节 → 内存算 sha256/size → 消费同一批字节返回</code>，<strong>绝不二次 open</strong>；路径判定用该行自己的 workspace 根 canonicalize + 拒 symlink 逃逸（尽量 <code>O_NOFOLLOW</code>）。缺失/hash/size 任一不符 fail-closed。git diff 由 Core 采集（<code>git status --porcelain + git diff</code>）落 <code>git_diff</code>；<code>final_message</code> 只落 <code>text_report</code>。删除/归档 Run 时按其 id 回收 artifacts（或标记可回收，配测试）。</td><td>Security F2 + Reviewer F7：受管目录在 agent 可写区，唯一安全形态是「读一次字节成内存校验、消费同批字节」+ 内容寻址 + 单一写者 + 原子写，缺一即 TOCTOU/跨 Run 引用/覆盖竞态。内容寻址同时解决碰撞与「content_ref 绑 (run,workspace_root)」。</td></tr>
+<tr><td><strong>D2</strong></td><td><strong>有效代冻结，而不是「从覆盖写改追加」。</strong>现状纠正：证据<strong>已</strong>由 <code>merge_agent_at</code> 按 (task, attempt) 打点追加、下游 <code>upstream_inputs</code> 与 <code>gate::evaluate</code> 已按 <code>attempt == current_attempt</code> 过滤。<strong>不重建该过滤。</strong>M14' 只新增：① 旧记录标 <code>legacy-unverified</code>，<strong>用哨兵 execution 结构性排除出「当前有效 execution」解析域</strong>，绝不自动升级；② 把 artifact 负载从 <code>tasks.evidence</code> JSON 迁到 D1 typed 受管存储；③ 新增 <code>execution_versions</code> 表给「有效 execution」一层不可篡改的冻结判定（见 D3）。</td><td>Reviewer F2/F3：初稿「改覆盖为追加」「替换 failed.first()」均为对现状的误读，会让 Executor 重复建设已存在过滤、找错目标。</td></tr>
+<tr><td><strong>D3</strong></td><td><strong>版本绑定。</strong>新增 <code>execution_versions</code> 表：<code>(run_id, task_id, generation, attempt, tree_hash, spec_hash, baseline_blob, frozen_accepted, created_at)</code>。<code>tree_hash</code> 与 <code>spec_hash</code> 随 execution 冻结；改变受检树或 check spec 后，旧 freeze 不匹配当前值→<strong>旧批准/旧门禁结果失效需重跑</strong>；分辨率：tree_hash 取「该 run 冻结时刻的 <code>git HEAD</code> tree + 受管区内容」，spec_hash 取批准时冻结进执行配置的 checks 快照 hash（不用执行期工作区读值，见 D9）。</td><td>上位 6.3；Security F6 指出 tree/spec hash 若定义域不清=agent 可自我触发；冻结值必须来自批准时刻的快照而非执行期工作区。</td></tr>
+<tr><td><strong>D4</strong></td><td><strong>baseline 显式冻结，不是替换 <code>failed.first()</code></strong>（该代码早已不存在；<code>reproduction_baseline</code>/<code>reproduction_source</code> 契约字段与 <code>ReproductionChanged</code> 按 check_id 精确匹配已在位）。M14' 新增：显式冻结 <strong>command + cwd + env 白名单 + before 结果 + 错误签名</strong> 进 <code>execution_versions.baseline_blob</code>；复验按冻结值重跑；<strong>危险命令单独批准</strong>（复用 M13' risk 检测）；冻结签名变化使依赖它的复验门禁失效。PATH→可执行文件身份级冻结留 v0.6。</td><td>Reviewer F3：E4-4 的真正断言落在「冻结签名变化使旧批准失效 + 危险命令被拒」，而非平淡的 check_id 匹配。</td></tr>
+<tr><td><strong>D5</strong></td><td><strong>控制命令三态，但 cancel 保持即时。</strong>新增 <code>control_commands</code> 表：<code>id, run_id, target_task, target_generation, target_attempt, kind(pause|wake|cancel), payload, state(accepted|applied|rejected), reject_reason, created_at, applied_at</code>。<code>pause</code>/<code>wake</code> 入队返回 accepted + id；<strong><code>cancel</code> 仍即时走 <code>CancelRegistry.cancel_run</code>（不改，否则重开「取消未贯穿」缺口），但同时写一条 applied 审计行</strong>。<code>wake</code> = 现有 <code>control::resume</code>（Paused/Pausing→Running），改名以免与 CLI <code>resume &lt;run_id&gt;</code>（驱动停住的 run）混淆。<code>target_execution</code> 用 (task,generation,attempt) 复合列，应用方在「当前 execution == target」才 apply，否则 rejected；不存在的 execution / 别的 run 的 execution → rejected。<strong>空闲态（Blocked/Reviewing 无 claim 循环）也必须应用 pause</strong>，不能只靠 claim 点。reject reason 走泛化措辞，完整细节只进该 run 自己的事件流。</td><td>Reviewer F6 + Security F5：A-1 的病在「accepted 被当 applied」与空闲态悬挂；cancel 即时性有 E4 断言不能退化。</td></tr>
+<tr><td><strong>D6</strong></td><td><strong>常驻 owner = <code>serve --worker</code>，与 <code>resume</code> 共用 RunSupervisor + WorkspaceLock。</strong>启动顺序：读执行配置 → <strong><code>WorkspaceLock::acquire</code></strong>（与 run/resume 同一条锁路径）→ <code>acquire_lease</code> → <code>recover_for_resume</code> → 驱动。owner = <strong>稳定 device id</strong>：首次运行生成并持久化到 <code>~/.local/share/a7gent/device.json</code>（uuid + 创建时间；<strong>不放 run 库里避免循环依赖</strong>），跨重启复用；<strong><code>device.name</code> 仅为显示名，不再参与 lease owner 匹配</strong>（修掉「name 与 id 同权」的现状）。重启不新建替代 Run（recover 语义已就位）；旧租约未过期时重启会 LeaseHeld 等待 TTL，属 M13' 已知限制。</td><td>Reviewer F4 + Security F4：serve 侧必须补文件锁；pid 作 owner 跨重启不稳定、name 同权可被同名注册抢租；单机单用户在租约未过期窗口可被同 uid 进程接管是已知限制（v0.7 secret+心跳彻底关）。</td></tr>
+<tr><td><strong>D7</strong></td><td><strong>活动即时入库 = 驱动线程 drain，不做 Store-actor。</strong>并行后端的执行线程把 <code>ProcessEvent</code> 发到 mpsc；<strong>驱动循环在每次 <code>next_finished</code> 醒隙（20ms）drain channel 并以唯一写者身份落 <code>task.activity</code></strong>。串行/demo 已由 sink 实时送达，照旧。这保证「运行中第二连接能读到已落库活动」到 20ms 粒度，同时<strong>不动 Store 所有权/Engine 借用结构</strong>。sub-wake 逐事件即时留 v0.6（WAL/actor）。</td><td>Reviewer F5：choice 是「驱动 drain（波级/20ms）」vs「Store-actor 重构」，后者大改 Engine&lt;'a&gt;；M14' 取前者，E4-5 上半在 20ms 粒度成立。</td></tr>
+<tr><td><strong>D8</strong></td><td><strong>role→profile 最小路由。</strong><code>ExecutorFactory::create()</code> 增加 task 上下文（<code>&amp;TaskSpec</code> + 项目配置），由 task.role + 配置决定 runtime/provider；审查任务与被审任务可用不同 runtime。先做 S-14 结构整理（executor 上下文渲染拆独立模块，纯移动）。结构化 <code>AgentReview</code> verdict 留 v0.6。</td><td>上位 6.3；改 factory 特征是 M14' 结构线，先拆上下文渲染防夹带。</td></tr>
+<tr><td><strong>D9</strong></td><td><strong>项目检查配置：批准时读取并冻结，检查配置本身不可被 agent 在作业期改写生效。</strong>① <code>checks.cfg</code>（JSON：test/lint/build 命令 + env 白名单 + 危险命令标注）在<strong>计划批准时读取并冻结进执行配置快照</strong>，执行期<strong>不再从工作区重读</strong>；② 配置里的命令与 <code>--plan</code> 走<strong>同一道风险关卡</strong>；③ 配置 hash 落在执行配置内，<strong>下次 run/resume/worker 启动若与批准时 hash 不一致 → needs_config/needs_approval 强制重新确认</strong>；④ 加载不到先询问，<strong>不默认 Cargo</strong>。错误信息带命令与原始输出（给模型看，不走 UI 通用接口）。</td><td>Security F1（Critical）：把 checks 放 agent 可写工作区并执行期重读 = 让 agent 把任意命令洗白成 <code>source=Engine</code> 绿项；冻结进批准快照 + 同行风险关卡 + 变更失效是三重阻断。这是解决「非 Rust 项目跑不了」且不被利用的形态。</td></tr>
+<tr><td><strong>D10</strong></td><td><strong>UI 闭环端点（含读侧安全）。</strong>Run 选择/详情（owner 在线状态取 <code>fleet.last_seen_at</code>，display 名）、产物/diff 阅读端点<strong>只收不透明 artifact_id</strong>（服务端查行→用该行自己的 root 解析 content_ref→按 D1 读一次校验→返回字节，<strong>绝不允许客户端传路径</strong>）、mailbox 投递回执、控制命令三态显示、run 级事件不平掉、活动列表上限。<strong>读端点（GET）也加 Host/Origin 校验</strong>（现状只对写端点加），DNS rebinding 读暴露面写进风险表。</td><td>Security F3：artifact 端点泄露的是源码 diff/报告内容，GET 无 Origin 校验在 rebinding 下可被跨源读；不透明 id + per-row root + 读侧校验三层收口。</td></tr>
+<tr><td><strong>D11</strong></td><td><strong>迁移向后兼容。</strong>旧 <code>tasks.evidence</code> 里的 artifact 负载读出→校验→迁入 D1 受管存储（校验失败不迁、标 legacy-unverified）；旧记录一律不得被「当前有效 execution」解析为新契约通过；迁移只读旧列、追加新行/新表，不改旧数据。</td><td>上位 6.3 风险表；Security F6：legacy 不能靠「挂到 gen=1 的关联」洗白，必须结构性排除 + 显式测试。</td></tr>
+<tr><td><strong>D12</strong></td><td><strong>E5 独立判定。</strong>三模板（investigation/bug-fix/feature，含一次返工）各一条真实模型纵向，显式 opt-in；依赖 provider CLI + 网络。本环境 provider 可达性切片 0 勘定；不可达→记录「E5 阻塞（环境）」、留脚本与文档，<strong>不放行 E4 也不因 E5 卡 E4</strong>。</td><td>E5 是环境依赖不是代码缺陷；E4/E5 分开判定避免里程碑被网络卡死。</td></tr>
+</tbody></table>
+</section>
+
+<section id="slices"><h2>4. 逐切片执行流程</h2>
+<p>每片：实现 → 测试 → <code>cargo fmt --check</code> + <code>cargo clippy --all-targets -- -D warnings</code> + <code>cargo test</code> → 单独提交。任一门禁失败即停，不带着红进下一片。迁移链整体为 <strong>7→8（artifacts）→9（execution_versions）→10（control_commands）</strong>。</p>
+
+<div class="slice"><h3>切片 0 · 分支与冻结值</h3>
+<ol>
+<li>核对<a href="#baseline">前置条件</a>（实跑 cargo 三件套）。</li>
+<li><code>git checkout -b feat/m14-trusted-delivery-and-ui</code>。</li>
+<li>记录冻结值到<a href="#review">执行记录</a>；勘定 provider 可达性（为 D12/E5 定性）。</li>
+</ol>
+<p class="stop">不产出代码；冻结值不齐不进切片 1。</p></div>
+
+<div class="slice"><h3>切片 1 · ArtifactStore-min（D1，schema 7→8）</h3>
+<ol>
+<li>迁移 7→8：<code>artifacts</code> 表（字段见 D1，含 tree_hash/spec_hash）；受管目录初始化 + .gitignore 追加。</li>
+<li>写路径：Core/驱动循环单写者；<code>git diff</code>→git_diff、<code>final_message</code>→text_report；temp+fsync+atomic rename；内容寻址文件名。</li>
+<li>读路径：<code>open→读全字节→内存 hash/size→消费同批字节</code>，绝不二次 open；per-row workspace 根 canonicalize + 拒 symlink；O_NOFOLLOW 尽力。</li>
+<li>fail-closed 单测：缺失/hash 不符/size 不符/路径逃逸（../、绝对路径、symlink 指向受管外；含「校验后换 symlink」的并发小测）/跨 Run 引用（用别 run content_ref 读不到）；写方权限不足 Err。</li>
+<li>diff 门禁改读 <code>artifacts.git_diff</code>：空 diff / 无改动失败（E3）。删除 Run 回收 artifacts 的用例。</li>
+</ol>
+<p class="good">退出标准 3（无修改不满足 diff）在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 2 · 有效代冻结 + baseline 冻结（D2/D3/D4/D11，schema 8→9）</h3>
+<ol>
+<li>迁移 8→9：<code>execution_versions</code> 表（含 baseline_blob、frozen_accepted）。</li>
+<li><strong>不重建</strong>已有 attempt 过滤；只加：当前有效 execution 的 tree_hash/spec_hash 冻结判定；哨兵 execution 结构性排除 legacy 行；旧 artifact 负载迁 D1（校验失败不迁、标 legacy-unverified）。</li>
+<li>baseline 冻结：command/cwd/env 白名单/before 结果/错误签名落 baseline_blob；危险命令单独批准；冻结签名变化→依赖的复验门禁失效需重跑。</li>
+<li>测试：旧记录不被「当前有效 execution」解析到；无关命令失败不被选为基线（D4 新点：冻结签名变化失效 + 危险命令被拒）；改受检树/check spec 后旧批准失效。</li>
+</ol>
+<p class="good">退出标准 4、5 的下半（失败 attempt 不进入下游/历史可审计 + 有效代切换下游产物变化）在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 3 · 控制命令三态（D5，schema 9→10）</h3>
+<ol>
+<li>迁移 9→10：<code>control_commands</code> 表（D5 字段）。</li>
+<li><code>pause</code>/<code>wake</code> 入队 accepted + id；<strong>cancel 保持即时</strong>并写 applied 审计行；applier=owner 驱动循环（空闲态 Blocked/Reviewing 也能 apply）；target_execution 复合列，不匹配/不存在/别 run → rejected。</li>
+<li>CLI 即时 <code>approve/accept</code> 也写一条 applied 审计行（统一溯源）；<code>--approve</code> 仍即时（人工门禁路径）。</li>
+<li>reject reason 泛化措辞，细节进 run 事件流。</li>
+<li>测试：accepted/applied/rejected 流转；过期/伪造 target rejected；空闲态 pause 也能 applied；「accepted 未 applied」在 UI 可区分。</li>
+</ol>
+<p class="good">退出标准 2 下半（accepted vs applied 可区分）在本片锁定前半。</p></div>
+
+<div class="slice"><h3>切片 4 · 常驻 owner：serve --worker（D6）</h3>
+<ol>
+<li>新增 <code>serve --worker --db … [--run &lt;id&gt;]</code>：device id 持久化到 <code>~/.local/share/a7gent/device.json</code>（uuid；name 仅显示）；启动 <code>WorkspaceLock::acquire → acquire_lease → recover_for_resume → 驱动循环（含 M13' 内联续租）</code>，与 <code>resume</code> 共用 RunSupervisor，不另写。</li>
+<li>修 <code>fleet</code>/lease：owner 匹配只认 device uuid，去掉 name 同权。</li>
+<li>worker 生命周期：应用控制命令（接切片 3）→ 退出释放租约 + 文件锁。</li>
+<li>测试：两个 worker 同目录抢锁只有一方推进（WorkspaceLock 生效）；device id 跨「重启」稳定（复用 device.json）；重启不新建替代 Run；worker+手动 resume 同目录互斥。</li>
+</ol>
+<p class="good">退出标准 2 上半（重启不新建替代 Run）在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 5 · 活动即时入库 + role→profile 路由（D7/D8）</h3>
+<ol>
+<li>先做 S-14：把 executor 上下文渲染拆独立模块（纯移动）。</li>
+<li>mpsc channel：并行执行线程发 <code>ProcessEvent</code>，驱动循环在 20ms 醒隙 drain 并唯一落库（D7）；串行/demo 照旧 sink。</li>
+<li><code>ExecutorFactory::create(task)</code>：role + 项目配置决定 runtime；审查/被审任务不同 runtime。</li>
+<li>测试：运行中第二连接读到已落库活动（真实双连接/双进程读同一 db）；channel 提交路径唯一；role→runtime 映射断言。</li>
+</ol>
+<p class="good">退出标准 5 上半（第二连接读到已落库活动）在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 6 · 项目检查配置（D9）</h3>
+<ol>
+<li><code>checks.cfg</code> 加载：批准时读取→冻结进执行配置快照→执行期不重读；命令与 <code>--plan</code> 同风险关卡；无配置先询问不默认 Cargo；配置 hash 不一致→needs_config/needs_approval。</li>
+<li>错误信息带命令与原始输出（模型可见，不进 UI 通用接口）。</li>
+<li>测试：批准后改 checks.cfg，下次 run/resume/worker 拒绝并需重确认；配置命令含危险命令被风险关卡拒；非 Rust 项目 demo 各命令跑通。</li>
+</ol></div>
+
+<div class="slice"><h3>切片 7 · UI 闭环 + E4 集成验收（D10）</h3>
+<ol>
+<li>server 端点：Run 选择/详情、产物/diff 阅读（不透明 id + per-row root + D1 读一次）、mailbox 回执、控制三态、owner 在线状态、run 级事件、活动上限；<strong>GET 也加 Host/Origin 校验</strong>。</li>
+<li>「浏览器放行中间门禁→原 Run 续跑」用 HTTP 客户端 + demo executor 走通 <code>bug-fix</code> 与 <code>feature</code> 各一条（真实浏览器验收留 M15'，写进执行记录口径）。</li>
+<li>README：Roadmap M14' 完成/下一步 M15'；已知限制增删；文档表加本文档。</li>
+</ol>
+<p class="good">退出标准 1 在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 8 · E5 真实模型纵向（D12，opt-in）</h3>
+<ol>
+<li>仅当 provider + 网络可用：<code>investigation</code>/<code>bug-fix</code>/<code>feature</code> 各一条真实模型纵向，含一次返工。</li>
+<li>不可达→记录「E5 阻塞（环境）」+ 留脚本/文档，不放行 E4 也因 E5 卡 E4。</li>
+</ol>
+<p class="warning">E5 依赖 provider CLI + 网络；切片 0 已勘定，不可达则本片只留脚本与文档。</p></div>
+</section>
+
+<section id="accept"><h2>5. 验收标准映射（E4/E5）</h2>
+<table><thead><tr><th>上位方案退出标准</th><th>落点</th><th>真实断言（评审订正）</th></tr></thead><tbody>
+<tr><td>1 · CLI 创建→浏览器放行<strong>中间</strong>人工门禁→原 Run 续跑（bug-fix + feature）</td><td>切片 7</td><td>HTTP 客户端 + demo executor 全流程（真实浏览器留 M15'）</td></tr>
+<tr><td>2 · 重启不新建替代 Run；accepted/applied 可区分</td><td>切片 4 + 3</td><td>device.json 稳定性 + WorkspaceLock 互斥 + 三态端点</td></tr>
+<tr><td>3 · 「没有修改」不能满足 diff；显式声明经契约判断</td><td>切片 1</td><td>diff 门禁读 typed git_diff，空 diff 失败</td></tr>
+<tr><td>4 · 无关命令失败不为复现基线</td><td>切片 2</td><td>D4 新点：冻结签名变化使旧批准失效 + 危险命令被拒（非平淡 check_id 匹配）</td></tr>
+<tr><td>5 · 第二连接读已落库活动；失败 attempt 不入下游；历史可审计</td><td>切片 5 + 2</td><td>20ms drain + 真实双连接读同一 db + 有效代切换下游产物变化</td></tr>
+<tr><td>6 · 三模板各一条真实模型纵向（含一次返工），E5 显式 opt-in</td><td>切片 8</td><td>真实 codex/claude；环境不可达→记录阻塞、不影响 E4 判定</td></tr>
+</tbody></table>
+</section>
+
+<section id="stop"><h2>6. 停止规则</h2>
+<ul>
+<li>任一 <code>cargo test</code>/<code>clippy</code>/<code>fmt</code> 红，先修再进下一片；不得积压。</li>
+<li>证据契约/门禁改动若让「未验证记录被当新契约通过」或「旧批准未失效」，停下报告，不得放水。D1 读路径必须满足「读一次字节校验消费同批字节」，实现若做不到停下回报架构师，<strong>不得退化为二次 open</strong>。</li>
+<li>D7（驱动线程 drain）、D6（device id + 文件锁）、D5（cancel 即时性 + 空闲态应用）若发现与现状强冲突（Store 非 Sync、serve 请求模型、M12' 暂停语义测试断言、CancelRegistry E4 断言），停下回报，不改现有测试断言。</li>
+<li>不提交与本里程碑无关改动；不擅自改 HTML 文档体系约定。</li>
+</ul>
+</section>
+
+<section id="review"><h2>7. 评审记录</h2>
+<table><thead><tr><th>项</th><th>值 / 结论</th></tr></thead><tbody>
+<tr><td>基线提交</td><td><code>4792dce</code>（Merge M13' 执行所有权最小版 + CLI 续跑）</td></tr>
+<tr><td>冻结值</td><td>测试通过数 365 passed / 3 ignored；生产行数 <code>src/store.rs</code>=2413、<code>src/engine.rs</code>=2879、<code>src/server.rs</code>=851；attempt 打点函数 3 个（<code>merge_agent_at</code>/<code>merge_agent_at_with_source</code>/<code>merge_engine_at</code>）；非测试 <code>ExecutorFactory</code> 实现 2 个（<code>CliFactory</code>/<code>ScriptedFactory</code>）；<code>fleet</code> 设备函数 5 个；<code>SCHEMA_VERSION</code>=7。provider 勘定：codex 0.172.0 / claude 2.1.332 CLI 可用，<code>api.openai.com</code>/<code>api.anthropic.com</code> 网络不可达（DNS/TLS 失败）→ E5 记为「阻塞（环境）」。</td></tr>
+<tr><td>评审方式</td><td>Paseo 委员会：Reviewer（claude）+ Security Reviewer（opencode），跨 provider 家族只读，各自独立评审后架构师收敛，无需再一轮（两报告互补、无冲突）。</td></tr>
+<tr><td>Reviewer 关键发现</td><td>① schema 迁移链漏号/漏列（已补 7→8→9→10，tree_hash 落 artifacts/execution_versions，target_execution 改复合列）；② 初稿误读现状——证据早已按 attempt 追加、gate 已按 attempt 过滤、<code>failed.first()</code> 不存在（D2/D4 已改写）；③ serve --worker 缺 WorkspaceLock 且 device id 稳定性未定义（D6 已补）；④ 并行后端即时入库需正面选择（D7 裁定驱动线程 drain）；⑤ cancel 即时性 + wake==control::resume 命名 + 空闲态应用（D5 已补）；⑥ F7/F8 边界与断言口径已下放到切片 1/2/3/7 步骤。</td></tr>
+<tr><td>Security Reviewer 关键发现</td><td>① Critical：<code>checks.json</code> 放 agent 可写区 + 执行期重读 = 任意命令洗白成 EngineOnly 绿项（D9 改为批准时冻结 + 同行风险关卡 + 变更失效）；② ArtifactStore TOCTOU/越界/竞态（D1 改为内容寻址 + 读一次字节 + 原子写 + 单写者）；③ UI 读端点不透明 id + GET Host/Origin 校验 + 跨 Run 泄露（D10）；④ device id 无秘密 bearer（D6：uuid 单轨、name 仅显示，secret+心跳留 v0.7，单机同 uid 接管窗口记为已知限制）；⑤ 控制命令 target 伪造/悬挂/泄露（D5）；⑥ legacy 结构排除（D2/D11）。</td></tr>
+<tr><td>最终方案变更（收敛后）</td><td>D1 内容寻址+读一次+原子写；D2/D4 取消对现状的误读、对齐真实缺口；D3 新增 execution_versions；D5 cancel 即时+审计、wake 命名、空闲态应用；D6 补 WorkspaceLock+device.json+name 降权；D7 裁定驱动线程 drain 20ms；D9 重写为批准时冻结+风险关卡+变更失效；D10 读侧安全；schema 链定为 7→8→9→10。</td></tr>
+<tr><td>收敛结论</td><td>双评审的「开工前必改」4 项（schema 链、D2/D4 现状、S4 文件锁+device id、D7/D5 存储/语义）均已落进本版，Security 6 项与 Reviewer 9 项的其余项已下放到对应切片步骤。本版<strong>冻结，交付 Executor</strong>。</td></tr>
+</tbody></table>
+</section>
+
+<section id="verify"><h2>8. 验证命令汇总</h2>
+<pre>cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo test --tests
+cargo test -p a7gent --lib
+# E5 真实模型纵向：显式 opt-in，依赖 provider CLI + 网络（见切片 8 / D12）</pre>
+</section>
+
+<footer>a7gent · M14' 执行方案 · 2026-12-10 · 双评审收敛，架构师裁定 D1–D12 · <strong>冻结，交付 Executor</strong></footer>
+</main></body>
+</html>
