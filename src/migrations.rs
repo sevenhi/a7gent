@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::store::{StoreError, StoreResult};
 
 /// 当前代码期望的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
     conn.execute_batch(
@@ -65,6 +65,7 @@ fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()>
         6 => v6_mailbox(conn),
         7 => v7_execution_config(conn),
         8 => v8_artifacts(conn),
+        9 => v9_execution_versions(conn),
         other => Err(StoreError::Corrupt {
             field: "schema_meta.version",
             raw: format!("未知的迁移版本 {other}"),
@@ -269,6 +270,35 @@ fn v8_artifacts(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
     .map_err(StoreError::Db)
 }
 
+/// v9：有效代/基线冻结（M14' D2/D3/D4）。
+///
+/// 一行代表一次执行的有效代快照。迁移只追加表，不主动升级旧
+/// `tasks.evidence`；旧记录以「缺行」为结构性哨兵，由当前有效执行解析
+/// 排除为 `legacy-unverified`。
+fn v9_execution_versions(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS execution_versions (
+            run_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            attempt INTEGER NOT NULL,
+            tree_hash TEXT NOT NULL,
+            spec_hash TEXT NOT NULL,
+            baseline_blob TEXT,
+            frozen_accepted INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (run_id, task_id, generation, attempt),
+            FOREIGN KEY (run_id, task_id) REFERENCES tasks(run_id, id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_execution_versions_run_task
+            ON execution_versions(run_id, task_id, generation, attempt);
+        "#,
+    )
+    .map_err(StoreError::Db)
+}
+
 fn column_exists(conn: &rusqlite::Transaction<'_>, table: &str, column: &str) -> StoreResult<bool> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -305,6 +335,7 @@ mod tests {
             "device_runs",
             "mailbox",
             "artifacts",
+            "execution_versions",
         ] {
             let n: i64 = conn
                 .query_row(
@@ -374,6 +405,18 @@ mod tests {
         tx.commit().unwrap();
         assert!(has_col(&conn, "artifacts", "tree_hash"));
         assert!(has_col(&conn, "artifacts", "spec_hash"));
+    }
+
+    #[test]
+    fn v9_execution_versions_migration_is_idempotent() {
+        let mut conn = fresh();
+        ensure_schema(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        v9_execution_versions(&tx).unwrap();
+        v9_execution_versions(&tx).unwrap();
+        tx.commit().unwrap();
+        assert!(has_col(&conn, "execution_versions", "baseline_blob"));
+        assert!(has_col(&conn, "execution_versions", "frozen_accepted"));
     }
 
     /// 从 v1 升级到 v2：老数据完好，新列已补且默认 0。

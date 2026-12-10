@@ -155,6 +155,9 @@ pub type StoreResult<T> = Result<T, StoreError>;
 /// 本程序写入数据时的 schema 版本（权威定义在 `migrations`）。
 pub use crate::migrations::SCHEMA_VERSION;
 
+/// 旧 `tasks.evidence` 未升级/无法校验时的结构性哨兵。
+pub(crate) const LEGACY_UNVERIFIED: &str = "legacy-unverified";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub event_id: EventId,
@@ -188,6 +191,20 @@ pub struct ArtifactRecord {
     pub sha256: String,
     pub tree_hash: Option<String>,
     pub spec_hash: Option<String>,
+    pub created_at: i64,
+}
+
+/// `execution_versions` 表中的一次有效代冻结。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionVersion {
+    pub run_id: crate::domain::RunId,
+    pub task_id: crate::domain::TaskId,
+    pub generation: u64,
+    pub attempt: u32,
+    pub tree_hash: String,
+    pub spec_hash: String,
+    pub baseline_blob: Option<String>,
+    pub frozen_accepted: bool,
     pub created_at: i64,
 }
 
@@ -733,6 +750,205 @@ impl Store {
         Ok(changed)
     }
 
+    /// 冻结一次有效代：写入（或覆盖）`execution_versions` 行。
+    #[allow(clippy::too_many_arguments)]
+    pub fn freeze_execution(
+        &mut self,
+        exec: &crate::domain::ExecutionId,
+        tree_hash: &str,
+        spec_hash: &str,
+        baseline_blob: Option<&str>,
+        frozen_accepted: bool,
+        created_at: i64,
+    ) -> StoreResult<ExecutionVersion> {
+        let version = ExecutionVersion {
+            run_id: exec.run_id,
+            task_id: exec.task_id,
+            generation: exec.generation,
+            attempt: exec.attempt,
+            tree_hash: tree_hash.to_string(),
+            spec_hash: spec_hash.to_string(),
+            baseline_blob: baseline_blob.map(str::to_string),
+            frozen_accepted,
+            created_at,
+        };
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO execution_versions
+                (run_id, task_id, generation, attempt, tree_hash, spec_hash,
+                 baseline_blob, frozen_accepted, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(run_id, task_id, generation, attempt) DO UPDATE SET
+                tree_hash = excluded.tree_hash,
+                spec_hash = excluded.spec_hash,
+                baseline_blob = excluded.baseline_blob,
+                frozen_accepted = excluded.frozen_accepted,
+                created_at = excluded.created_at",
+            params![
+                exec.run_id.to_string(),
+                exec.task_id.to_string(),
+                exec.generation as i64,
+                exec.attempt,
+                version.tree_hash,
+                version.spec_hash,
+                version.baseline_blob,
+                version.frozen_accepted as i64,
+                version.created_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// 读取某次 execution 的冻结行；缺行 = `legacy-unverified`。
+    pub fn execution_version(
+        &self,
+        exec: &crate::domain::ExecutionId,
+    ) -> StoreResult<Option<ExecutionVersion>> {
+        self.execution_version_for(exec.run_id, exec.task_id, exec.generation, exec.attempt)
+    }
+
+    /// 按复合键读取冻结行。
+    pub fn execution_version_for(
+        &self,
+        run_id: crate::domain::RunId,
+        task_id: crate::domain::TaskId,
+        generation: u64,
+        attempt: u32,
+    ) -> StoreResult<Option<ExecutionVersion>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT run_id, task_id, generation, attempt, tree_hash, spec_hash,
+                        baseline_blob, frozen_accepted, created_at
+                 FROM execution_versions
+                 WHERE run_id = ?1 AND task_id = ?2 AND generation = ?3 AND attempt = ?4",
+                params![
+                    run_id.to_string(),
+                    task_id.to_string(),
+                    generation as i64,
+                    attempt,
+                ],
+                execution_version_from_row,
+            )
+            .optional()?;
+        row.map(execution_version_from_parts).transpose()
+    }
+
+    /// 当前任务运行时对应的「有效 execution」冻结；旧记录（无冻结行或哨兵）
+    /// 返回 `None`，从而被结构性排除。
+    pub fn effective_execution(
+        &self,
+        run_id: crate::domain::RunId,
+        task_id: crate::domain::TaskId,
+    ) -> StoreResult<Option<ExecutionVersion>> {
+        let Some(runtime) = self.task_runtime(run_id, task_id)? else {
+            return Ok(None);
+        };
+        let Some(version) =
+            self.execution_version_for(run_id, task_id, runtime.generation, runtime.attempt)?
+        else {
+            return Ok(None);
+        };
+        if version.tree_hash == LEGACY_UNVERIFIED || version.spec_hash == LEGACY_UNVERIFIED {
+            return Ok(None);
+        }
+        Ok(Some(version))
+    }
+
+    /// 把旧 `tasks.evidence` 中受管类型的 artifact payload 迁入 D1 受管存储。
+    /// 只追加 `artifacts` 行与文件，**不改旧 evidence**；迁移失败计数为 0，
+    /// 不阻断读取（legacy 行仍按 sentinel 排除）。
+    pub fn migrate_legacy_artifacts_for_run(
+        &mut self,
+        run_id: crate::domain::RunId,
+    ) -> StoreResult<usize> {
+        let Some(workspace) = self.run_workspace(run_id)? else {
+            return Ok(0);
+        };
+        let rows: Vec<(String, i64, i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.id, r.generation, t.attempts, t.evidence
+                   FROM tasks t JOIN runs r ON r.id = t.run_id
+                  WHERE t.run_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![run_id.to_string()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let mut migrated = 0usize;
+        for (task_id_raw, generation, attempt, evidence_raw) in rows {
+            if generation < 0 || attempt < 0 {
+                continue;
+            }
+            let task_id = parse_id::<crate::domain::TaskId>("tasks.id", &task_id_raw)?;
+            let evidence: TaskEvidence = from_json("tasks.evidence", &evidence_raw)?;
+            let exec = crate::domain::ExecutionId {
+                run_id,
+                task_id,
+                generation: generation as u64,
+                attempt: attempt as u32,
+            };
+            for artifact in &evidence.artifacts {
+                let kind = match artifact.kind.as_str() {
+                    "diff" | "git_diff" => "git_diff",
+                    "text_report" => "text_report",
+                    _ => continue,
+                };
+                if artifact.reference.is_empty() {
+                    continue;
+                }
+                let content_ref = sha256_hex(artifact.reference.as_bytes());
+                let already: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM artifacts
+                             WHERE run_id = ?1 AND task_id = ?2 AND generation = ?3
+                               AND attempt = ?4 AND kind = ?5 AND content_ref = ?6
+                        )",
+                        params![
+                            run_id.to_string(),
+                            task_id.to_string(),
+                            exec.generation as i64,
+                            exec.attempt,
+                            kind,
+                            content_ref,
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map(|n| n != 0)
+                    .unwrap_or(false);
+                if already {
+                    continue;
+                }
+                if self
+                    .write_artifact_at(
+                        &workspace,
+                        &exec,
+                        kind,
+                        artifact.reference.as_bytes(),
+                        None,
+                        None,
+                        0,
+                    )
+                    .is_ok()
+                {
+                    migrated += 1;
+                }
+            }
+        }
+        Ok(migrated)
+    }
+
     fn from_connection(mut conn: Connection) -> StoreResult<Self> {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -740,7 +956,54 @@ impl Store {
         )?;
         // 表结构与版本统一由迁移模块管理，避免"新库 DDL"与"升级路径"两套逻辑漂移。
         crate::migrations::ensure_schema(&mut conn)?;
-        Ok(Self { conn })
+        let mut store = Self { conn };
+        store.mark_legacy_unverified()?;
+        Ok(store)
+    }
+
+    /// 给「有 evidence 但还没有 execution_versions 行」的旧任务打哨兵，
+    /// 使它们被当前有效 execution 解析结构性排除（legacy-unverified）。
+    /// 新任务在派发时会被真实 freeze 覆盖。
+    fn mark_legacy_unverified(&mut self) -> StoreResult<()> {
+        let tx = self.write_tx()?;
+        let mut stmt = tx.prepare(
+            "SELECT t.run_id, t.id, r.generation, t.attempts
+               FROM tasks t JOIN runs r ON r.id = t.run_id
+              WHERE t.evidence IS NOT NULL AND t.evidence != '{}'
+                AND NOT EXISTS (
+                    SELECT 1 FROM execution_versions v
+                     WHERE v.run_id = t.run_id AND v.task_id = t.id
+                )",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (run_id, task_id, generation, attempt) in rows {
+            tx.execute(
+                "INSERT OR IGNORE INTO execution_versions
+                    (run_id, task_id, generation, attempt, tree_hash, spec_hash,
+                     baseline_blob, frozen_accepted, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0)",
+                params![
+                    run_id,
+                    task_id,
+                    generation,
+                    attempt,
+                    LEGACY_UNVERIFIED,
+                    LEGACY_UNVERIFIED,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 写事务必须用 `IMMEDIATE` 预取 RESERVED 锁。
@@ -2295,6 +2558,58 @@ fn artifact_from_parts(
     })
 }
 
+type ExecutionVersionRow = (
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+);
+
+fn execution_version_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionVersionRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn execution_version_from_parts(
+    (
+        run_id,
+        task_id,
+        generation,
+        attempt,
+        tree_hash,
+        spec_hash,
+        baseline_blob,
+        frozen_accepted,
+        created_at,
+    ): ExecutionVersionRow,
+) -> StoreResult<ExecutionVersion> {
+    Ok(ExecutionVersion {
+        run_id: parse_id::<crate::domain::RunId>("execution_versions.run_id", &run_id)?,
+        task_id: parse_id::<crate::domain::TaskId>("execution_versions.task_id", &task_id)?,
+        generation: generation as u64,
+        attempt: attempt as u32,
+        tree_hash,
+        spec_hash,
+        baseline_blob,
+        frozen_accepted: frozen_accepted != 0,
+        created_at,
+    })
+}
+
 /// 受管目录常量：`<workspace>/.a7gent/artifacts`。
 fn ensure_managed_dir(workspace: &Path) -> StoreResult<PathBuf> {
     let workspace = workspace.canonicalize().map_err(StoreError::ArtifactIo)?;
@@ -2416,7 +2731,7 @@ fn is_sha256_hex(value: &str) -> bool {
 }
 
 /// 自包含 SHA-256，避免为内容寻址新增外部哈希依赖。
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
@@ -3204,6 +3519,97 @@ mod tests {
         assert_eq!(changed, 1);
         assert!(!managed.exists());
         assert!(store.artifacts_for_run(run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn execution_version_round_trips_and_effective_execution_excludes_legacy() {
+        let (mut store, _ws, run, task, exec) = artifact_fixture();
+        store
+            .conn
+            .execute(
+                "UPDATE tasks SET attempts = ?1 WHERE run_id = ?2 AND id = ?3",
+                rusqlite::params![exec.attempt, run.to_string(), task.to_string()],
+            )
+            .unwrap();
+        assert!(store.effective_execution(run, task).unwrap().is_none());
+
+        store
+            .freeze_execution(&exec, "tree-1", "spec-1", None, false, 42)
+            .unwrap();
+        let version = store.effective_execution(run, task).unwrap().unwrap();
+        assert_eq!(version.tree_hash, "tree-1");
+        assert_eq!(version.spec_hash, "spec-1");
+        assert_eq!(version.generation, exec.generation);
+        assert_eq!(version.attempt, exec.attempt);
+
+        // 哨兵 = 旧记录未升级，必须被有效代解析排除。
+        store
+            .freeze_execution(&exec, LEGACY_UNVERIFIED, LEGACY_UNVERIFIED, None, false, 43)
+            .unwrap();
+        assert!(store.effective_execution(run, task).unwrap().is_none());
+    }
+
+    #[test]
+    fn freeze_execution_updates_baseline_blob_and_keep_first_row_when_other_attempts_differ() {
+        let (mut store, _ws, run, _, exec) = artifact_fixture();
+        store
+            .conn
+            .execute(
+                "UPDATE tasks SET attempts = ?1 WHERE run_id = ?2 AND id = ?3",
+                rusqlite::params![exec.attempt, run.to_string(), exec.task_id.to_string()],
+            )
+            .unwrap();
+        store
+            .freeze_execution(&exec, "tree", "spec", None, false, 1)
+            .unwrap();
+        store
+            .freeze_execution(&exec, "tree", "spec", Some("{\"links\":[]}"), true, 2)
+            .unwrap();
+        let version = store
+            .effective_execution(run, exec.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(version.baseline_blob.as_deref(), Some("{\"links\":[]}"));
+        assert!(version.frozen_accepted);
+    }
+
+    #[test]
+    fn legacy_artifact_payload_migrates_to_managed_store_idempotently() {
+        let (mut store, ws, run, task, exec) = artifact_fixture();
+        store
+            .conn
+            .execute(
+                "UPDATE tasks SET attempts = ?1 WHERE run_id = ?2 AND id = ?3",
+                rusqlite::params![exec.attempt, run.to_string(), task.to_string()],
+            )
+            .unwrap();
+        let mut evidence = TaskEvidence::default();
+        evidence.artifacts.push(Artifact {
+            id: crate::domain::ArtifactId::new(),
+            task_id: task,
+            kind: "diff".into(),
+            reference: "legacy diff payload".into(),
+            attempt: exec.attempt,
+        });
+        store.save_evidence(run, task, &evidence).unwrap();
+
+        assert_eq!(store.migrate_legacy_artifacts_for_run(run).unwrap(), 1);
+        let rows = store.artifacts_for_run(run).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "git_diff");
+        assert_eq!(rows[0].sha256, sha256_hex(b"legacy diff payload"));
+        assert!(ws
+            .path()
+            .join(".a7gent")
+            .join("artifacts")
+            .join(&rows[0].content_ref)
+            .exists());
+
+        // 幂等：重复迁移不产生重复行/文件。
+        assert_eq!(store.migrate_legacy_artifacts_for_run(run).unwrap(), 0);
+        assert_eq!(store.artifacts_for_run(run).unwrap().len(), 1);
+        // 原 evidence 不改，旧记录仍按 legacy 哨兵排除。
+        assert!(store.effective_execution(run, task).unwrap().is_none());
     }
 }
 

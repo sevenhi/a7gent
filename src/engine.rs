@@ -1184,6 +1184,56 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// 当前执行冻结的 `spec_hash`：只冻结本任务的检查列表（命令/标识/超时），
+    /// 不含执行期工作区读值。
+    fn spec_hash_for(task: &crate::plan::TaskSpec) -> String {
+        crate::store::sha256_hex(
+            serde_json::to_vec(&task.checks)
+                .unwrap_or_else(|_| Vec::new())
+                .as_slice(),
+        )
+    }
+
+    /// 当前执行冻结的 `tree_hash`：git HEAD tree（受检树的稳定快照）。
+    /// 非 git 仓库用稳定哨兵，避免把「无 git」误当作本仓库的树变更。
+    fn tree_hash_for(&self) -> String {
+        let git_tree = self.workspace.as_ref().and_then(|ws| {
+            let out = Command::new("git")
+                .args(["rev-parse", "HEAD^{tree}"])
+                .current_dir(ws)
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        });
+        crate::store::sha256_hex(
+            format!("git:{}", git_tree.as_deref().unwrap_or("no-repo")).as_bytes(),
+        )
+    }
+
+    /// 冻结本次派发的有效代：tree/spec 与（可选的）baseline 快照落到
+    /// `execution_versions`，缺行/哨兵才表示 legacy-unverified。
+    fn freeze_execution_for(
+        &mut self,
+        task: &crate::plan::TaskSpec,
+        exec: &crate::domain::ExecutionId,
+        baseline_blob: Option<serde_json::Value>,
+    ) -> Result<(), EngineError> {
+        let tree_hash = self.tree_hash_for();
+        let spec_hash = Self::spec_hash_for(task);
+        let blob = baseline_blob.map(|value| value.to_string());
+        self.store.freeze_execution(
+            exec,
+            &tree_hash,
+            &spec_hash,
+            blob.as_deref(),
+            false,
+            (self.clock)(),
+        )?;
+        Ok(())
+    }
+
     /// Core 自己采集任务要求的 diff 工件：`git status --porcelain` + `git diff`。
     /// Agent 的最终回复只是自述，不能当作 diff。
     ///
@@ -1666,6 +1716,7 @@ impl<'a> Engine<'a> {
             .clone();
         self.transition_task(id, TaskState::Ready, "依赖满足", report)?;
         let exec_id = self.begin_execution(id)?;
+        self.freeze_execution_for(&task, &exec_id, None)?;
         let cancel = crate::executor::CancelToken::new();
         self.sync_cancellation(&cancel);
         #[cfg(test)]
@@ -1832,6 +1883,11 @@ impl<'a> Engine<'a> {
             serde_json::json!({ "text": outcome.self_report }),
             (self.clock)(),
         )?;
+
+        let baseline_blob = self.baseline_blob_for(&job.links)?;
+        if baseline_blob.is_some() {
+            self.freeze_execution_for(&job.task, &job.exec_id, baseline_blob)?;
+        }
 
         let typed_artifacts = self.store.typed_artifacts_for_execution(&job.exec_id)?;
         let demo_diff = self
@@ -2277,6 +2333,15 @@ impl<'a> Engine<'a> {
             generation: runtime.generation,
             attempt: runtime.attempt,
         };
+        if let Some(frozen) = self.store.effective_execution(self.run_id, task_id)? {
+            let tree_hash = self.tree_hash_for();
+            let spec_hash = Self::spec_hash_for(&task);
+            if frozen.tree_hash != tree_hash || frozen.spec_hash != spec_hash {
+                return Err(EngineError::Store(format!(
+                    "任务 {task_id} 的执行环境或检查配置已变化，需要重新验证"
+                )));
+            }
+        }
         let typed_artifacts = self.store.typed_artifacts_for_execution(&exec)?;
         let demo_diff = self
             .store
@@ -2622,8 +2687,14 @@ impl<'a> Engine<'a> {
                                 "复现基线 {} 缺少原始失败命令",
                                 before.check_id
                             ))
-                        })?,
+                        })?
+                        .clone(),
                 };
+                if let Some((rule, detail)) = crate::risk::scan_command(&link.command) {
+                    return Err(EngineError::Store(format!(
+                        "复现命令命中危险规则 {rule}（{detail}），拒绝自动执行；需单独批准"
+                    )));
+                }
                 if !links
                     .iter()
                     .any(|existing: &crate::domain::ReproductionLink| {
@@ -2637,6 +2708,48 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(links)
+    }
+
+    /// 冻结复验基线签名：命令 + cwd + env 白名单 + before 结果 + 错误签名。
+    /// 复验门禁后续按此快照判定，冻结签名变化使旧批准失效。
+    fn baseline_blob_for(
+        &self,
+        links: &[crate::domain::ReproductionLink],
+    ) -> Result<Option<serde_json::Value>, EngineError> {
+        if links.is_empty() {
+            return Ok(None);
+        }
+        let cwd = self
+            .workspace
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let mut frozen = Vec::new();
+        for link in links {
+            let evidence = self.store.evidence(self.run_id, link.task_id)?;
+            let before = evidence.checks.iter().rev().find(|check| {
+                check.task_id == Some(link.task_id)
+                    && check.attempt == link.attempt
+                    && check.check_id == link.check_id
+                    && check.phase == crate::domain::CheckPhase::Before
+                    && !check.passed
+            });
+            frozen.push(serde_json::json!({
+                "task_id": link.task_id,
+                "attempt": link.attempt,
+                "check_id": link.check_id,
+                "command": link.command,
+                "cwd": cwd,
+                "env_whitelist": [],
+                "before_passed": false,
+                "before_exit_code": before.and_then(|check| check.exit_code),
+                "error_signature": before.and_then(|check| check.output_ref.clone()),
+            }));
+        }
+        Ok(Some(serde_json::json!({
+            "version": 1,
+            "links": frozen,
+        })))
     }
 
     fn merge_reproduction_links_into(

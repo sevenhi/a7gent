@@ -89,7 +89,11 @@ impl RunSupervisor {
     }
 
     /// 读回执行配置；旧 Run 缺 workspace/runtime 一律拒绝，不猜 cwd。
-    pub fn load_config(&self) -> Result<ResumeConfig, SupervisorError> {
+    pub fn load_config(&mut self) -> Result<ResumeConfig, SupervisorError> {
+        // 旧库升级时把遗留 artifact payload 迁入受管存储（D11）；幂等。
+        self.store
+            .migrate_legacy_artifacts_for_run(self.run_id)
+            .map_err(SupervisorError::Store)?;
         let workspace = self
             .store
             .run_workspace(self.run_id)?
