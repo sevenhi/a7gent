@@ -176,6 +176,7 @@ fn usage() -> ExitCode {
     eprintln!("  a7gent resume <run_id> --db <path> [选项]");
     eprintln!("  a7gent show <run_id> --db <path>");
     eprintln!("  a7gent serve [--bind <addr>] [--db <path>] [--allow-remote-writes]");
+    eprintln!("  a7gent serve --worker --db <path> --run <id> [--name <label>]");
     eprintln!();
     eprintln!("run 选项:");
     eprintln!("  --yes                确认执行（默认只打印计划，不执行）");
@@ -629,6 +630,15 @@ fn show_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn serve(args: &[String]) -> ExitCode {
+    if has(args, "--worker") {
+        return match serve_worker(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("worker 启动失败: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let bind = value(args, "--bind").unwrap_or_else(|| "127.0.0.1:7777".to_string());
     let db = value(args, "--db").unwrap_or_else(|| "a7gent.db".to_string());
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -646,6 +656,73 @@ fn serve(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// 常驻 owner：以稳定 device id 持有租约并推进指定 Run（D6）。
+///
+/// 与 `resume` 共用 `RunSupervisor` + `WorkspaceLock`；启动顺序为
+/// `读配置 → WorkspaceLock → acquire_lease → recover_for_resume → 驱动`。
+/// 不新建 Run——recover 语义负责接住遗留的 Running 任务。
+fn serve_worker(args: &[String]) -> Result<(), String> {
+    let db = value(args, "--db")
+        .map(PathBuf::from)
+        .ok_or_else(|| "serve --worker 需要 --db <path>".to_string())?;
+    let run_id: RunId = value(args, "--run")
+        .ok_or_else(|| "serve --worker 需要 --run <id>（队列调度留 M15'）".to_string())?
+        .parse()
+        .map_err(|e| format!("run id 不合法: {e}"))?;
+    let name = value(args, "--name").unwrap_or_else(|| "worker".to_string());
+    let approve = has(args, "--approve");
+    let accept = has(args, "--accept");
+    let parallel = value(args, "--parallel")
+        .map(|raw| {
+            raw.parse::<usize>()
+                .map_err(|_| format!("--parallel 的值“{raw}”不合法"))
+        })
+        .transpose()?
+        .unwrap_or(1);
+
+    let identity = a7gent::fleet::load_or_create_device_identity(&name)
+        .map_err(|e| format!("读取/创建设备身份失败: {e}"))?;
+    let mut store = Store::open(&db).map_err(|e| format!("打开存储失败: {e}"))?;
+    let device = a7gent::fleet::register_device_by_id(&mut store, &identity)
+        .map_err(|e| format!("注册设备失败: {e}"))?;
+    a7gent::fleet::bind_run_to_device(&mut store, run_id, &device.id)
+        .map_err(|e| format!("绑定设备失败: {e}"))?;
+
+    let mut supervisor = RunSupervisor::new(store, run_id, device.id.clone());
+    let config = supervisor
+        .load_config()
+        .map_err(|e| format!("读取执行配置失败: {e}"))?;
+    let plan = supervisor
+        .load_plan()
+        .map_err(|e| format!("读取计划失败: {e}"))?;
+    let provider = config.runtime_snapshot.provider.as_str();
+    let drive_options = DriveOptions {
+        approve,
+        accept,
+        parallel,
+        real: provider == "codex",
+        claude: provider == "claude",
+        cwd: config.workspace.clone(),
+        approve_plan: false,
+    };
+
+    let _lock = WorkspaceLock::acquire(&plan, &config.workspace)
+        .map_err(|e| format!("工作区锁获取失败: {e}"))?;
+    println!("worker {}({}) 接管 Run {run_id}", device.name, device.id);
+    let final_state = drive_supervisor(&mut supervisor, &plan, &drive_options)?;
+    println!("Run {run_id}");
+    print_tasks(supervisor.store(), &plan, run_id);
+    print_timeline(supervisor.store(), run_id);
+    match final_state {
+        Some(RunState::Accepted) => println!("\n结果: 已验收"),
+        Some(RunState::Blocked) => println!("\n结果: 等待确认（未完成）"),
+        Some(RunState::Failed) => println!("\n结果: Failed"),
+        Some(state) => println!("\n结果: {state:?}"),
+        None => println!("\n结果: 未知"),
+    }
+    Ok(())
 }
 
 fn run_command(args: &[String]) -> Result<(), String> {

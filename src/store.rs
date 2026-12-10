@@ -386,6 +386,25 @@ impl Store {
         Ok(())
     }
 
+    /// 以稳定 device id 为键 upsert；name 仅显示（D6），可被后续调用更新。
+    pub fn upsert_device(&mut self, device: &Device) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO devices (id, name, created_at, last_seen_at, capabilities_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                device.id,
+                device.name,
+                device.created_at,
+                device.last_seen_at,
+                json(&device.capabilities),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn device_by_name(&self, name: &str) -> StoreResult<Option<Device>> {
         self.conn
             .query_row(
@@ -499,7 +518,7 @@ impl Store {
             )?
             .filter(|owner| !owner.is_empty());
         if let Some(owner) = lease_owner {
-            if owner != device_id && owner != device.name {
+            if owner != device_id {
                 return Err(StoreError::DeviceLeaseConflict {
                     run_id: run_id.to_string(),
                     lease_owner: owner,
