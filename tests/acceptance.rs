@@ -25,7 +25,24 @@ fn minimal_workspace() -> tempfile::TempDir {
 
 fn new_run(store: &mut Store, plan: &Plan) -> RunId {
     let run = RunId::new();
-    store.create_run(run, plan, RunState::Draft).unwrap();
+    // 验收测试用脚本化执行器扮演 demo provider；落 demo 快照让引擎对
+    // `diff` 门禁启用 demo 兼容回退（生产路径仍只认受管 git_diff）。
+    store
+        .create_run_with_config(
+            run,
+            plan,
+            RunState::Draft,
+            None,
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
+            }),
+            None,
+        )
+        .unwrap();
     run
 }
 
@@ -1055,7 +1072,7 @@ fn c4_panicking_task_does_not_kill_others() {
     }
     struct F;
     impl ExecutorFactory for F {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &a7gent::plan::TaskSpec) -> Box<dyn Executor + Send> {
             Box::new(Panicky)
         }
     }
@@ -1165,7 +1182,28 @@ fn cli_approve_completes_bug_fix_with_two_human_gates() {
 
 #[test]
 fn cli_approve_completes_feature_with_two_human_gates() {
-    let output = run_cli_with_approve("feature");
+    // F-3/D9：feature 模板不再默认 cargo，必须先 provision 一份 checks.cfg。
+    let workspace = minimal_workspace();
+    std::fs::write(
+        workspace.path().join("checks.cfg"),
+        r#"{"test":"true","lint":"true","build":"true"}"#,
+    )
+    .unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args([
+            "run",
+            "feature",
+            "验证连续人工门禁",
+            "--yes",
+            "--approve",
+            "--accept",
+            "--cwd",
+        ])
+        .arg(workspace.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .expect("CLI feature 应能启动");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1335,6 +1373,8 @@ fn prepare_resumeable_investigation(dir: &Path, workspace: &Path) -> (std::path:
                 provider: "demo".into(),
                 supports_mailbox: false,
                 supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
             }),
             None,
         )

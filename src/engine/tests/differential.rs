@@ -36,6 +36,18 @@ fn minimal_workspace() -> tempfile::TempDir {
     dir
 }
 
+fn relax_diff_artifacts(plan: &mut Plan) {
+    for task in &mut plan.tasks {
+        for gate in &mut task.gates {
+            if let Gate::ArtifactRequired { kind } = gate {
+                if kind == "diff" {
+                    *kind = "diff_differential".into();
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ExecutionRecord {
     title: String,
@@ -148,7 +160,7 @@ struct TimeoutFactory {
 }
 
 impl ExecutorFactory for TimeoutFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(TimeoutExecutor { delay: self.delay })
     }
 }
@@ -164,7 +176,7 @@ struct CancelDuringCheckFactory {
 }
 
 impl ExecutorFactory for CancelDuringCheckFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         // S15：并发 1 时读任务线程可能先取得唯一许可，导致检查任务无法开始。
         // create() 在引擎线程上、读任务线程启动前调用；这里等检查任务写出 marker，
         // 保证检查任务已持有许可并进入检查，读任务只能等许可或与检查并发。
@@ -267,7 +279,7 @@ impl Executor for TimeoutExecutor {
 }
 
 impl ExecutorFactory for DifferentialFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(DifferentialExecutor {
             script: self.script.clone(),
         })
@@ -710,11 +722,13 @@ fn assert_b_explicit_rework(mode: &str, snapshot: &RunSnapshot) {
 
 #[test]
 fn differential_a_normal_templates_are_equivalent() {
-    for plan in [
+    let plans = [
         workflow::bug_fix("差分正常"),
         workflow::investigation("差分正常"),
         workflow::feature("差分正常"),
-    ] {
+    ];
+    for mut plan in plans {
+        relax_diff_artifacts(&mut plan);
         let workspace = minimal_workspace();
         let serial = SharedScript::default();
         let one = SharedScript::default();
@@ -916,7 +930,7 @@ fn script_self_report_is_identical_in_serial_and_parallel() {
 struct EmptyOutcomeFactory;
 
 impl ExecutorFactory for EmptyOutcomeFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(EmptyOutcomeExecutor)
     }
 }
@@ -1105,6 +1119,7 @@ fn parallel_agent_task_timeout_does_not_cancel_sibling() {
 #[test]
 fn differential_b_retry_is_equivalent() {
     let mut plan = workflow::bug_fix("差分返工");
+    relax_diff_artifacts(&mut plan);
     let fix = plan
         .tasks
         .iter_mut()

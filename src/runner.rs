@@ -47,6 +47,23 @@ pub fn run_check_cancellable(
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // 项目检查配置派生命令的环境约束（D9）：`Some` 时不再继承宿主全量环境，
+    // 而是「最小必需环境（PATH/HOME）∪ 白名单」。白名单条目形如 `KEY=VALUE`。
+    if let Some(whitelist) = &spec.env_whitelist {
+        cmd.env_clear();
+        for key in ["PATH", "HOME"] {
+            if let Ok(value) = std::env::var(key) {
+                cmd.env(key, value);
+            }
+        }
+        for entry in whitelist {
+            if let Some((key, value)) = entry.split_once('=') {
+                if !key.trim().is_empty() {
+                    cmd.env(key, value);
+                }
+            }
+        }
+    }
     // 独立进程组：超时时能连同子进程（如 `sleep`）一起杀掉，
     // 否则只杀 sh，子进程仍占着管道，wait_with_output 会一直阻塞。
     cmd.process_group(0);
@@ -245,6 +262,7 @@ pub fn run_script_cancellable(
         check_id: "script".into(),
         command: body.to_string(),
         timeout_secs,
+        env_whitelist: None,
     };
     let run = run_check_cancellable(&spec, cwd, 0, cancel);
     let mut missing = Vec::new();
@@ -283,6 +301,7 @@ mod tests {
             check_id: "t".into(),
             command: command.into(),
             timeout_secs: 10,
+            env_whitelist: None,
         }
     }
 
@@ -363,5 +382,18 @@ mod tests {
         std::fs::write(dir.path().join("marker.txt"), "x").unwrap();
         let run = run_check(&spec("test -f marker.txt"), dir.path(), 1);
         assert!(run.result.passed, "应在指定 cwd 内执行");
+    }
+
+    #[test]
+    fn env_whitelist_constrains_child_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        // 父进程故意污染 SECRET；子进程必须看不到它，只能看到白名单 MARKER。
+        std::env::set_var("SECRET", "leaked-from-parent");
+        let mut s = spec("printf '%s' \"$MARKER|$SECRET\"");
+        s.env_whitelist = Some(vec!["MARKER=whitelisted".to_string()]);
+        let run = run_check(&s, dir.path(), 1);
+        std::env::remove_var("SECRET");
+        assert!(run.result.passed, "{}", run.output);
+        assert_eq!(run.output.trim(), "whitelisted|");
     }
 }

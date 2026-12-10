@@ -186,6 +186,20 @@ fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
     }
 
     let path = request.path.as_str();
+    // GET 读端点也做 Host/Origin 校验（D10）：artifact/events/snapshot 含有源码
+    // diff、报告内容与活动细节，`/runs` 与 `/devices` 会枚举全库 Run/设备，
+    // DNS rebinding 下可被跨源枚举。`/runs/` 子路径与列表端点一起纳入校验，忽略
+    // `/health` 与静态页面。
+    if request.method.as_str() == "GET"
+        && (path == "/runs" || path == "/devices" || path.starts_with("/runs/"))
+        && !validate_get_origin(&request, ctx)
+    {
+        return respond_json_status(
+            &mut stream,
+            403,
+            serde_json::json!({ "ok": false, "error": "拒绝跨站读请求" }),
+        );
+    }
     match (request.method.as_str(), path) {
         ("GET", "/health") => respond_json(
             &mut stream,
@@ -215,6 +229,13 @@ fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
         ("GET", p) if p.starts_with("/runs/") && p.ends_with("/device") => {
             let id = p.trim_start_matches("/runs/").trim_end_matches("/device");
             run_device(&mut stream, &ctx.db_path, id)
+        }
+        ("GET", p) if p.starts_with("/runs/") && p.contains("/artifacts/") => {
+            let rest = p.trim_start_matches("/runs/");
+            let Some((raw_id, artifact_id)) = rest.split_once("/artifacts/") else {
+                return respond(&mut stream, 400, "text/plain", "malformed artifact path");
+            };
+            artifact_read(&mut stream, &ctx.db_path, raw_id, artifact_id)
         }
         ("GET", p) if p.starts_with("/runs/") && p.ends_with("/snapshot") => {
             let id = p.trim_start_matches("/runs/").trim_end_matches("/snapshot");
@@ -427,8 +448,12 @@ fn write_action(
     } else {
         None
     };
+    if action == "mailbox" {
+        let delivery = mailbox_response.expect("mailbox response computed above");
+        return respond_json_status(stream, 200, delivery);
+    }
 
-    let result: Result<(), crate::control::ControlError> = match action {
+    let result: Result<crate::store::ControlCommand, crate::control::ControlError> = match action {
         "approve" => {
             let Some(task) = body
                 .get("task_id")
@@ -445,6 +470,19 @@ fn write_action(
             crate::control::approve(&mut store, run_id, task, by, reason)
         }
         "accept" => crate::control::accept(&mut store, run_id),
+        "approve_reproduction" => {
+            let Some(command) = body.get("command").and_then(|value| value.as_str()) else {
+                return respond(stream, 400, "text/plain", "command required");
+            };
+            if command.trim().is_empty() {
+                return respond(stream, 400, "text/plain", "command required");
+            }
+            let by = body
+                .get("approved_by")
+                .and_then(|value| value.as_str())
+                .unwrap_or("ui");
+            crate::control::approve_reproduction_command(&mut store, run_id, command, by)
+        }
         "cancel" => {
             let reason = body
                 .get("reason")
@@ -453,22 +491,25 @@ fn write_action(
             crate::control::cancel(&mut store, run_id, reason, &ctx.cancels)
         }
         "pause" => crate::control::pause(&mut store, run_id),
-        "resume" => crate::control::resume(&mut store, run_id),
-        "mailbox" => Ok(()),
+        "resume" | "wake" => crate::control::wake(&mut store, run_id),
         _ => return respond(stream, 404, "text/plain", "unknown action"),
     };
 
     match result {
-        Ok(()) => {
-            if let Some(delivery) = mailbox_response {
-                return respond_json_status(stream, 200, delivery);
-            }
+        Ok(command) => {
             // 回传操作后的真实状态，便于调用方确认写操作生效。
-            let state = store.run_state(run_id).ok().flatten();
             respond_json_status(
                 stream,
                 200,
-                serde_json::json!({ "ok": true, "state": state }),
+                serde_json::json!({
+                    "ok": true,
+                    "command": {
+                        "id": command.id,
+                        "kind": command.kind,
+                        "state": command.state.as_str(),
+                    },
+                    "state": store.run_state(run_id).ok().flatten(),
+                }),
             )
         }
         Err(crate::control::ControlError::NotFound(msg)) => respond_json_status(
@@ -492,6 +533,18 @@ fn write_action(
 /// 从请求行里取 Host（请求对象未保存 Host 时，回退到 bind 地址的主机名）。
 fn request_host(request: &Request) -> String {
     request.host.clone().unwrap_or_default()
+}
+
+/// GET 读端点的 Host/Origin 校验（D10），复用 write_action 的同一套规则：
+/// Origin 存在时必须与 Host 一致；回环绑定时 Host 必须是回环或 bind 主机。
+fn validate_get_origin(request: &Request, ctx: &ServerCtx) -> bool {
+    if let Some(origin) = &request.origin {
+        let expected_host = request_host(request);
+        if !origin_is_same(origin, &expected_host) {
+            return false;
+        }
+    }
+    !(ctx.bind_is_loopback && !host_is_loopback_or_bind(&request_host(request), &ctx.bind_host))
 }
 
 fn origin_is_same(origin: &str, host: &str) -> bool {
@@ -550,6 +603,41 @@ fn respond_control_error(
 
 /// 超过阈值的内联内容替换为占位，避免事件流被大 payload 拖慢。
 const DETAIL_LIMIT: usize = 4096;
+
+/// 产物/diff 阅读端点：只收不透明 artifact_id，服务端按 per-row root + D1 读一次校验。
+/// 绝不接受客户端传路径（D10）。
+fn artifact_read(
+    stream: &mut TcpStream,
+    db: &PathBuf,
+    raw_run_id: &str,
+    raw_artifact_id: &str,
+) -> std::io::Result<()> {
+    let run_id: RunId = match raw_run_id.parse() {
+        Ok(id) => id,
+        Err(_) => return respond(stream, 400, "text/plain", "invalid run id"),
+    };
+    let artifact_id: crate::domain::ArtifactId = match raw_artifact_id.parse() {
+        Ok(id) => id,
+        Err(_) => return respond(stream, 400, "text/plain", "invalid artifact id"),
+    };
+    let store = match open(db) {
+        Ok(s) => s,
+        Err(e) => return respond(stream, 500, "text/plain", &e.to_string()),
+    };
+    let (record, bytes) = match store.read_artifact(artifact_id) {
+        Ok(v) => v,
+        Err(e) => return respond(stream, 404, "text/plain", &e.to_string()),
+    };
+    // 验证 artifact 确实属于声明的 run（防止跨 Run 泄露）
+    if record.run_id != run_id {
+        return respond(stream, 404, "text/plain", "artifact not found");
+    }
+    let mime = match record.kind.as_str() {
+        "git_diff" => "text/plain; charset=utf-8",
+        _ => "text/plain; charset=utf-8",
+    };
+    respond(stream, 200, mime, &String::from_utf8_lossy(&bytes))
+}
 
 fn slim(detail: &serde_json::Value) -> serde_json::Value {
     let text = detail.to_string();
@@ -650,6 +738,46 @@ fn snapshot(stream: &mut TcpStream, db: &PathBuf, raw_id: &str) -> std::io::Resu
     let events = store.events(run_id).unwrap_or_default();
     let last_seq = events.last().map(|e| e.sequence).unwrap_or(0);
 
+    // 控制命令三态（D10）：最近的控制命令供 UI 显示。
+    let control_commands: Vec<serde_json::Value> = store
+        .control_commands_for_run(run_id, crate::store::ControlCommandState::Accepted)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            store
+                .control_commands_for_run(run_id, crate::store::ControlCommandState::Applied)
+                .unwrap_or_default(),
+        )
+        .chain(
+            store
+                .control_commands_for_run(run_id, crate::store::ControlCommandState::Rejected)
+                .unwrap_or_default(),
+        )
+        .map(|cmd| {
+            serde_json::json!({
+                "id": cmd.id,
+                "kind": cmd.kind,
+                "target_task": cmd.target_task.map(|t| t.to_string()),
+                "target_generation": cmd.target_generation,
+                "target_attempt": cmd.target_attempt,
+                "state": cmd.state.as_str(),
+                "reject_reason": cmd.reject_reason,
+                "created_at": cmd.created_at,
+                "applied_at": cmd.applied_at,
+            })
+        })
+        .collect();
+
+    // owner 在线状态（D10）：从 fleet 设备绑定取 last_seen_at。
+    let owner_online = match crate::fleet::device_of_run(&store, run_id) {
+        Ok(Some(device)) => serde_json::json!({
+            "device_id": device.id,
+            "name": device.name,
+            "last_seen_at": device.last_seen_at,
+        }),
+        _ => serde_json::json!(null),
+    };
+
     // 首屏补空白：只带活动事件（不含状态机迁移），最多 50 条。
     let recent: Vec<serde_json::Value> = events
         .iter()
@@ -682,6 +810,8 @@ fn snapshot(stream: &mut TcpStream, db: &PathBuf, raw_id: &str) -> std::io::Resu
             "tasks": tasks,
             "recent_events": recent,
             "last_sequence": last_seq,
+            "owner_online": owner_online,
+            "control_commands": control_commands,
         }),
     )
 }

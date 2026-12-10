@@ -279,6 +279,8 @@ struct ThreadBackend<'factory> {
     deadline: i64,
     tx: Option<std::sync::mpsc::Sender<ThreadMessage>>,
     rx: std::sync::mpsc::Receiver<ThreadMessage>,
+    activity_tx: std::sync::mpsc::Sender<(TaskId, crate::runtime::ProcessEvent)>,
+    activity_rx: std::sync::mpsc::Receiver<(TaskId, crate::runtime::ProcessEvent)>,
     permits: std::sync::Arc<std::sync::Mutex<usize>>,
     registrations: std::collections::BTreeMap<TaskId, crate::executor::CancelRegistration>,
     cancels: std::collections::BTreeMap<TaskId, crate::executor::CancelToken>,
@@ -447,6 +449,17 @@ type ThreadMessage = (
     Option<DiffWindow>,
 );
 
+/// 并行执行线程把过程事件转发给驱动线程的 mpsc（D7）。
+struct ActivityForwarder {
+    tx: std::sync::mpsc::Sender<(TaskId, crate::runtime::ProcessEvent)>,
+}
+
+impl crate::runtime::ProcessSink for ActivityForwarder {
+    fn on_event(&mut self, task_id: TaskId, event: &crate::runtime::ProcessEvent) {
+        let _ = self.tx.send((task_id, event.clone()));
+    }
+}
+
 impl<'factory> ThreadBackend<'factory> {
     fn new(
         factory: &'factory (dyn crate::executor::ExecutorFactory + Sync),
@@ -454,11 +467,14 @@ impl<'factory> ThreadBackend<'factory> {
         deadline: i64,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (activity_tx, activity_rx) = std::sync::mpsc::channel();
         Self {
             factory,
             deadline,
             tx: Some(tx),
             rx,
+            activity_tx,
+            activity_rx,
             permits: std::sync::Arc::new(std::sync::Mutex::new(max_threads.max(1))),
             registrations: Default::default(),
             cancels: Default::default(),
@@ -494,7 +510,7 @@ impl<'factory> ThreadBackend<'factory> {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
             );
-            let mut sink_events = Vec::new();
+            let activity_tx = self.activity_tx.clone();
             let poller = engine.spawn_cancellation_poller(cancel.clone());
             // Script 节点只能在工作目录下执行；与串行路径共用同一校验。
             let ws = engine.script_workspace(&task)?;
@@ -513,18 +529,19 @@ impl<'factory> ThreadBackend<'factory> {
                         Engine::run_script_body(&task, timeout_secs, &ws, &rerun, &cancel);
                     deadline.disarm();
                     drop(poller);
-                    sink_events.push((id, event));
+                    let _ = activity_tx.send((id, event));
                     // 先释放槽位，再回传结果：与 Agent 线程一致。
                     release_permit(&permits);
-                    let _ = tx.send((id, exec_id, Ok((outcome, sink_events)), mailbox, None));
+                    let _ = tx.send((id, exec_id, Ok((outcome, Vec::new())), mailbox, None));
                 })
                 .map_err(|e| EngineError::Store(format!("无法创建脚本线程: {e}")))?;
             self.threads.push((id, thread));
             return Ok(());
         }
 
-        let exec = self.factory.create();
+        let exec = self.factory.create(&task);
         let supports_cancel = exec.supports_cancel();
+        let activity_tx = self.activity_tx.clone();
         let diff_ws = engine
             .workspace
             .clone()
@@ -544,7 +561,7 @@ impl<'factory> ThreadBackend<'factory> {
             .spawn(move || {
                 acquire_permit(&permits);
                 let mut exec = exec;
-                let mut buf = crate::runtime::CollectingSink::default();
+                let mut forwarder = ActivityForwarder { tx: activity_tx };
                 let cancel_inner = cancel.clone();
                 let deadline =
                     crate::executor::spawn_deadline_watch(cancel_inner.clone(), task_timeout_secs);
@@ -557,7 +574,7 @@ impl<'factory> ThreadBackend<'factory> {
                     exec.execute_full(
                         &task,
                         &upstream,
-                        &mut buf,
+                        &mut forwarder,
                         &cancel_inner,
                         mailbox_session.receiver(),
                     )
@@ -566,7 +583,7 @@ impl<'factory> ThreadBackend<'factory> {
                 // 看门狗触发的取消是超时：失败原因必须写明时限，写法与串行路径相同。
                 let timed_out = deadline.timed_out();
                 let payload = match result {
-                    Ok(Ok(outcome)) => Ok((outcome, buf.events)),
+                    Ok(Ok(outcome)) => Ok((outcome, Vec::new())),
                     Ok(Err(e)) if timed_out => {
                         Err(format!("超过 {task_timeout_secs} 秒任务时限；{e}"))
                     }
@@ -661,7 +678,7 @@ impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
     fn next_finished(
         &mut self,
         engine: &mut Engine<'_>,
-        _sink: &mut dyn crate::runtime::ProcessSink,
+        sink: &mut dyn crate::runtime::ProcessSink,
         _report: &mut StepReport,
     ) -> Result<Option<FinishedJob>, EngineError> {
         // 本波任务按计划顺序排列；plan 不可变、pending 只缩不增，无需每轮重算。
@@ -673,6 +690,11 @@ impl<'factory> ExecutionBackend for ThreadBackend<'factory> {
             .filter(|id| self.pending.contains(id))
             .collect();
         loop {
+            // 每个 20ms 醒隙 drain 一次活动事件，驱动线程是唯一落库写者。
+            while let Ok((task_id, event)) = self.activity_rx.try_recv() {
+                sink.on_event(task_id, &event);
+                engine.record_activity(task_id, &event)?;
+            }
             if let Some(&task_id) = order.iter().find(|id| self.pending.contains(id)) {
                 if let Some((_, exec_id, payload, mailbox, diff_window)) =
                     self.results.remove(&task_id)
@@ -945,6 +967,37 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// 应用该 Run 已接受的 control 命令（pause/wake），由 drive 循环每波调用。
+    pub fn apply_control_commands(&mut self) -> Result<(), EngineError> {
+        crate::control::apply_pending(self.store, self.run_id)
+            .map(|_| ())
+            .map_err(|error| EngineError::Store(error.to_string()))
+    }
+
+    /// 驱动线程把执行线程经 mpsc 送达的过程事件即时落库（D7）。
+    ///
+    /// 唯一写者 = 驱动循环自身；执行线程只管发 channel，不直接碰 Store。
+    pub fn record_activity(
+        &mut self,
+        task_id: TaskId,
+        event: &crate::runtime::ProcessEvent,
+    ) -> Result<(), EngineError> {
+        self.store.append_event(
+            self.run_id,
+            Some(task_id),
+            "agent",
+            "task.activity",
+            serde_json::json!({
+                "seq": event.seq,
+                "activity": event.activity,
+                "summary": event.summary,
+                "detail": event.detail,
+            }),
+            (self.clock)(),
+        )?;
+        Ok(())
+    }
+
     /// 释放租约。
     pub fn release_lease(&mut self) -> Result<(), EngineError> {
         if let Some(lease) = self.lease.take() {
@@ -1138,6 +1191,7 @@ impl<'a> Engine<'a> {
                 check_id: link.check_id.clone(),
                 command: link.command.clone(),
                 timeout_secs: 600,
+                env_whitelist: None,
             };
             if let Some(existing) = specs
                 .iter_mut()
@@ -1184,13 +1238,63 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// 当前执行冻结的 `spec_hash`：只冻结本任务的检查列表（命令/标识/超时），
+    /// 不含执行期工作区读值。
+    fn spec_hash_for(task: &crate::plan::TaskSpec) -> String {
+        crate::store::sha256_hex(
+            serde_json::to_vec(&task.checks)
+                .unwrap_or_else(|_| Vec::new())
+                .as_slice(),
+        )
+    }
+
+    /// 当前执行冻结的 `tree_hash`：git HEAD tree（受检树的稳定快照）。
+    /// 非 git 仓库用稳定哨兵，避免把「无 git」误当作本仓库的树变更。
+    fn tree_hash_for(&self) -> String {
+        let git_tree = self.workspace.as_ref().and_then(|ws| {
+            let out = Command::new("git")
+                .args(["rev-parse", "HEAD^{tree}"])
+                .current_dir(ws)
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        });
+        crate::store::sha256_hex(
+            format!("git:{}", git_tree.as_deref().unwrap_or("no-repo")).as_bytes(),
+        )
+    }
+
+    /// 冻结本次派发的有效代：tree/spec 与（可选的）baseline 快照落到
+    /// `execution_versions`，缺行/哨兵才表示 legacy-unverified。
+    fn freeze_execution_for(
+        &mut self,
+        task: &crate::plan::TaskSpec,
+        exec: &crate::domain::ExecutionId,
+        baseline_blob: Option<serde_json::Value>,
+    ) -> Result<(), EngineError> {
+        let tree_hash = self.tree_hash_for();
+        let spec_hash = Self::spec_hash_for(task);
+        let blob = baseline_blob.map(|value| value.to_string());
+        self.store.freeze_execution(
+            exec,
+            &tree_hash,
+            &spec_hash,
+            blob.as_deref(),
+            false,
+            (self.clock)(),
+        )?;
+        Ok(())
+    }
+
     /// Core 自己采集任务要求的 diff 工件：`git status --porcelain` + `git diff`。
     /// Agent 的最终回复只是自述，不能当作 diff。
     ///
     /// 指纹可比且未变化时不产出；指纹不同或不可比时，回退到
     /// `git status --porcelain` 非空才产出。两条执行路径共用该规则。
     fn core_diff_evidence(
-        &self,
+        &mut self,
         task: &crate::plan::TaskSpec,
         exec: &crate::domain::ExecutionId,
         diff_window: Option<DiffWindow>,
@@ -1218,14 +1322,25 @@ impl<'a> Engine<'a> {
         }
         let mut evidence = crate::domain::AgentEvidence::default();
         if status.status.success() && diff.status.success() {
+            let text = format!(
+                "== git status --porcelain ==\n{status_text}\n== git diff ==\n{}",
+                String::from_utf8_lossy(&diff.stdout)
+            );
+            let bytes = text.clone().into_bytes();
+            let record = self.store.write_artifact_at(
+                ws,
+                exec,
+                "git_diff",
+                &bytes,
+                None,
+                None,
+                (self.clock)(),
+            )?;
             evidence.artifacts.push(crate::domain::Artifact {
-                id: crate::domain::ArtifactId::new(),
+                id: record.id,
                 task_id: exec.task_id,
-                kind: "diff".into(),
-                reference: format!(
-                    "== git status --porcelain ==\n{status_text}\n== git diff ==\n{}",
-                    String::from_utf8_lossy(&diff.stdout)
-                ),
+                kind: "git_diff".into(),
+                reference: text,
                 attempt: exec.attempt,
             });
         }
@@ -1655,6 +1770,7 @@ impl<'a> Engine<'a> {
             .clone();
         self.transition_task(id, TaskState::Ready, "依赖满足", report)?;
         let exec_id = self.begin_execution(id)?;
+        self.freeze_execution_for(&task, &exec_id, None)?;
         let cancel = crate::executor::CancelToken::new();
         self.sync_cancellation(&cancel);
         #[cfg(test)]
@@ -1695,7 +1811,7 @@ impl<'a> Engine<'a> {
         report: &mut StepReport,
     ) -> Result<Settled, EngineError> {
         self.record_prefix_delivery(job.task.id, &job.mailbox)?;
-        let (outcome, events) = match result {
+        let (mut outcome, events) = match result {
             Ok(outcome) => outcome,
             Err(reason) => {
                 if !self.commit_task(
@@ -1718,6 +1834,27 @@ impl<'a> Engine<'a> {
         if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
             return Ok(Settled::Aborted);
         }
+
+        if !outcome.self_report.trim().is_empty() {
+            if let Some(workspace) = self.workspace.as_deref() {
+                self.store.write_artifact_at(
+                    workspace,
+                    &job.exec_id,
+                    "text_report",
+                    outcome.self_report.as_bytes(),
+                    None,
+                    None,
+                    (self.clock)(),
+                )?;
+            }
+        }
+
+        // 受管类型只由 Core 写；Agent 提供的同名 artifact 不进入证据，
+        // 防止把自述内容洗白成 `git_diff` / `text_report`。
+        outcome
+            .evidence
+            .artifacts
+            .retain(|artifact| !matches!(artifact.kind.as_str(), "git_diff" | "text_report"));
 
         let mut engine_evidence = crate::domain::AgentEvidence::default();
         let check_runs = self.run_task_checks(&job.task, &job.exec_id, &job.links, &job.cancel)?;
@@ -1748,13 +1885,7 @@ impl<'a> Engine<'a> {
         self.merge_reproduction_links_into(&mut merged, &job.links)?;
         let is_script = matches!(job.task.kind, crate::plan::TaskKind::Script { .. });
         let mut engine_increment = engine_evidence;
-        if !is_script
-            && !outcome
-                .evidence
-                .artifacts
-                .iter()
-                .any(|artifact| artifact.kind == "diff")
-        {
+        if !is_script {
             let core = self.core_diff_evidence(&job.task, &job.exec_id, job.diff_window)?;
             engine_increment.artifacts.extend(core.artifacts);
         }
@@ -1807,7 +1938,23 @@ impl<'a> Engine<'a> {
             (self.clock)(),
         )?;
 
-        match gate::evaluate(&job.task.gates, &merged, job.exec_id) {
+        let baseline_blob = self.baseline_blob_for(&job.links)?;
+        if baseline_blob.is_some() {
+            self.freeze_execution_for(&job.task, &job.exec_id, baseline_blob)?;
+        }
+
+        let typed_artifacts = self.store.typed_artifacts_for_execution(&job.exec_id)?;
+        let demo_diff = self
+            .store
+            .run_runtime_snapshot(self.run_id)?
+            .is_some_and(|snapshot| snapshot.provider == "demo");
+        match gate::evaluate_typed(
+            &job.task.gates,
+            &merged,
+            job.exec_id,
+            &typed_artifacts,
+            demo_diff,
+        ) {
             Ok(()) => {
                 if self.commit_task(
                     &job.exec_id,
@@ -1946,6 +2093,31 @@ impl<'a> Engine<'a> {
             serde_json::json!({ "workflow": self.plan.workflow }),
             (self.clock)(),
         )?;
+        // D9：批准时读取并冻结 checks.cfg；配置命令过同一条风险关卡。
+        // 已由 CLI（feature 模板）在创建 Run 时冻结过的，此处绝不重读工作区——
+        // 这封死「生成计划后、批准前改 checks.cfg 洗白命令」的窗口（F-3）。
+        if let Some(existing) = self.store.run_runtime_snapshot(self.run_id)? {
+            if existing.checks_cfg_hash.is_empty() {
+                if let Some(workspace) = self.workspace.as_deref() {
+                    let loaded = crate::checks::load(workspace).map_err(|error| {
+                        EngineError::Store(format!("读取检查配置失败: {error}"))
+                    })?;
+                    let hash = match &loaded {
+                        Some(config) => {
+                            if let Some((phase, command, hit)) = config.scan_dangerous() {
+                                return Err(EngineError::Store(format!(
+                                    "检查配置 {phase} 命令 {command} {hit}"
+                                )));
+                            }
+                            config.hash()
+                        }
+                        None => String::new(),
+                    };
+                    self.store
+                        .freeze_checks_config(self.run_id, loaded.as_ref(), &hash)?;
+                }
+            }
+        }
         self.set_run_state(RunState::Ready, &mut report)?;
         Ok(())
     }
@@ -2234,17 +2406,28 @@ impl<'a> Engine<'a> {
 
         let evidence = self.store.evidence(self.run_id, task_id)?;
         let task = self.plan.task(task_id).expect("task exists").clone();
-        gate::evaluate(
-            &task.gates,
-            &evidence,
-            crate::domain::ExecutionId {
-                run_id: self.run_id,
-                task_id,
-                generation: runtime.generation,
-                attempt: runtime.attempt,
-            },
-        )
-        .map_err(|f| EngineError::Store(format!("确认后门禁仍未通过: {f:?}")))?;
+        let exec = crate::domain::ExecutionId {
+            run_id: self.run_id,
+            task_id,
+            generation: runtime.generation,
+            attempt: runtime.attempt,
+        };
+        if let Some(frozen) = self.store.effective_execution(self.run_id, task_id)? {
+            let tree_hash = self.tree_hash_for();
+            let spec_hash = Self::spec_hash_for(&task);
+            if frozen.tree_hash != tree_hash || frozen.spec_hash != spec_hash {
+                return Err(EngineError::Store(format!(
+                    "任务 {task_id} 的执行环境或检查配置已变化，需要重新验证"
+                )));
+            }
+        }
+        let typed_artifacts = self.store.typed_artifacts_for_execution(&exec)?;
+        let demo_diff = self
+            .store
+            .run_runtime_snapshot(self.run_id)?
+            .is_some_and(|snapshot| snapshot.provider == "demo");
+        gate::evaluate_typed(&task.gates, &evidence, exec, &typed_artifacts, demo_diff)
+            .map_err(|f| EngineError::Store(format!("确认后门禁仍未通过: {f:?}")))?;
 
         let mut report = StepReport {
             started: vec![],
@@ -2583,8 +2766,38 @@ impl<'a> Engine<'a> {
                                 "复现基线 {} 缺少原始失败命令",
                                 before.check_id
                             ))
-                        })?,
+                        })?
+                        .clone(),
                 };
+                if let Some((rule, detail)) = crate::risk::scan_command(&link.command) {
+                    let approved = self
+                        .store
+                        .control_commands_for_run(
+                            self.run_id,
+                            crate::store::ControlCommandState::Applied,
+                        )?
+                        .iter()
+                        .any(|command| {
+                            command.kind == "approve"
+                                && command
+                                    .payload
+                                    .as_ref()
+                                    .and_then(|payload| payload.get("target"))
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some("reproduction")
+                                && command
+                                    .payload
+                                    .as_ref()
+                                    .and_then(|payload| payload.get("command"))
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some(link.command.as_str())
+                        });
+                    if !approved {
+                        return Err(EngineError::Store(format!(
+                            "复现命令命中危险规则 {rule}（{detail}），需显式批准后才执行"
+                        )));
+                    }
+                }
                 if !links
                     .iter()
                     .any(|existing: &crate::domain::ReproductionLink| {
@@ -2598,6 +2811,48 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(links)
+    }
+
+    /// 冻结复验基线签名：命令 + cwd + env 白名单 + before 结果 + 错误签名。
+    /// 复验门禁后续按此快照判定，冻结签名变化使旧批准失效。
+    fn baseline_blob_for(
+        &self,
+        links: &[crate::domain::ReproductionLink],
+    ) -> Result<Option<serde_json::Value>, EngineError> {
+        if links.is_empty() {
+            return Ok(None);
+        }
+        let cwd = self
+            .workspace
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let mut frozen = Vec::new();
+        for link in links {
+            let evidence = self.store.evidence(self.run_id, link.task_id)?;
+            let before = evidence.checks.iter().rev().find(|check| {
+                check.task_id == Some(link.task_id)
+                    && check.attempt == link.attempt
+                    && check.check_id == link.check_id
+                    && check.phase == crate::domain::CheckPhase::Before
+                    && !check.passed
+            });
+            frozen.push(serde_json::json!({
+                "task_id": link.task_id,
+                "attempt": link.attempt,
+                "check_id": link.check_id,
+                "command": link.command,
+                "cwd": cwd,
+                "env_whitelist": [],
+                "before_passed": false,
+                "before_exit_code": before.and_then(|check| check.exit_code),
+                "error_signature": before.and_then(|check| check.output_ref.clone()),
+            }));
+        }
+        Ok(Some(serde_json::json!({
+            "version": 1,
+            "links": frozen,
+        })))
     }
 
     fn merge_reproduction_links_into(
@@ -2795,6 +3050,7 @@ pub fn drive_with_sink(
         if let Some(ttl) = renew_ttl {
             engine.renew_lease(ttl)?;
         }
+        engine.apply_control_commands()?;
         let report = engine.step_with_sink(exec, sink)?;
         let done = report.run_state.is_terminal()
             || report.run_state == RunState::Paused
@@ -2824,6 +3080,7 @@ pub fn drive_parallel_with_sink(
         if let Some(ttl) = renew_ttl {
             engine.renew_lease(ttl)?;
         }
+        engine.apply_control_commands()?;
         let report = engine.step_parallel_with_renew(factory, sink, max_threads, renew_ttl)?;
         let done = report.run_state.is_terminal()
             || report.run_state == RunState::Paused
@@ -2835,6 +3092,9 @@ pub fn drive_parallel_with_sink(
     }
     Ok(reports)
 }
+#[cfg(test)]
+#[path = "engine/tests/activity_tests.rs"]
+mod activity_tests;
 #[cfg(test)]
 #[path = "engine/tests/check_source_tests.rs"]
 mod check_source_tests;

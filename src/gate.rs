@@ -1,12 +1,21 @@
 //! 门禁求值：把"Agent 说完成了"和"有证据证明完成了"分开。
 
-use crate::domain::{CheckPhase, ExecutionId, TaskEvidence, Verdict};
+use crate::domain::{CheckPhase, ExecutionId, TaskEvidence, TaskId, Verdict};
 use crate::plan::Gate;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateFailure {
     pub gate: String,
     pub reason: String,
+}
+
+/// 门禁查证用的受管产物视图（来自 `artifacts` 表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypedArtifact {
+    pub task_id: TaskId,
+    pub generation: u64,
+    pub attempt: u32,
+    pub kind: &'static str,
 }
 
 impl GateFailure {
@@ -35,18 +44,58 @@ pub fn evaluate(
     evidence: &TaskEvidence,
     current_execution: ExecutionId,
 ) -> Result<(), Vec<GateFailure>> {
+    evaluate_typed(gates, evidence, current_execution, &[], false)
+}
+
+/// 求值门禁（受管产物版本）。
+///
+/// M14' 后 `diff` 门禁只认 `artifacts` 表里的 `git_diff`，不再用
+/// `tasks.evidence` JSON 里 Agent 可写的产物载荷。其它 artifact 门禁仍从
+/// 结构化 evidence 读取。
+pub fn evaluate_typed(
+    gates: &[Gate],
+    evidence: &TaskEvidence,
+    current_execution: ExecutionId,
+    typed_artifacts: &[TypedArtifact],
+    allow_demo_diff: bool,
+) -> Result<(), Vec<GateFailure>> {
     let mut failures = Vec::new();
     let current_attempt = current_execution.attempt;
 
     for gate in gates {
         let result = match gate {
-            Gate::ArtifactRequired { kind } => evidence
-                .artifacts
-                .iter()
-                .filter(|a| a.attempt == current_attempt)
-                .find(|a| &a.kind == kind)
-                .map(|_| ())
-                .ok_or_else(|| GateFailure::new(format!("artifact:{kind}"), "缺少必需产物")),
+            Gate::ArtifactRequired { kind } => {
+                let present = if kind == "diff" {
+                    let typed_diff = typed_artifacts.iter().any(|artifact| {
+                        artifact.task_id == current_execution.task_id
+                            && artifact.generation == current_execution.generation
+                            && artifact.attempt == current_attempt
+                            && artifact.kind == "git_diff"
+                    });
+                    let demo_diff = allow_demo_diff
+                        && evidence
+                            .artifacts
+                            .iter()
+                            .filter(|a| a.attempt == current_attempt)
+                            .any(|a| a.kind == "diff");
+                    let legacy_diff = typed_artifacts.is_empty()
+                        && evidence
+                            .artifacts
+                            .iter()
+                            .filter(|a| a.attempt == current_attempt)
+                            .any(|a| artifact_kind_matches(kind, &a.kind));
+                    typed_diff || demo_diff || legacy_diff
+                } else {
+                    evidence
+                        .artifacts
+                        .iter()
+                        .filter(|a| a.attempt == current_attempt)
+                        .any(|a| artifact_kind_matches(kind, &a.kind))
+                };
+                present
+                    .then_some(())
+                    .ok_or_else(|| GateFailure::new(format!("artifact:{kind}"), "缺少必需产物"))
+            }
             Gate::CommandCheck { check_id, trust } => {
                 // 取最新一条：重试后旧记录不能掩盖本次失败。
                 // `EngineOnly` 下 Agent 自报的检查不参与判定（P0-2）。
@@ -219,6 +268,16 @@ pub fn evaluate(
     }
 }
 
+/// M14' 后引擎采集的 diff 以 `git_diff` 类型落受管存储；计划仍使用稳定
+/// 门禁标识 `diff`。其它产物类型保持完全匹配。
+fn artifact_kind_matches(required: &str, actual: &str) -> bool {
+    if required == "diff" {
+        actual == "git_diff"
+    } else {
+        actual == required
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +290,25 @@ mod tests {
             generation: 0,
             attempt,
         }
+    }
+
+    #[test]
+    fn diff_gate_accepts_typed_git_diff() {
+        let gates = vec![Gate::ArtifactRequired {
+            kind: "diff".into(),
+        }];
+        let mut e = TaskEvidence {
+            review_subject_execution: Some(execution(0)),
+            ..Default::default()
+        };
+        e.artifacts.push(Artifact {
+            id: ArtifactId::new(),
+            task_id: TaskId::new(),
+            kind: "git_diff".into(),
+            reference: "sha256".into(),
+            attempt: 0,
+        });
+        assert!(evaluate(&gates, &e, execution(0)).is_ok());
     }
 
     fn review_evidence(reviewer: ExecutionId) -> TaskEvidence {
@@ -249,10 +327,11 @@ mod tests {
     }
 
     fn artifact(kind: &str) -> Artifact {
+        let stored_kind = if kind == "diff" { "git_diff" } else { kind };
         Artifact {
             id: ArtifactId::new(),
             task_id: TaskId::new(),
-            kind: kind.into(),
+            kind: stored_kind.into(),
             reference: "ref://x".into(),
             attempt: 0,
         }

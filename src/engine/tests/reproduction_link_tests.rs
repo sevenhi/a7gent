@@ -5,7 +5,13 @@ use crate::plan::{Gate, Plan, TaskSpec};
 use crate::store::Store;
 
 fn workspace() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
+    let dir = tempfile::tempdir().unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .output()
+        .expect("git init");
+    dir
 }
 
 struct MapFactory {
@@ -13,7 +19,7 @@ struct MapFactory {
 }
 
 impl crate::executor::ExecutorFactory for MapFactory {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         let mut exec = crate::executor::ScriptedExecutor::new();
         for (title, outcome) in &self.outcomes {
             exec = exec.with(title, outcome.clone());
@@ -523,5 +529,148 @@ fn engine_accepts_upstream_attempt_two_on_first_verification_attempt() {
     assert_eq!(
         store.task_state(run, verify_id).unwrap(),
         Some(TaskState::Succeeded)
+    );
+}
+
+#[test]
+fn dangerous_reproduction_command_is_rejected_before_replay() {
+    let ws = workspace();
+    let repro = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+    let repro_id = repro.id;
+    let verify = TaskSpec::new("verify", "dev", Access::Read)
+        .depends_on(repro_id)
+        .reproduction_source(repro_id)
+        .gate(Gate::ReproductionChanged {
+            check_id: "repro".into(),
+        });
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![repro, verify],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    engine.approve_plan().unwrap();
+    let mut repro_exec = crate::executor::ScriptedExecutor::new().with(
+        "repro",
+        crate::executor::outcome()
+            .check("repro", CheckPhase::Before, false)
+            .reproduction_command("repro", "rm -rf /"),
+    );
+    engine.step(&mut repro_exec).unwrap();
+    // 复验派发时引擎必须先过 risk 关卡再重放失败命令；危险命令必须 fail-closed。
+    let mut verify_exec = crate::executor::ScriptedExecutor::new();
+    let err = engine.step(&mut verify_exec).unwrap_err();
+    let display = err.to_string();
+    assert!(display.contains("危险"), "{display}");
+}
+
+#[test]
+fn explicit_reproduction_approval_unlocks_risk_gate() {
+    let ws = workspace();
+    let command = "rm -rf /";
+    let repro = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+    let repro_id = repro.id;
+    let verify = TaskSpec::new("verify", "dev", Access::Read)
+        .depends_on(repro_id)
+        .reproduction_source(repro_id)
+        .gate(Gate::ReproductionChanged {
+            check_id: "repro".into(),
+        });
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![repro, verify.clone()],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    engine.approve_plan().unwrap();
+    let mut repro_exec = crate::executor::ScriptedExecutor::new().with(
+        "repro",
+        crate::executor::outcome()
+            .check("repro", CheckPhase::Before, false)
+            .reproduction_command("repro", command),
+    );
+    engine.step(&mut repro_exec).unwrap();
+
+    // 未批准时 fail-closed。
+    let err = engine.link_reproduction(&verify).unwrap_err();
+    assert!(err.to_string().contains("危险"), "{err}");
+    drop(engine);
+
+    // 显式批准该命令后才放行 risk 关卡。
+    crate::control::approve_reproduction_command(&mut store, run, command, "ui").unwrap();
+
+    let engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    let links = engine.link_reproduction(&verify).unwrap();
+    assert_eq!(links.len(), 1, "批准后应解析出复现链接");
+    assert_eq!(links[0].command, command);
+}
+
+#[test]
+fn spec_or_tree_change_invalidates_frozen_approval() {
+    let ws = workspace();
+    let commit = |ws: &std::path::Path, file: &str| {
+        std::fs::write(ws.join(file), file).unwrap();
+        let add = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(ws)
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let ok = std::process::Command::new("git")
+            .arg("-c")
+            .arg("user.name=test")
+            .arg("-c")
+            .arg("user.email=test@example.com")
+            .args(["commit", "-q", "-m", file])
+            .current_dir(ws)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    };
+    commit(ws.path(), "one.txt");
+
+    let task = TaskSpec::new("human", "dev", Access::Read).gate(Gate::HumanApproval);
+    let task_id = task.id;
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![task],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    engine.approve_plan().unwrap();
+    let mut exec =
+        crate::executor::ScriptedExecutor::new().with("human", crate::executor::outcome());
+    engine.step(&mut exec).unwrap();
+
+    // 派发后改变受检树，旧冻结失效：放行应被拒绝。
+    commit(ws.path(), "two.txt");
+    let err = engine.approve(task_id).unwrap_err();
+    let display = err.to_string();
+    assert!(
+        display.contains("已变化") || display.contains("重新验证"),
+        "{display}"
     );
 }

@@ -13,7 +13,8 @@ use crate::fleet::{Device, DeviceCapabilities};
 use crate::plan::{Plan, TaskSpec};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 /// 存储层错误。**不 panic**：数据损坏、schema 不匹配都返回可恢复错误。
 #[derive(Debug)]
@@ -57,6 +58,21 @@ pub enum StoreError {
         lease_owner: String,
         requested_device_id: String,
     },
+    ArtifactIo(std::io::Error),
+    ArtifactPathUnsafe {
+        artifact_id: String,
+        path: String,
+    },
+    ArtifactMismatch {
+        artifact_id: String,
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+    ArtifactMissing {
+        artifact_id: String,
+        content_ref: String,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -96,6 +112,26 @@ impl std::fmt::Display for StoreError {
                 f,
                 "Run {run_id} 的执行租约属于 {lease_owner}，不能绑定设备 {requested_device_id}"
             ),
+            StoreError::ArtifactIo(e) => write!(f, "受管产物 IO 错误: {e}"),
+            StoreError::ArtifactPathUnsafe { artifact_id, path } => {
+                write!(f, "受管产物 {artifact_id} 的路径不安全: {path}")
+            }
+            StoreError::ArtifactMismatch {
+                artifact_id,
+                field,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "受管产物 {artifact_id} 校验失败（{field} 期望 {expected}，实际 {actual}）"
+            ),
+            StoreError::ArtifactMissing {
+                artifact_id,
+                content_ref,
+            } => write!(
+                f,
+                "受管产物 {artifact_id} 的内容缺失（content_ref={content_ref}）"
+            ),
         }
     }
 }
@@ -108,10 +144,19 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::ArtifactIo(e)
+    }
+}
+
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// 本程序写入数据时的 schema 版本（权威定义在 `migrations`）。
 pub use crate::migrations::SCHEMA_VERSION;
+
+/// 旧 `tasks.evidence` 未升级/无法校验时的结构性哨兵。
+pub(crate) const LEGACY_UNVERIFIED: &str = "legacy-unverified";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {
@@ -132,6 +177,82 @@ pub struct MailboxMessage {
     pub delivered_at: Option<i64>,
 }
 
+/// `artifacts` 表中的一行受管产物。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactRecord {
+    pub id: crate::domain::ArtifactId,
+    pub run_id: crate::domain::RunId,
+    pub task_id: crate::domain::TaskId,
+    pub generation: u64,
+    pub attempt: u32,
+    pub kind: String,
+    pub content_ref: String,
+    pub size: u64,
+    pub sha256: String,
+    pub tree_hash: Option<String>,
+    pub spec_hash: Option<String>,
+    pub created_at: i64,
+}
+
+/// `execution_versions` 表中的一次有效代冻结。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionVersion {
+    pub run_id: crate::domain::RunId,
+    pub task_id: crate::domain::TaskId,
+    pub generation: u64,
+    pub attempt: u32,
+    pub tree_hash: String,
+    pub spec_hash: String,
+    pub baseline_blob: Option<String>,
+    pub frozen_accepted: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlCommandState {
+    Accepted,
+    Applied,
+    Rejected,
+}
+
+impl ControlCommandState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControlCommandState::Accepted => "accepted",
+            ControlCommandState::Applied => "applied",
+            ControlCommandState::Rejected => "rejected",
+        }
+    }
+
+    fn parse(raw: &str) -> StoreResult<Self> {
+        match raw {
+            "accepted" => Ok(ControlCommandState::Accepted),
+            "applied" => Ok(ControlCommandState::Applied),
+            "rejected" => Ok(ControlCommandState::Rejected),
+            other => Err(StoreError::Corrupt {
+                field: "control_commands.state",
+                raw: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// `control_commands` 表中的一条控制命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlCommand {
+    pub id: String,
+    pub run_id: crate::domain::RunId,
+    pub target_task: Option<crate::domain::TaskId>,
+    pub target_generation: Option<u64>,
+    pub target_attempt: Option<u32>,
+    pub kind: String,
+    pub payload: Option<serde_json::Value>,
+    pub state: ControlCommandState,
+    pub reject_reason: Option<String>,
+    pub created_at: i64,
+    pub applied_at: Option<i64>,
+}
+
 /// 执行 runtime 的能力快照。
 ///
 /// JSON TEXT 落库；下游反序列化时忽略未知字段，因此将来加
@@ -141,6 +262,12 @@ pub struct RuntimeSnapshot {
     pub provider: String,
     pub supports_mailbox: bool,
     pub supports_cancel: bool,
+    /// 批准时冻结的 `checks.cfg` 内容 hash；空串表示未冻结（无配置或旧快照）。
+    #[serde(default)]
+    pub checks_cfg_hash: String,
+    /// 批准时冻结的 `checks.cfg` 快照；执行期不重新读工作区（D9）。
+    #[serde(default)]
+    pub checks: Option<crate::checks::ChecksConfig>,
 }
 
 pub struct Store {
@@ -265,6 +392,25 @@ impl Store {
         Ok(())
     }
 
+    /// 以稳定 device id 为键 upsert；name 仅显示（D6），可被后续调用更新。
+    pub fn upsert_device(&mut self, device: &Device) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO devices (id, name, created_at, last_seen_at, capabilities_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                device.id,
+                device.name,
+                device.created_at,
+                device.last_seen_at,
+                json(&device.capabilities),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn device_by_name(&self, name: &str) -> StoreResult<Option<Device>> {
         self.conn
             .query_row(
@@ -378,7 +524,7 @@ impl Store {
             )?
             .filter(|owner| !owner.is_empty());
         if let Some(owner) = lease_owner {
-            if owner != device_id && owner != device.name {
+            if owner != device_id {
                 return Err(StoreError::DeviceLeaseConflict {
                     run_id: run_id.to_string(),
                     lease_owner: owner,
@@ -409,6 +555,619 @@ impl Store {
             .transpose()
     }
 
+    /// 受管产物唯一写者：内容寻址文件 + `artifacts` 行。
+    ///
+    /// 写路径固定为 temp + fsync + atomic rename。`kind` 当前只接受
+    /// `text_report` 与 `git_diff`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_artifact(
+        &mut self,
+        exec: &crate::domain::ExecutionId,
+        kind: &str,
+        bytes: &[u8],
+        tree_hash: Option<&str>,
+        spec_hash: Option<&str>,
+        created_at: i64,
+    ) -> StoreResult<ArtifactRecord> {
+        let Some(workspace) = self.run_workspace(exec.run_id)? else {
+            return Err(StoreError::NotFound {
+                entity: "run workspace",
+                id: exec.run_id.to_string(),
+            });
+        };
+        self.write_artifact_at(
+            &workspace, exec, kind, bytes, tree_hash, spec_hash, created_at,
+        )
+    }
+
+    /// 受管产物唯一写者。调用方必须持有工作区单写者锁；本方法写文件与 DB
+    /// 行，并以同一批 `bytes` 计算内容地址。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_artifact_at(
+        &mut self,
+        workspace: &Path,
+        exec: &crate::domain::ExecutionId,
+        kind: &str,
+        bytes: &[u8],
+        tree_hash: Option<&str>,
+        spec_hash: Option<&str>,
+        created_at: i64,
+    ) -> StoreResult<ArtifactRecord> {
+        if !matches!(kind, "text_report" | "git_diff") {
+            return Err(StoreError::Corrupt {
+                field: "artifacts.kind",
+                raw: kind.to_string(),
+            });
+        }
+        let content_ref = sha256_hex(bytes);
+        let size = bytes.len() as u64;
+        let dir = ensure_managed_dir(workspace)?;
+        write_managed_content(&dir, &content_ref, bytes)?;
+
+        let id = crate::domain::ArtifactId::new();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO artifacts
+                (id, run_id, task_id, generation, attempt, kind, content_ref,
+                 size, sha256, tree_hash, spec_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id.to_string(),
+                exec.run_id.to_string(),
+                exec.task_id.to_string(),
+                exec.generation as i64,
+                exec.attempt,
+                kind,
+                content_ref,
+                size as i64,
+                content_ref,
+                tree_hash,
+                spec_hash,
+                created_at,
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(ArtifactRecord {
+            id,
+            run_id: exec.run_id,
+            task_id: exec.task_id,
+            generation: exec.generation,
+            attempt: exec.attempt,
+            kind: kind.to_string(),
+            sha256: content_ref.clone(),
+            content_ref,
+            size,
+            tree_hash: tree_hash.map(str::to_string),
+            spec_hash: spec_hash.map(str::to_string),
+            created_at,
+        })
+    }
+
+    /// 读一次字节 → 内存校验 size/sha256 → 消费同一批字节返回。
+    ///
+    /// 绝不二次 open。路径只由该行自己的 workspace + sha256 文件名构成，
+    /// 同时拒绝非十六进制 content_ref 与 symlink 组件。
+    pub fn read_artifact(
+        &self,
+        artifact_id: crate::domain::ArtifactId,
+    ) -> StoreResult<(ArtifactRecord, Vec<u8>)> {
+        let record = self.artifact(artifact_id)?;
+        let Some(workspace) = self.run_workspace(record.run_id)? else {
+            return Err(StoreError::NotFound {
+                entity: "run workspace",
+                id: record.run_id.to_string(),
+            });
+        };
+        if !is_sha256_hex(&record.content_ref) {
+            return Err(StoreError::ArtifactPathUnsafe {
+                artifact_id: artifact_id.to_string(),
+                path: record.content_ref.clone(),
+            });
+        }
+        let dir = resolve_managed_dir(&workspace)?;
+        let path = dir.join(&record.content_ref);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::ArtifactMissing {
+                    artifact_id: artifact_id.to_string(),
+                    content_ref: record.content_ref,
+                });
+            }
+            Err(e) => return Err(StoreError::ArtifactIo(e)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(StoreError::ArtifactPathUnsafe {
+                artifact_id: artifact_id.to_string(),
+                path: path.display().to_string(),
+            });
+        }
+
+        let mut file = std::fs::File::open(&path)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        let actual_size = bytes.len() as u64;
+        if actual_size != record.size {
+            return Err(StoreError::ArtifactMismatch {
+                artifact_id: artifact_id.to_string(),
+                field: "size",
+                expected: record.size.to_string(),
+                actual: actual_size.to_string(),
+            });
+        }
+        let actual_hash = sha256_hex(&bytes);
+        if actual_hash != record.sha256 {
+            return Err(StoreError::ArtifactMismatch {
+                artifact_id: artifact_id.to_string(),
+                field: "sha256",
+                expected: record.sha256,
+                actual: actual_hash,
+            });
+        }
+
+        Ok((record, bytes))
+    }
+
+    pub fn artifact(&self, artifact_id: crate::domain::ArtifactId) -> StoreResult<ArtifactRecord> {
+        self.conn
+            .query_row(
+                "SELECT id, run_id, task_id, generation, attempt, kind,
+                        content_ref, size, sha256, tree_hash, spec_hash, created_at
+                 FROM artifacts WHERE id = ?1",
+                params![artifact_id.to_string()],
+                artifact_from_row,
+            )
+            .optional()?
+            .map(artifact_from_parts)
+            .transpose()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "artifact",
+                id: artifact_id.to_string(),
+            })
+    }
+
+    pub fn artifacts_for_run(
+        &self,
+        run_id: crate::domain::RunId,
+    ) -> StoreResult<Vec<ArtifactRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, run_id, task_id, generation, attempt, kind,
+                    content_ref, size, sha256, tree_hash, spec_hash, created_at
+             FROM artifacts WHERE run_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id.to_string()], artifact_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(artifact_from_parts).collect()
+    }
+
+    /// 当前 execution 的受管产物视图，供门禁查证。
+    pub fn typed_artifacts_for_execution(
+        &self,
+        exec: &crate::domain::ExecutionId,
+    ) -> StoreResult<Vec<crate::gate::TypedArtifact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, generation, attempt, kind
+             FROM artifacts
+             WHERE run_id = ?1 AND task_id = ?2 AND generation = ?3 AND attempt = ?4",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    exec.run_id.to_string(),
+                    exec.task_id.to_string(),
+                    exec.generation as i64,
+                    exec.attempt,
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(task_id, generation, attempt, kind)| {
+                let kind = match kind.as_str() {
+                    "git_diff" => "git_diff",
+                    "text_report" => "text_report",
+                    other => {
+                        return Err(StoreError::Corrupt {
+                            field: "artifacts.kind",
+                            raw: other.to_string(),
+                        });
+                    }
+                };
+                Ok(crate::gate::TypedArtifact {
+                    task_id: parse_id::<crate::domain::TaskId>("artifacts.task_id", &task_id)?,
+                    generation: generation as u64,
+                    attempt: attempt as u32,
+                    kind,
+                })
+            })
+            .collect()
+    }
+
+    /// 删除 Run 时回收受管文件与对应行。文件不存在只回收行。
+    pub fn delete_artifacts_for_run(&mut self, run_id: crate::domain::RunId) -> StoreResult<usize> {
+        let records = self.artifacts_for_run(run_id)?;
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "DELETE FROM artifacts WHERE run_id = ?1",
+            params![run_id.to_string()],
+        )?;
+        tx.commit()?;
+
+        let workspace = self.run_workspace(run_id)?;
+        if let Some(workspace) = workspace {
+            let dir = resolve_managed_dir(&workspace)?;
+            for record in &records {
+                if !is_sha256_hex(&record.content_ref) {
+                    continue;
+                }
+                let path = dir.join(&record.content_ref);
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// 冻结一次有效代：写入（或覆盖）`execution_versions` 行。
+    #[allow(clippy::too_many_arguments)]
+    pub fn freeze_execution(
+        &mut self,
+        exec: &crate::domain::ExecutionId,
+        tree_hash: &str,
+        spec_hash: &str,
+        baseline_blob: Option<&str>,
+        frozen_accepted: bool,
+        created_at: i64,
+    ) -> StoreResult<ExecutionVersion> {
+        let version = ExecutionVersion {
+            run_id: exec.run_id,
+            task_id: exec.task_id,
+            generation: exec.generation,
+            attempt: exec.attempt,
+            tree_hash: tree_hash.to_string(),
+            spec_hash: spec_hash.to_string(),
+            baseline_blob: baseline_blob.map(str::to_string),
+            frozen_accepted,
+            created_at,
+        };
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO execution_versions
+                (run_id, task_id, generation, attempt, tree_hash, spec_hash,
+                 baseline_blob, frozen_accepted, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(run_id, task_id, generation, attempt) DO UPDATE SET
+                tree_hash = excluded.tree_hash,
+                spec_hash = excluded.spec_hash,
+                baseline_blob = excluded.baseline_blob,
+                frozen_accepted = excluded.frozen_accepted,
+                created_at = excluded.created_at",
+            params![
+                exec.run_id.to_string(),
+                exec.task_id.to_string(),
+                exec.generation as i64,
+                exec.attempt,
+                version.tree_hash,
+                version.spec_hash,
+                version.baseline_blob,
+                version.frozen_accepted as i64,
+                version.created_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// 读取某次 execution 的冻结行；缺行 = `legacy-unverified`。
+    pub fn execution_version(
+        &self,
+        exec: &crate::domain::ExecutionId,
+    ) -> StoreResult<Option<ExecutionVersion>> {
+        self.execution_version_for(exec.run_id, exec.task_id, exec.generation, exec.attempt)
+    }
+
+    /// 按复合键读取冻结行。
+    pub fn execution_version_for(
+        &self,
+        run_id: crate::domain::RunId,
+        task_id: crate::domain::TaskId,
+        generation: u64,
+        attempt: u32,
+    ) -> StoreResult<Option<ExecutionVersion>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT run_id, task_id, generation, attempt, tree_hash, spec_hash,
+                        baseline_blob, frozen_accepted, created_at
+                 FROM execution_versions
+                 WHERE run_id = ?1 AND task_id = ?2 AND generation = ?3 AND attempt = ?4",
+                params![
+                    run_id.to_string(),
+                    task_id.to_string(),
+                    generation as i64,
+                    attempt,
+                ],
+                execution_version_from_row,
+            )
+            .optional()?;
+        row.map(execution_version_from_parts).transpose()
+    }
+
+    /// 当前任务运行时对应的「有效 execution」冻结；旧记录（无冻结行或哨兵）
+    /// 返回 `None`，从而被结构性排除。
+    pub fn effective_execution(
+        &self,
+        run_id: crate::domain::RunId,
+        task_id: crate::domain::TaskId,
+    ) -> StoreResult<Option<ExecutionVersion>> {
+        let Some(runtime) = self.task_runtime(run_id, task_id)? else {
+            return Ok(None);
+        };
+        let Some(version) =
+            self.execution_version_for(run_id, task_id, runtime.generation, runtime.attempt)?
+        else {
+            return Ok(None);
+        };
+        if version.tree_hash == LEGACY_UNVERIFIED || version.spec_hash == LEGACY_UNVERIFIED {
+            return Ok(None);
+        }
+        Ok(Some(version))
+    }
+
+    /// 把旧 `tasks.evidence` 中受管类型的 artifact payload 迁入 D1 受管存储。
+    /// 只追加 `artifacts` 行与文件，**不改旧 evidence**；迁移失败计数为 0，
+    /// 不阻断读取（legacy 行仍按 sentinel 排除）。
+    pub fn migrate_legacy_artifacts_for_run(
+        &mut self,
+        run_id: crate::domain::RunId,
+    ) -> StoreResult<usize> {
+        let Some(workspace) = self.run_workspace(run_id)? else {
+            return Ok(0);
+        };
+        let rows: Vec<(String, i64, i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.id, r.generation, t.attempts, t.evidence
+                   FROM tasks t JOIN runs r ON r.id = t.run_id
+                  WHERE t.run_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![run_id.to_string()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let mut migrated = 0usize;
+        for (task_id_raw, generation, attempt, evidence_raw) in rows {
+            if generation < 0 || attempt < 0 {
+                continue;
+            }
+            let task_id = parse_id::<crate::domain::TaskId>("tasks.id", &task_id_raw)?;
+            let evidence: TaskEvidence = from_json("tasks.evidence", &evidence_raw)?;
+            let exec = crate::domain::ExecutionId {
+                run_id,
+                task_id,
+                generation: generation as u64,
+                attempt: attempt as u32,
+            };
+            for artifact in &evidence.artifacts {
+                let kind = match artifact.kind.as_str() {
+                    "diff" | "git_diff" => "git_diff",
+                    "text_report" => "text_report",
+                    _ => continue,
+                };
+                if artifact.reference.is_empty() {
+                    continue;
+                }
+                let content_ref = sha256_hex(artifact.reference.as_bytes());
+                let already: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM artifacts
+                             WHERE run_id = ?1 AND task_id = ?2 AND generation = ?3
+                               AND attempt = ?4 AND kind = ?5 AND content_ref = ?6
+                        )",
+                        params![
+                            run_id.to_string(),
+                            task_id.to_string(),
+                            exec.generation as i64,
+                            exec.attempt,
+                            kind,
+                            content_ref,
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map(|n| n != 0)
+                    .unwrap_or(false);
+                if already {
+                    continue;
+                }
+                if self
+                    .write_artifact_at(
+                        &workspace,
+                        &exec,
+                        kind,
+                        artifact.reference.as_bytes(),
+                        None,
+                        None,
+                        0,
+                    )
+                    .is_ok()
+                {
+                    migrated += 1;
+                }
+            }
+        }
+        Ok(migrated)
+    }
+
+    /// 入队一条 pause/wake/cancel 控制命令：pause/wake 初始为 `accepted`，
+    /// cancel 由调用方即时执行后再补一条 `applied` 审计行。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_control_command(
+        &mut self,
+        run_id: crate::domain::RunId,
+        target: Option<(crate::domain::TaskId, u64, u32)>,
+        kind: &str,
+        payload: Option<serde_json::Value>,
+        state: ControlCommandState,
+        reject_reason: Option<&str>,
+        created_at: i64,
+    ) -> StoreResult<ControlCommand> {
+        if !matches!(kind, "pause" | "wake" | "cancel" | "approve" | "accept") {
+            return Err(StoreError::Corrupt {
+                field: "control_commands.kind",
+                raw: kind.to_string(),
+            });
+        }
+        let id = crate::domain::EventId::new().to_string();
+        let command = ControlCommand {
+            id: id.clone(),
+            run_id,
+            target_task: target.map(|(task_id, _, _)| task_id),
+            target_generation: target.map(|(_, generation, _)| generation),
+            target_attempt: target.map(|(_, _, attempt)| attempt),
+            kind: kind.to_string(),
+            payload,
+            state,
+            reject_reason: reject_reason.map(str::to_string),
+            created_at,
+            applied_at: None,
+        };
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO control_commands
+                (id, run_id, target_task, target_generation, target_attempt, kind,
+                 payload, state, reject_reason, created_at, applied_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                command.id,
+                command.run_id.to_string(),
+                command.target_task.map(|id| id.to_string()),
+                command.target_generation.map(|g| g as i64),
+                command.target_attempt,
+                command.kind,
+                command.payload.as_ref().map(json),
+                command.state.as_str(),
+                command.reject_reason,
+                command.created_at,
+                command.applied_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(command)
+    }
+
+    pub fn apply_control_command(
+        &mut self,
+        command_id: &str,
+        applied_at: i64,
+    ) -> StoreResult<ControlCommand> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE control_commands
+                SET state = ?1, applied_at = ?2, reject_reason = NULL
+              WHERE id = ?3",
+            params![
+                ControlCommandState::Applied.as_str(),
+                applied_at,
+                command_id
+            ],
+        )?;
+        tx.commit()?;
+        self.control_command(command_id)?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "control_command",
+                id: command_id.to_string(),
+            })
+    }
+
+    pub fn reject_control_command(
+        &mut self,
+        command_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> StoreResult<ControlCommand> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE control_commands
+                SET state = ?1, reject_reason = ?2, applied_at = ?3
+              WHERE id = ?4",
+            params![
+                ControlCommandState::Rejected.as_str(),
+                reason,
+                now,
+                command_id
+            ],
+        )?;
+        tx.commit()?;
+        self.control_command(command_id)?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "control_command",
+                id: command_id.to_string(),
+            })
+    }
+
+    pub fn control_command(&self, command_id: &str) -> StoreResult<Option<ControlCommand>> {
+        self.conn
+            .query_row(
+                "SELECT id, run_id, target_task, target_generation, target_attempt, kind,
+                        payload, state, reject_reason, created_at, applied_at
+                 FROM control_commands WHERE id = ?1",
+                params![command_id],
+                control_command_from_row,
+            )
+            .optional()?
+            .map(control_command_from_parts)
+            .transpose()
+    }
+
+    pub fn pending_control_commands(
+        &self,
+        run_id: crate::domain::RunId,
+    ) -> StoreResult<Vec<ControlCommand>> {
+        self.control_commands_for_run(run_id, ControlCommandState::Accepted)
+    }
+
+    pub fn control_commands_for_run(
+        &self,
+        run_id: crate::domain::RunId,
+        state: ControlCommandState,
+    ) -> StoreResult<Vec<ControlCommand>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, run_id, target_task, target_generation, target_attempt, kind,
+                    payload, state, reject_reason, created_at, applied_at
+             FROM control_commands
+             WHERE run_id = ?1 AND state = ?2
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![run_id.to_string(), state.as_str()],
+                control_command_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(control_command_from_parts).collect()
+    }
+
     fn from_connection(mut conn: Connection) -> StoreResult<Self> {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -416,7 +1175,54 @@ impl Store {
         )?;
         // 表结构与版本统一由迁移模块管理，避免"新库 DDL"与"升级路径"两套逻辑漂移。
         crate::migrations::ensure_schema(&mut conn)?;
-        Ok(Self { conn })
+        let mut store = Self { conn };
+        store.mark_legacy_unverified()?;
+        Ok(store)
+    }
+
+    /// 给「有 evidence 但还没有 execution_versions 行」的旧任务打哨兵，
+    /// 使它们被当前有效 execution 解析结构性排除（legacy-unverified）。
+    /// 新任务在派发时会被真实 freeze 覆盖。
+    fn mark_legacy_unverified(&mut self) -> StoreResult<()> {
+        let tx = self.write_tx()?;
+        let mut stmt = tx.prepare(
+            "SELECT t.run_id, t.id, r.generation, t.attempts
+               FROM tasks t JOIN runs r ON r.id = t.run_id
+              WHERE t.evidence IS NOT NULL AND t.evidence != '{}'
+                AND NOT EXISTS (
+                    SELECT 1 FROM execution_versions v
+                     WHERE v.run_id = t.run_id AND v.task_id = t.id
+                )",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (run_id, task_id, generation, attempt) in rows {
+            tx.execute(
+                "INSERT OR IGNORE INTO execution_versions
+                    (run_id, task_id, generation, attempt, tree_hash, spec_hash,
+                     baseline_blob, frozen_accepted, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0)",
+                params![
+                    run_id,
+                    task_id,
+                    generation,
+                    attempt,
+                    LEGACY_UNVERIFIED,
+                    LEGACY_UNVERIFIED,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 写事务必须用 `IMMEDIATE` 预取 RESERVED 锁。
@@ -502,6 +1308,40 @@ impl Store {
             None => Ok(None),
             Some(raw) => from_json("runs.runtime_snapshot", &raw),
         }
+    }
+
+    /// 把批准时冻结的 `checks.cfg` 合并进执行配置快照（D9）。
+    pub fn update_runtime_snapshot(
+        &mut self,
+        run_id: RunId,
+        snapshot: &RuntimeSnapshot,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE runs SET runtime_snapshot = ?1 WHERE id = ?2",
+            params![json(snapshot), run_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// 冻结 `checks.cfg`：写入 hash 与快照；执行期不再从工作区重读。
+    pub fn freeze_checks_config(
+        &mut self,
+        run_id: RunId,
+        checks: Option<&crate::checks::ChecksConfig>,
+        hash: &str,
+    ) -> StoreResult<()> {
+        let mut snapshot = self
+            .run_runtime_snapshot(run_id)?
+            .unwrap_or(RuntimeSnapshot {
+                provider: String::new(),
+                supports_mailbox: false,
+                supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
+            });
+        snapshot.checks_cfg_hash = hash.to_string();
+        snapshot.checks = checks.cloned();
+        self.update_runtime_snapshot(run_id, &snapshot)
     }
 
     pub fn run_deadline(&self, run_id: RunId) -> StoreResult<Option<i64>> {
@@ -1907,6 +2747,451 @@ fn append_event(
     Ok(event)
 }
 
+type ArtifactRow = (
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
+fn artifact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+    ))
+}
+
+fn artifact_from_parts(
+    (
+        id,
+        run_id,
+        task_id,
+        generation,
+        attempt,
+        kind,
+        content_ref,
+        size,
+        sha256,
+        tree_hash,
+        spec_hash,
+        created_at,
+    ): ArtifactRow,
+) -> StoreResult<ArtifactRecord> {
+    Ok(ArtifactRecord {
+        id: parse_id::<crate::domain::ArtifactId>("artifacts.id", &id)?,
+        run_id: parse_id::<crate::domain::RunId>("artifacts.run_id", &run_id)?,
+        task_id: parse_id::<crate::domain::TaskId>("artifacts.task_id", &task_id)?,
+        generation: generation as u64,
+        attempt: attempt as u32,
+        kind,
+        content_ref,
+        size: size as u64,
+        sha256,
+        tree_hash,
+        spec_hash,
+        created_at,
+    })
+}
+
+type ExecutionVersionRow = (
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+);
+
+fn execution_version_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionVersionRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn execution_version_from_parts(
+    (
+        run_id,
+        task_id,
+        generation,
+        attempt,
+        tree_hash,
+        spec_hash,
+        baseline_blob,
+        frozen_accepted,
+        created_at,
+    ): ExecutionVersionRow,
+) -> StoreResult<ExecutionVersion> {
+    Ok(ExecutionVersion {
+        run_id: parse_id::<crate::domain::RunId>("execution_versions.run_id", &run_id)?,
+        task_id: parse_id::<crate::domain::TaskId>("execution_versions.task_id", &task_id)?,
+        generation: generation as u64,
+        attempt: attempt as u32,
+        tree_hash,
+        spec_hash,
+        baseline_blob,
+        frozen_accepted: frozen_accepted != 0,
+        created_at,
+    })
+}
+
+type ControlCommandRow = (
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    i64,
+    Option<i64>,
+);
+
+fn control_command_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ControlCommandRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn control_command_from_parts(
+    (
+        id,
+        run_id,
+        target_task,
+        target_generation,
+        target_attempt,
+        kind,
+        payload,
+        state,
+        reject_reason,
+        created_at,
+        applied_at,
+    ): ControlCommandRow,
+) -> StoreResult<ControlCommand> {
+    let payload = match payload {
+        Some(raw) if !raw.is_empty() => Some(from_json("control_commands.payload", &raw)?),
+        _ => None,
+    };
+    Ok(ControlCommand {
+        id,
+        run_id: parse_id::<crate::domain::RunId>("control_commands.run_id", &run_id)?,
+        target_task: target_task
+            .map(|raw| parse_id::<crate::domain::TaskId>("control_commands.target_task", &raw))
+            .transpose()?,
+        target_generation: target_generation.map(|v| v as u64),
+        target_attempt: target_attempt.map(|v| v as u32),
+        kind,
+        payload,
+        state: ControlCommandState::parse(&state)?,
+        reject_reason,
+        created_at,
+        applied_at,
+    })
+}
+
+/// 受管目录常量：`<workspace>/.a7gent/artifacts`。
+fn ensure_managed_dir(workspace: &Path) -> StoreResult<PathBuf> {
+    let workspace = workspace.canonicalize().map_err(StoreError::ArtifactIo)?;
+    let a7gent = workspace.join(".a7gent");
+    ensure_directory_component(&a7gent)?;
+    let artifacts = a7gent.join("artifacts");
+    ensure_directory_component(&artifacts)?;
+    std::fs::set_permissions(&a7gent, std::fs::Permissions::from_mode(0o700))
+        .map_err(StoreError::ArtifactIo)?;
+    std::fs::set_permissions(&artifacts, std::fs::Permissions::from_mode(0o700))
+        .map_err(StoreError::ArtifactIo)?;
+    update_workspace_gitignore(&workspace)?;
+    Ok(artifacts)
+}
+
+fn resolve_managed_dir(workspace: &Path) -> StoreResult<PathBuf> {
+    let workspace = workspace.canonicalize().map_err(StoreError::ArtifactIo)?;
+    let a7gent = workspace.join(".a7gent");
+    let artifacts = a7gent.join("artifacts");
+    for component in [&a7gent, &artifacts] {
+        match std::fs::symlink_metadata(component) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(StoreError::ArtifactPathUnsafe {
+                    artifact_id: "<managed-dir>".into(),
+                    path: component.display().to_string(),
+                });
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(StoreError::ArtifactPathUnsafe {
+                    artifact_id: "<managed-dir>".into(),
+                    path: component.display().to_string(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::ArtifactMissing {
+                    artifact_id: "<managed-dir>".into(),
+                    content_ref: String::new(),
+                });
+            }
+            Err(e) => return Err(StoreError::ArtifactIo(e)),
+        }
+    }
+    Ok(artifacts)
+}
+
+fn ensure_directory_component(path: &Path) -> StoreResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(StoreError::ArtifactPathUnsafe {
+                artifact_id: "<managed-dir>".into(),
+                path: path.display().to_string(),
+            });
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(StoreError::ArtifactPathUnsafe {
+                artifact_id: "<managed-dir>".into(),
+                path: path.display().to_string(),
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(path).map_err(StoreError::ArtifactIo)?;
+        }
+        Err(e) => return Err(StoreError::ArtifactIo(e)),
+    }
+    Ok(())
+}
+
+fn update_workspace_gitignore(workspace: &Path) -> StoreResult<()> {
+    let path = workspace.join(".gitignore");
+    let pattern = ".a7gent/";
+    let mut contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(StoreError::ArtifactIo(e)),
+    };
+    if contents.lines().any(|line| line.trim_end() == pattern) {
+        return Ok(());
+    }
+    if !contents.is_empty() && !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    contents.push_str(pattern);
+    contents.push('\n');
+    std::fs::write(path, contents).map_err(StoreError::ArtifactIo)
+}
+
+fn write_managed_content(dir: &Path, content_ref: &str, bytes: &[u8]) -> StoreResult<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let temp = dir.join(format!(".tmp-{}", crate::domain::ArtifactId::new()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(StoreError::ArtifactIo)?;
+    std::io::Write::write_all(&mut file, bytes).map_err(StoreError::ArtifactIo)?;
+    file.sync_all().map_err(StoreError::ArtifactIo)?;
+    drop(file);
+
+    let final_path = dir.join(content_ref);
+    if let Err(e) = std::fs::rename(&temp, &final_path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(StoreError::ArtifactIo(e));
+    }
+    if let Ok(dir_file) = std::fs::File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// 自包含 SHA-256，避免为内容寻址新增外部哈希依赖。
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn digest(bytes: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher.finalize()
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+        if self.buffer_len > 0 {
+            let need = 64 - self.buffer_len;
+            let take = need.min(input.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&input[..take]);
+            self.buffer_len += take;
+            input = &input[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buffer[..input.len()].copy_from_slice(input);
+            self.buffer_len = input.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buffer_len != 56 {
+            self.update(&[0]);
+        }
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (index, word) in self.state.iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[index] = u32::from_be_bytes(*chunk);
+        }
+        for index in 16..64 {
+            let s0 = w[index - 15].rotate_right(7)
+                ^ w[index - 15].rotate_right(18)
+                ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17)
+                ^ w[index - 2].rotate_right(19)
+                ^ (w[index - 2] >> 10);
+            w[index] = w[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[index - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (index, w_value) in w.iter().copied().enumerate() {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[index])
+                .wrapping_add(w_value);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
 type DeviceRow = (String, String, i64, i64, String);
 
 fn device_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRow> {
@@ -1961,6 +3246,22 @@ mod tests {
     use super::*;
     use crate::domain::Access;
     use crate::plan::TaskSpec;
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"hello diff"),
+            "f492bce15f1106533e2fe71150d2dd0ad0fc772b57382c1448223a4a417c4275"
+        );
+    }
 
     fn plan() -> Plan {
         let a = TaskSpec::new("a", "dev", Access::Read);
@@ -2228,6 +3529,8 @@ mod tests {
             provider: "codex".into(),
             supports_mailbox: true,
             supports_cancel: true,
+            checks_cfg_hash: String::new(),
+            checks: None,
         };
         store
             .create_run_with_config(
@@ -2277,6 +3580,8 @@ mod tests {
                     provider: "codex".into(),
                     supports_mailbox: false,
                     supports_cancel: true,
+                    checks_cfg_hash: String::new(),
+                    checks: None,
                 }),
                 None,
             )
@@ -2297,8 +3602,383 @@ mod tests {
                 provider: "codex".into(),
                 supports_mailbox: false,
                 supports_cancel: true,
+                checks_cfg_hash: String::new(),
+                checks: None,
             })
         );
+    }
+
+    fn artifact_fixture() -> (
+        Store,
+        tempfile::TempDir,
+        RunId,
+        TaskId,
+        crate::domain::ExecutionId,
+    ) {
+        let p = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("a", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let task = p.tasks[0].id;
+        let ws = tempfile::tempdir().unwrap();
+        let run = RunId::new();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .create_run_with_config(
+                run,
+                &p,
+                RunState::Draft,
+                Some(ws.path()),
+                Some(&RuntimeSnapshot {
+                    provider: "codex".into(),
+                    supports_mailbox: false,
+                    supports_cancel: true,
+                    checks_cfg_hash: String::new(),
+                    checks: None,
+                }),
+                None,
+            )
+            .unwrap();
+        let exec = crate::domain::ExecutionId {
+            run_id: run,
+            task_id: task,
+            generation: 0,
+            attempt: 1,
+        };
+        (store, ws, run, task, exec)
+    }
+
+    #[test]
+    fn artifact_store_reads_back_the_same_verified_bytes() {
+        let (mut store, ws, run, task, exec) = artifact_fixture();
+        let record = store
+            .write_artifact(&exec, "git_diff", b"hello diff", None, None, 1)
+            .unwrap();
+        assert_eq!(record.run_id, run);
+        assert_eq!(record.task_id, task);
+        assert_eq!(record.kind, "git_diff");
+        assert_eq!(record.sha256, sha256_hex(b"hello diff"));
+
+        let (read_record, bytes) = store.read_artifact(record.id).unwrap();
+        assert_eq!(read_record, record);
+        assert_eq!(bytes, b"hello diff");
+        let managed = ws
+            .path()
+            .join(".a7gent")
+            .join("artifacts")
+            .join(&record.content_ref);
+        assert_eq!(std::fs::read(&managed).unwrap(), b"hello diff");
+        assert!(std::fs::read_to_string(ws.path().join(".gitignore"))
+            .unwrap()
+            .contains(".a7gent/"));
+    }
+
+    #[test]
+    fn artifact_read_fails_closed_when_file_is_missing() {
+        let (mut store, _ws, _, _, exec) = artifact_fixture();
+        let record = store
+            .write_artifact(&exec, "text_report", b"report", None, None, 1)
+            .unwrap();
+        let path = store
+            .run_workspace(exec.run_id)
+            .unwrap()
+            .unwrap()
+            .join(".a7gent")
+            .join("artifacts")
+            .join(&record.content_ref);
+        std::fs::remove_file(path).unwrap();
+        let err = store.read_artifact(record.id).unwrap_err();
+        assert!(matches!(err, StoreError::ArtifactMissing { .. }), "{err}");
+    }
+
+    #[test]
+    fn artifact_read_verifies_hash_and_size_before_consuming() {
+        let (mut store, _ws, _, _, exec) = artifact_fixture();
+        let record = store
+            .write_artifact(&exec, "git_diff", b"abc", None, None, 1)
+            .unwrap();
+        let managed = store
+            .run_workspace(exec.run_id)
+            .unwrap()
+            .unwrap()
+            .join(".a7gent")
+            .join("artifacts")
+            .join(&record.content_ref);
+
+        std::fs::write(&managed, b"abd").unwrap();
+        let err = store.read_artifact(record.id).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StoreError::ArtifactMismatch {
+                    field: "sha256",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+
+        std::fs::write(&managed, b"a").unwrap();
+        let err = store.read_artifact(record.id).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::ArtifactMismatch { field: "size", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn artifact_read_rejects_escape_and_symlink_components() {
+        let (mut store, ws, _, task, exec) = artifact_fixture();
+        store
+            .write_artifact(&exec, "git_diff", b"abc", None, None, 1)
+            .unwrap();
+
+        let id = crate::domain::ArtifactId::new();
+        store
+            .conn
+            .execute(
+                "INSERT INTO artifacts
+                    (id, run_id, task_id, generation, attempt, kind, content_ref,
+                     size, sha256, tree_hash, spec_hash, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '..%2F..%2Foutside', 0, 'bad',
+                         NULL, NULL, 1)",
+                rusqlite::params![
+                    id.to_string(),
+                    exec.run_id.to_string(),
+                    task.to_string(),
+                    0,
+                    1,
+                    "git_diff"
+                ],
+            )
+            .unwrap();
+        let err = store.read_artifact(id).unwrap_err();
+        assert!(
+            matches!(err, StoreError::ArtifactPathUnsafe { .. }),
+            "{err}"
+        );
+
+        let a7gent = ws.path().join(".a7gent");
+        let artifacts = a7gent.join("artifacts");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::remove_dir_all(&artifacts).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &artifacts).unwrap();
+        let real = store
+            .artifacts_for_run(exec.run_id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let err = store.read_artifact(real.id).unwrap_err();
+        assert!(
+            matches!(err, StoreError::ArtifactPathUnsafe { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cross_run_content_ref_is_not_exposed_as_another_runs_row() {
+        let (mut store, _ws, run_one, task_one, exec_one) = artifact_fixture();
+        store
+            .write_artifact(&exec_one, "git_diff", b"same content", None, None, 1)
+            .unwrap();
+
+        let p = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![crate::plan::TaskSpec::new("b", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let ws_two = tempfile::tempdir().unwrap();
+        let run_two = RunId::new();
+        let task_two = p.tasks[0].id;
+        store
+            .create_run_with_config(
+                run_two,
+                &p,
+                RunState::Draft,
+                Some(ws_two.path()),
+                Some(&RuntimeSnapshot {
+                    provider: "codex".into(),
+                    supports_mailbox: false,
+                    supports_cancel: true,
+                    checks_cfg_hash: String::new(),
+                    checks: None,
+                }),
+                None,
+            )
+            .unwrap();
+        let exec_two = crate::domain::ExecutionId {
+            run_id: run_two,
+            task_id: task_two,
+            generation: 0,
+            attempt: 1,
+        };
+        assert!(store.artifacts_for_run(run_two).unwrap().is_empty());
+        assert!(store
+            .typed_artifacts_for_execution(&exec_two)
+            .unwrap()
+            .is_empty());
+        assert!(!store.artifacts_for_run(run_one).unwrap().is_empty());
+        assert_eq!(
+            store.artifacts_for_run(run_one).unwrap()[0].task_id,
+            task_one
+        );
+    }
+
+    #[test]
+    fn artifact_reclaim_removes_row_and_file() {
+        let (mut store, _ws, run, _, exec) = artifact_fixture();
+        let record = store
+            .write_artifact(&exec, "git_diff", b"reclaim me", None, None, 1)
+            .unwrap();
+        let managed = store
+            .run_workspace(run)
+            .unwrap()
+            .unwrap()
+            .join(".a7gent")
+            .join("artifacts")
+            .join(&record.content_ref);
+        assert!(managed.exists());
+        let changed = store.delete_artifacts_for_run(run).unwrap();
+        assert_eq!(changed, 1);
+        assert!(!managed.exists());
+        assert!(store.artifacts_for_run(run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn execution_version_round_trips_and_effective_execution_excludes_legacy() {
+        let (mut store, _ws, run, task, exec) = artifact_fixture();
+        store
+            .conn
+            .execute(
+                "UPDATE tasks SET attempts = ?1 WHERE run_id = ?2 AND id = ?3",
+                rusqlite::params![exec.attempt, run.to_string(), task.to_string()],
+            )
+            .unwrap();
+        assert!(store.effective_execution(run, task).unwrap().is_none());
+
+        store
+            .freeze_execution(&exec, "tree-1", "spec-1", None, false, 42)
+            .unwrap();
+        let version = store.effective_execution(run, task).unwrap().unwrap();
+        assert_eq!(version.tree_hash, "tree-1");
+        assert_eq!(version.spec_hash, "spec-1");
+        assert_eq!(version.generation, exec.generation);
+        assert_eq!(version.attempt, exec.attempt);
+
+        // 哨兵 = 旧记录未升级，必须被有效代解析排除。
+        store
+            .freeze_execution(&exec, LEGACY_UNVERIFIED, LEGACY_UNVERIFIED, None, false, 43)
+            .unwrap();
+        assert!(store.effective_execution(run, task).unwrap().is_none());
+    }
+
+    #[test]
+    fn freeze_execution_updates_baseline_blob_and_keep_first_row_when_other_attempts_differ() {
+        let (mut store, _ws, run, _, exec) = artifact_fixture();
+        store
+            .conn
+            .execute(
+                "UPDATE tasks SET attempts = ?1 WHERE run_id = ?2 AND id = ?3",
+                rusqlite::params![exec.attempt, run.to_string(), exec.task_id.to_string()],
+            )
+            .unwrap();
+        store
+            .freeze_execution(&exec, "tree", "spec", None, false, 1)
+            .unwrap();
+        store
+            .freeze_execution(&exec, "tree", "spec", Some("{\"links\":[]}"), true, 2)
+            .unwrap();
+        let version = store
+            .effective_execution(run, exec.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(version.baseline_blob.as_deref(), Some("{\"links\":[]}"));
+        assert!(version.frozen_accepted);
+    }
+
+    #[test]
+    fn legacy_artifact_payload_migrates_to_managed_store_idempotently() {
+        let (mut store, ws, run, task, exec) = artifact_fixture();
+        store
+            .conn
+            .execute(
+                "UPDATE tasks SET attempts = ?1 WHERE run_id = ?2 AND id = ?3",
+                rusqlite::params![exec.attempt, run.to_string(), task.to_string()],
+            )
+            .unwrap();
+        let mut evidence = TaskEvidence::default();
+        evidence.artifacts.push(Artifact {
+            id: crate::domain::ArtifactId::new(),
+            task_id: task,
+            kind: "diff".into(),
+            reference: "legacy diff payload".into(),
+            attempt: exec.attempt,
+        });
+        store.save_evidence(run, task, &evidence).unwrap();
+
+        assert_eq!(store.migrate_legacy_artifacts_for_run(run).unwrap(), 1);
+        let rows = store.artifacts_for_run(run).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "git_diff");
+        assert_eq!(rows[0].sha256, sha256_hex(b"legacy diff payload"));
+        assert!(ws
+            .path()
+            .join(".a7gent")
+            .join("artifacts")
+            .join(&rows[0].content_ref)
+            .exists());
+
+        // 幂等：重复迁移不产生重复行/文件。
+        assert_eq!(store.migrate_legacy_artifacts_for_run(run).unwrap(), 0);
+        assert_eq!(store.artifacts_for_run(run).unwrap().len(), 1);
+        // 原 evidence 不改，旧记录仍按 legacy 哨兵排除。
+        assert!(store.effective_execution(run, task).unwrap().is_none());
+    }
+
+    #[test]
+    fn control_command_three_state_flow_is_observable() {
+        let (mut store, _ws, run, task, exec) = artifact_fixture();
+        let command = store
+            .enqueue_control_command(
+                run,
+                Some((task, exec.generation, exec.attempt)),
+                "pause",
+                None,
+                ControlCommandState::Accepted,
+                None,
+                1,
+            )
+            .unwrap();
+        assert_eq!(command.state, ControlCommandState::Accepted);
+        assert_eq!(
+            store.pending_control_commands(run).unwrap()[0].id,
+            command.id
+        );
+
+        let applied = store.apply_control_command(&command.id, 2).unwrap();
+        assert_eq!(applied.state, ControlCommandState::Applied);
+        assert_eq!(applied.applied_at, Some(2));
+        assert!(store.pending_control_commands(run).unwrap().is_empty());
+
+        let rejected = store
+            .enqueue_control_command(
+                run,
+                Some((task, exec.generation, exec.attempt)),
+                "wake",
+                None,
+                ControlCommandState::Rejected,
+                Some("伪造 target"),
+                3,
+            )
+            .unwrap();
+        assert_eq!(rejected.state, ControlCommandState::Rejected);
+        assert_eq!(rejected.reject_reason.as_deref(), Some("伪造 target"));
     }
 }
 

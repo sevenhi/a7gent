@@ -276,6 +276,7 @@ mod tests {
             check_id: "c".into(),
             command: "sudo true".into(),
             timeout_secs: 10,
+            env_whitelist: None,
         });
         let plan = Plan {
             objective: "o".into(),

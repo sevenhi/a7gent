@@ -205,6 +205,160 @@ fn m10_mailbox_endpoint_queues_message() {
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// E4-1: bug-fix 模板通过 HTTP 客户端放行中间人工门禁后原 Run 续跑。
+/// 模拟浏览器 UI 的「查看→审批→继续」闭环（D10）。
+#[test]
+fn bug_fix_through_http_middle_gate_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let plan = a7gent::workflow::bug_fix("HTTP 集成测试 bug-fix");
+    let mut store = Store::open(&db).unwrap();
+    let run = RunId::new();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            None,
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
+            }),
+            None,
+        )
+        .unwrap();
+    let awaiting = {
+        let ws = minimal_workspace();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+        let mut exec = ScriptedExecutor::new()
+            .with(
+                "复现问题",
+                outcome()
+                    .check("repro", CheckPhase::Before, false)
+                    .reproduction_command("repro", "true")
+                    .check("repro", CheckPhase::After, true),
+            )
+            .with("定位根因", outcome().artifact("root_cause"))
+            .with(
+                "实施修复",
+                outcome()
+                    .artifact("diff")
+                    .check("repro", CheckPhase::After, true),
+            )
+            .with(
+                "同场景复验",
+                outcome()
+                    .artifact("verification")
+                    .check("repro", CheckPhase::After, true)
+                    .check("tests", CheckPhase::After, true),
+            )
+            .with(
+                "独立审查",
+                outcome().review("reviewer", a7gent::domain::Verdict::Pass),
+            );
+        drive(&mut engine, &mut exec, 16).unwrap();
+        // 审批审查者任务
+        engine.approve(plan.tasks[4].id).unwrap();
+        drive(&mut engine, &mut exec, 16).unwrap();
+        engine.awaiting_tasks().unwrap()
+    };
+    assert!(!awaiting.is_empty(), "应停在人工门禁");
+
+    // 通过 HTTP 放行人工门禁
+    let (port, shutdown) = start_server(&db);
+    let body = format!(r#"{{"task_id":"{}"}}"#, awaiting[0]);
+    let (code, resp) = http_post(port, &format!("/runs/{run}/approve"), &body);
+    assert_eq!(code, 200, "{resp}");
+
+    // 验证 snapshot 中审批已生效
+    let (code, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    assert_eq!(code, 200, "{snap}");
+    let snap: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert!(
+        snap["state"] != serde_json::Value::Null,
+        "snapshot 应包含 run state"
+    );
+    // snapshot 有 owner_online 字段（即使没有 device 绑定也为 null）
+    assert!(
+        snap.get("owner_online").is_some(),
+        "snapshot 应包含 owner_online 字段"
+    );
+    assert!(
+        snap.get("control_commands").is_some(),
+        "snapshot 应包含 control_commands 字段"
+    );
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// E4-1: feature 模板通过 HTTP 客户端放行中间人工门禁后原 Run 续跑（D10）。
+#[test]
+fn feature_through_http_middle_gate_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let plan = a7gent::workflow::feature("HTTP 集成测试 feature");
+    let mut store = Store::open(&db).unwrap();
+    let run = RunId::new();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            None,
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
+            }),
+            None,
+        )
+        .unwrap();
+    let awaiting = {
+        let ws = minimal_workspace();
+        let mut engine = Engine::new(&mut store, run)
+            .unwrap()
+            .with_workspace(ws.path());
+        engine.approve_plan().unwrap();
+        let mut exec = ScriptedExecutor::new()
+            .with("影响面分析", outcome().artifact("impact_analysis"))
+            .with("技术方案", outcome().artifact("design"))
+            .with(
+                "实现",
+                outcome()
+                    .artifact("diff")
+                    .check("tests", CheckPhase::After, true),
+            )
+            .with("验证", outcome())
+            .with(
+                "审查",
+                outcome().review("reviewer", a7gent::domain::Verdict::Pass),
+            );
+        drive(&mut engine, &mut exec, 16).unwrap();
+        // 审批审查者任务（tasks[4] = 审查）
+        engine.approve(plan.tasks[4].id).unwrap();
+        drive(&mut engine, &mut exec, 16).unwrap();
+        engine.awaiting_tasks().unwrap()
+    };
+    assert!(!awaiting.is_empty(), "应停在人工门禁");
+
+    let (port, shutdown) = start_server(&db);
+    let body = format!(r#"{{"task_id":"{}"}}"#, awaiting[0]);
+    let (code, _resp) = http_post(port, &format!("/runs/{run}/approve"), &body);
+    assert_eq!(code, 200);
+
+    let (code, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    assert_eq!(code, 200, "{snap}");
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// F3-1：/health 返回 200 与版本。
 #[test]
 fn f1_health_returns_version() {
@@ -326,7 +480,22 @@ fn f5_snapshot_reports_pending_human_gate() {
     let plan = workflow::bug_fix("x");
     let mut store = Store::open(&db).unwrap();
     let run = RunId::new();
-    store.create_run(run, &plan, RunState::Draft).unwrap();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            None,
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
+            }),
+            None,
+        )
+        .unwrap();
     {
         let ws = minimal_workspace();
         let mut engine = Engine::new(&mut store, run)
@@ -467,7 +636,22 @@ fn u3_approve_advances_state() {
     let plan = workflow::bug_fix("x");
     let mut store = Store::open(&db).unwrap();
     let run = RunId::new();
-    store.create_run(run, &plan, RunState::Draft).unwrap();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            None,
+            Some(&a7gent::store::RuntimeSnapshot {
+                provider: "demo".into(),
+                supports_mailbox: false,
+                supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
+            }),
+            None,
+        )
+        .unwrap();
     let awaiting = {
         let ws = minimal_workspace();
         let mut engine = Engine::new(&mut store, run)
@@ -670,7 +854,18 @@ fn m3_pause_succeeds_while_task_is_running() {
     let (port, shutdown) = start_server(&db);
     let (code, body) = http_post(port, &format!("/runs/{run}/pause"), "{}");
     assert_eq!(code, 200, "任务运行中 pause 必须成功，实际: {body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["command"]["state"], "accepted");
 
+    let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert_eq!(v["state"], "running", "pause 入队后由 owner 驱动循环应用");
+
+    // 模拟 owner 驱动循环 drain 已接受的控制命令。
+    {
+        let mut store = Store::open(&db).unwrap();
+        a7gent::control::apply_pending(&mut store, run).unwrap();
+    }
     let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
     let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
     assert_eq!(v["state"], "pausing");

@@ -53,7 +53,7 @@ struct F {
     work: Duration,
 }
 impl ExecutorFactory for F {
-    fn create(&self) -> Box<dyn Executor + Send> {
+    fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
         Box::new(SlowCancelable {
             cancelled_observed: self.cancelled.clone(),
             // 只有 "slow" 真的慢；其余任务立即完成，
@@ -183,7 +183,7 @@ fn parallel_deadline_fails_unfinished_tasks() {
         }
     }
     impl ExecutorFactory for BlockingFactory {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
             Box::new(BlockingExecutor {
                 release: self.release.clone(),
             })
@@ -288,7 +288,7 @@ fn parallel_deadline_cancels_and_joins_workers() {
         }
     }
     impl ExecutorFactory for BlockingFactory {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
             Box::new(BlockingExecutor {
                 release: self.release.clone(),
                 cancelled: self.cancelled.clone(),
@@ -386,7 +386,7 @@ fn parallel_deadline_abandons_uncooperative_default_execute_full() {
         }
     }
     impl ExecutorFactory for NeverFactory {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
             Box::new(Never)
         }
     }
@@ -437,7 +437,7 @@ fn parallel_deadline_abandons_uncooperative_default_execute_full() {
 fn parallel_deadline_reaps_real_process_tree() {
     struct ProcessFactory(std::path::PathBuf, String);
     impl ExecutorFactory for ProcessFactory {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
             let mut exec = crate::runtime::codex_exec::CodexExecExecutor::new(&self.0);
             exec.codex_bin = self.1.clone();
             Box::new(exec)
@@ -591,7 +591,7 @@ fn streaming_keeps_normal_completion() {
         }
     }
     impl ExecutorFactory for OkF {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
             Box::new(OkE)
         }
     }
@@ -912,7 +912,7 @@ fn cancellation_during_registration_window(parallel: bool) {
     }
     struct ObserveFactory;
     impl ExecutorFactory for ObserveFactory {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
             Box::new(Observe)
         }
     }
@@ -1014,7 +1014,7 @@ fn cancellation_before_registration_is_observed(parallel: bool) {
     }
     struct NeverRunFactory(Arc<AtomicBool>);
     impl ExecutorFactory for NeverRunFactory {
-        fn create(&self) -> Box<dyn Executor + Send> {
+        fn create(&self, _task: &crate::plan::TaskSpec) -> Box<dyn Executor + Send> {
             Box::new(NeverRun(self.0.clone()))
         }
     }

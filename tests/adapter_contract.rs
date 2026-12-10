@@ -136,7 +136,10 @@ fn self_report_cannot_satisfy_diff_gate() {
     );
     let evidence = store.evidence(run, task_id).unwrap();
     assert!(
-        !evidence.artifacts.iter().any(|a| a.kind == "diff"),
+        !evidence
+            .artifacts
+            .iter()
+            .any(|a| a.kind == "diff" || a.kind == "git_diff"),
         "不应存在伪造的 diff 工件: {:?}",
         evidence.artifacts
     );
@@ -221,7 +224,7 @@ fn core_collects_real_diff_when_workspace_changed() {
     let diff = evidence
         .artifacts
         .iter()
-        .find(|a| a.kind == "diff")
+        .find(|a| a.kind == "git_diff")
         .expect("应有 Core 采集的 diff");
     assert!(
         diff.reference.contains("git status --porcelain") && diff.reference.contains("fn new()"),
@@ -343,7 +346,10 @@ fn dirty_workspace_without_agent_change_fails_diff_gate() {
     );
     let evidence = store.evidence(run, task_id).unwrap();
     assert!(
-        !evidence.artifacts.iter().any(|a| a.kind == "diff"),
+        !evidence
+            .artifacts
+            .iter()
+            .any(|a| a.kind == "diff" || a.kind == "git_diff"),
         "零修改时不应有 diff 工件: {:?}",
         evidence.artifacts
     );
@@ -421,7 +427,7 @@ fn dirty_workspace_with_agent_change_passes_diff_gate() {
     let diff = evidence
         .artifacts
         .iter()
-        .find(|a| a.kind == "diff")
+        .find(|a| a.kind == "git_diff")
         .expect("应有 Core 采集的 diff");
     assert!(
         diff.reference.contains("git status --porcelain")
@@ -439,7 +445,7 @@ struct ParallelDiffFactory {
 }
 
 impl a7gent::executor::ExecutorFactory for ParallelDiffFactory {
-    fn create(&self) -> Box<dyn a7gent::executor::Executor + Send> {
+    fn create(&self, _task: &a7gent::plan::TaskSpec) -> Box<dyn a7gent::executor::Executor + Send> {
         Box::new(ParallelDiffExecutor {
             ws: self.ws.clone(),
             writes: self.writes.clone(),
@@ -712,7 +718,7 @@ fn parallel_diff_gate_ignores_sibling_changes() {
             .unwrap()
             .artifacts
             .iter()
-            .any(|a| a.kind == "diff"),
+            .any(|a| a.kind == "diff" || a.kind == "git_diff"),
         "零修改任务不应有 diff 工件"
     );
     assert!(
