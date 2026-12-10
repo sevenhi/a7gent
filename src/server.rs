@@ -427,8 +427,12 @@ fn write_action(
     } else {
         None
     };
+    if action == "mailbox" {
+        let delivery = mailbox_response.expect("mailbox response computed above");
+        return respond_json_status(stream, 200, delivery);
+    }
 
-    let result: Result<(), crate::control::ControlError> = match action {
+    let result: Result<crate::store::ControlCommand, crate::control::ControlError> = match action {
         "approve" => {
             let Some(task) = body
                 .get("task_id")
@@ -445,6 +449,19 @@ fn write_action(
             crate::control::approve(&mut store, run_id, task, by, reason)
         }
         "accept" => crate::control::accept(&mut store, run_id),
+        "approve_reproduction" => {
+            let Some(command) = body.get("command").and_then(|value| value.as_str()) else {
+                return respond(stream, 400, "text/plain", "command required");
+            };
+            if command.trim().is_empty() {
+                return respond(stream, 400, "text/plain", "command required");
+            }
+            let by = body
+                .get("approved_by")
+                .and_then(|value| value.as_str())
+                .unwrap_or("ui");
+            crate::control::approve_reproduction_command(&mut store, run_id, command, by)
+        }
         "cancel" => {
             let reason = body
                 .get("reason")
@@ -453,22 +470,25 @@ fn write_action(
             crate::control::cancel(&mut store, run_id, reason, &ctx.cancels)
         }
         "pause" => crate::control::pause(&mut store, run_id),
-        "resume" => crate::control::resume(&mut store, run_id),
-        "mailbox" => Ok(()),
+        "resume" | "wake" => crate::control::wake(&mut store, run_id),
         _ => return respond(stream, 404, "text/plain", "unknown action"),
     };
 
     match result {
-        Ok(()) => {
-            if let Some(delivery) = mailbox_response {
-                return respond_json_status(stream, 200, delivery);
-            }
+        Ok(command) => {
             // 回传操作后的真实状态，便于调用方确认写操作生效。
-            let state = store.run_state(run_id).ok().flatten();
             respond_json_status(
                 stream,
                 200,
-                serde_json::json!({ "ok": true, "state": state }),
+                serde_json::json!({
+                    "ok": true,
+                    "command": {
+                        "id": command.id,
+                        "kind": command.kind,
+                        "state": command.state.as_str(),
+                    },
+                    "state": store.run_state(run_id).ok().flatten(),
+                }),
             )
         }
         Err(crate::control::ControlError::NotFound(msg)) => respond_json_status(

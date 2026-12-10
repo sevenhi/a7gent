@@ -696,7 +696,18 @@ fn m3_pause_succeeds_while_task_is_running() {
     let (port, shutdown) = start_server(&db);
     let (code, body) = http_post(port, &format!("/runs/{run}/pause"), "{}");
     assert_eq!(code, 200, "任务运行中 pause 必须成功，实际: {body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["command"]["state"], "accepted");
 
+    let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
+    let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    assert_eq!(v["state"], "running", "pause 入队后由 owner 驱动循环应用");
+
+    // 模拟 owner 驱动循环 drain 已接受的控制命令。
+    {
+        let mut store = Store::open(&db).unwrap();
+        a7gent::control::apply_pending(&mut store, run).unwrap();
+    }
     let (_, snap) = http_get(port, &format!("/runs/{run}/snapshot"));
     let v: serde_json::Value = serde_json::from_str(&snap).unwrap();
     assert_eq!(v["state"], "pausing");

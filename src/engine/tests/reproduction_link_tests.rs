@@ -572,6 +572,56 @@ fn dangerous_reproduction_command_is_rejected_before_replay() {
 }
 
 #[test]
+fn explicit_reproduction_approval_unlocks_risk_gate() {
+    let ws = workspace();
+    let command = "rm -rf /";
+    let repro = TaskSpec::new("repro", "dev", Access::Read).reproduction_baseline("repro");
+    let repro_id = repro.id;
+    let verify = TaskSpec::new("verify", "dev", Access::Read)
+        .depends_on(repro_id)
+        .reproduction_source(repro_id)
+        .gate(Gate::ReproductionChanged {
+            check_id: "repro".into(),
+        });
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![repro, verify.clone()],
+        max_parallel: 1,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let run = RunId::new();
+    store.create_run(run, &plan, RunState::Draft).unwrap();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    engine.approve_plan().unwrap();
+    let mut repro_exec = crate::executor::ScriptedExecutor::new().with(
+        "repro",
+        crate::executor::outcome()
+            .check("repro", CheckPhase::Before, false)
+            .reproduction_command("repro", command),
+    );
+    engine.step(&mut repro_exec).unwrap();
+
+    // 未批准时 fail-closed。
+    let err = engine.link_reproduction(&verify).unwrap_err();
+    assert!(err.to_string().contains("危险"), "{err}");
+    drop(engine);
+
+    // 显式批准该命令后才放行 risk 关卡。
+    crate::control::approve_reproduction_command(&mut store, run, command, "ui").unwrap();
+
+    let engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    let links = engine.link_reproduction(&verify).unwrap();
+    assert_eq!(links.len(), 1, "批准后应解析出复现链接");
+    assert_eq!(links[0].command, command);
+}
+
+#[test]
 fn spec_or_tree_change_invalidates_frozen_approval() {
     let ws = workspace();
     let commit = |ws: &std::path::Path, file: &str| {

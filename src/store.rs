@@ -208,6 +208,51 @@ pub struct ExecutionVersion {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlCommandState {
+    Accepted,
+    Applied,
+    Rejected,
+}
+
+impl ControlCommandState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControlCommandState::Accepted => "accepted",
+            ControlCommandState::Applied => "applied",
+            ControlCommandState::Rejected => "rejected",
+        }
+    }
+
+    fn parse(raw: &str) -> StoreResult<Self> {
+        match raw {
+            "accepted" => Ok(ControlCommandState::Accepted),
+            "applied" => Ok(ControlCommandState::Applied),
+            "rejected" => Ok(ControlCommandState::Rejected),
+            other => Err(StoreError::Corrupt {
+                field: "control_commands.state",
+                raw: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// `control_commands` 表中的一条控制命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlCommand {
+    pub id: String,
+    pub run_id: crate::domain::RunId,
+    pub target_task: Option<crate::domain::TaskId>,
+    pub target_generation: Option<u64>,
+    pub target_attempt: Option<u32>,
+    pub kind: String,
+    pub payload: Option<serde_json::Value>,
+    pub state: ControlCommandState,
+    pub reject_reason: Option<String>,
+    pub created_at: i64,
+    pub applied_at: Option<i64>,
+}
+
 /// 执行 runtime 的能力快照。
 ///
 /// JSON TEXT 落库；下游反序列化时忽略未知字段，因此将来加
@@ -947,6 +992,155 @@ impl Store {
             }
         }
         Ok(migrated)
+    }
+
+    /// 入队一条 pause/wake/cancel 控制命令：pause/wake 初始为 `accepted`，
+    /// cancel 由调用方即时执行后再补一条 `applied` 审计行。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_control_command(
+        &mut self,
+        run_id: crate::domain::RunId,
+        target: Option<(crate::domain::TaskId, u64, u32)>,
+        kind: &str,
+        payload: Option<serde_json::Value>,
+        state: ControlCommandState,
+        reject_reason: Option<&str>,
+        created_at: i64,
+    ) -> StoreResult<ControlCommand> {
+        if !matches!(kind, "pause" | "wake" | "cancel" | "approve" | "accept") {
+            return Err(StoreError::Corrupt {
+                field: "control_commands.kind",
+                raw: kind.to_string(),
+            });
+        }
+        let id = crate::domain::EventId::new().to_string();
+        let command = ControlCommand {
+            id: id.clone(),
+            run_id,
+            target_task: target.map(|(task_id, _, _)| task_id),
+            target_generation: target.map(|(_, generation, _)| generation),
+            target_attempt: target.map(|(_, _, attempt)| attempt),
+            kind: kind.to_string(),
+            payload,
+            state,
+            reject_reason: reject_reason.map(str::to_string),
+            created_at,
+            applied_at: None,
+        };
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO control_commands
+                (id, run_id, target_task, target_generation, target_attempt, kind,
+                 payload, state, reject_reason, created_at, applied_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                command.id,
+                command.run_id.to_string(),
+                command.target_task.map(|id| id.to_string()),
+                command.target_generation.map(|g| g as i64),
+                command.target_attempt,
+                command.kind,
+                command.payload.as_ref().map(json),
+                command.state.as_str(),
+                command.reject_reason,
+                command.created_at,
+                command.applied_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(command)
+    }
+
+    pub fn apply_control_command(
+        &mut self,
+        command_id: &str,
+        applied_at: i64,
+    ) -> StoreResult<ControlCommand> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE control_commands
+                SET state = ?1, applied_at = ?2, reject_reason = NULL
+              WHERE id = ?3",
+            params![
+                ControlCommandState::Applied.as_str(),
+                applied_at,
+                command_id
+            ],
+        )?;
+        tx.commit()?;
+        self.control_command(command_id)?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "control_command",
+                id: command_id.to_string(),
+            })
+    }
+
+    pub fn reject_control_command(
+        &mut self,
+        command_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> StoreResult<ControlCommand> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE control_commands
+                SET state = ?1, reject_reason = ?2, applied_at = ?3
+              WHERE id = ?4",
+            params![
+                ControlCommandState::Rejected.as_str(),
+                reason,
+                now,
+                command_id
+            ],
+        )?;
+        tx.commit()?;
+        self.control_command(command_id)?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "control_command",
+                id: command_id.to_string(),
+            })
+    }
+
+    pub fn control_command(&self, command_id: &str) -> StoreResult<Option<ControlCommand>> {
+        self.conn
+            .query_row(
+                "SELECT id, run_id, target_task, target_generation, target_attempt, kind,
+                        payload, state, reject_reason, created_at, applied_at
+                 FROM control_commands WHERE id = ?1",
+                params![command_id],
+                control_command_from_row,
+            )
+            .optional()?
+            .map(control_command_from_parts)
+            .transpose()
+    }
+
+    pub fn pending_control_commands(
+        &self,
+        run_id: crate::domain::RunId,
+    ) -> StoreResult<Vec<ControlCommand>> {
+        self.control_commands_for_run(run_id, ControlCommandState::Accepted)
+    }
+
+    pub fn control_commands_for_run(
+        &self,
+        run_id: crate::domain::RunId,
+        state: ControlCommandState,
+    ) -> StoreResult<Vec<ControlCommand>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, run_id, target_task, target_generation, target_attempt, kind,
+                    payload, state, reject_reason, created_at, applied_at
+             FROM control_commands
+             WHERE run_id = ?1 AND state = ?2
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![run_id.to_string(), state.as_str()],
+                control_command_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(control_command_from_parts).collect()
     }
 
     fn from_connection(mut conn: Connection) -> StoreResult<Self> {
@@ -2610,6 +2804,72 @@ fn execution_version_from_parts(
     })
 }
 
+type ControlCommandRow = (
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    i64,
+    Option<i64>,
+);
+
+fn control_command_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ControlCommandRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn control_command_from_parts(
+    (
+        id,
+        run_id,
+        target_task,
+        target_generation,
+        target_attempt,
+        kind,
+        payload,
+        state,
+        reject_reason,
+        created_at,
+        applied_at,
+    ): ControlCommandRow,
+) -> StoreResult<ControlCommand> {
+    let payload = match payload {
+        Some(raw) if !raw.is_empty() => Some(from_json("control_commands.payload", &raw)?),
+        _ => None,
+    };
+    Ok(ControlCommand {
+        id,
+        run_id: parse_id::<crate::domain::RunId>("control_commands.run_id", &run_id)?,
+        target_task: target_task
+            .map(|raw| parse_id::<crate::domain::TaskId>("control_commands.target_task", &raw))
+            .transpose()?,
+        target_generation: target_generation.map(|v| v as u64),
+        target_attempt: target_attempt.map(|v| v as u32),
+        kind,
+        payload,
+        state: ControlCommandState::parse(&state)?,
+        reject_reason,
+        created_at,
+        applied_at,
+    })
+}
+
 /// 受管目录常量：`<workspace>/.a7gent/artifacts`。
 fn ensure_managed_dir(workspace: &Path) -> StoreResult<PathBuf> {
     let workspace = workspace.canonicalize().map_err(StoreError::ArtifactIo)?;
@@ -3610,6 +3870,46 @@ mod tests {
         assert_eq!(store.artifacts_for_run(run).unwrap().len(), 1);
         // 原 evidence 不改，旧记录仍按 legacy 哨兵排除。
         assert!(store.effective_execution(run, task).unwrap().is_none());
+    }
+
+    #[test]
+    fn control_command_three_state_flow_is_observable() {
+        let (mut store, _ws, run, task, exec) = artifact_fixture();
+        let command = store
+            .enqueue_control_command(
+                run,
+                Some((task, exec.generation, exec.attempt)),
+                "pause",
+                None,
+                ControlCommandState::Accepted,
+                None,
+                1,
+            )
+            .unwrap();
+        assert_eq!(command.state, ControlCommandState::Accepted);
+        assert_eq!(
+            store.pending_control_commands(run).unwrap()[0].id,
+            command.id
+        );
+
+        let applied = store.apply_control_command(&command.id, 2).unwrap();
+        assert_eq!(applied.state, ControlCommandState::Applied);
+        assert_eq!(applied.applied_at, Some(2));
+        assert!(store.pending_control_commands(run).unwrap().is_empty());
+
+        let rejected = store
+            .enqueue_control_command(
+                run,
+                Some((task, exec.generation, exec.attempt)),
+                "wake",
+                None,
+                ControlCommandState::Rejected,
+                Some("伪造 target"),
+                3,
+            )
+            .unwrap();
+        assert_eq!(rejected.state, ControlCommandState::Rejected);
+        assert_eq!(rejected.reject_reason.as_deref(), Some("伪造 target"));
     }
 }
 

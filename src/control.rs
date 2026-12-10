@@ -12,7 +12,7 @@
 
 use crate::domain::{RunId, RunState, TaskId, TaskState};
 use crate::executor::{CancelRegistry, MailboxRegistry};
-use crate::store::{Store, StoreError};
+use crate::store::{ControlCommand, ControlCommandState, Store, StoreError};
 
 #[derive(Debug)]
 pub enum ControlError {
@@ -94,56 +94,164 @@ pub fn cancel(
     run_id: RunId,
     reason: &str,
     cancels: &CancelRegistry,
-) -> ControlResult<()> {
+) -> ControlResult<ControlCommand> {
     cancels.cancel_run(run_id);
     store.cancel_run_atomic(run_id, reason, now())?;
-    Ok(())
+    Ok(store.enqueue_control_command(
+        run_id,
+        None,
+        "cancel",
+        Some(serde_json::json!({ "reason": reason })),
+        ControlCommandState::Applied,
+        None,
+        now(),
+    )?)
 }
 
-/// 暂停：Running → Pausing。在跑的任务结束后由引擎收敛到 Paused。
-pub fn pause(store: &mut Store, run_id: RunId) -> ControlResult<()> {
+/// 暂停：入队 accepted；由 owner 驱动循环 apply。
+pub fn pause(store: &mut Store, run_id: RunId) -> ControlResult<ControlCommand> {
     let current = store
         .run_state(run_id)?
         .ok_or_else(|| ControlError::NotFound(format!("run {run_id} 不存在")))?;
-    match current {
-        RunState::Pausing | RunState::Paused => return Ok(()),
-        RunState::Running | RunState::Ready | RunState::Blocked => {}
-        other => {
-            return Err(ControlError::NotAllowed(format!(
-                "只有运行中的 Run 能暂停（当前 {other:?}）"
-            )))
-        }
+    let allowed = matches!(
+        current,
+        RunState::Ready
+            | RunState::Running
+            | RunState::Blocked
+            | RunState::Reviewing
+            | RunState::Pausing
+            | RunState::Paused
+    );
+    if !allowed {
+        return reject_control(
+            store,
+            run_id,
+            None,
+            "pause",
+            &format!("当前状态 {current:?} 不允许暂停"),
+        );
     }
-    store.transition_run_atomic(
+    Ok(store.enqueue_control_command(
         run_id,
-        RunState::Pausing,
-        "user",
-        "run.paused",
-        serde_json::json!({}),
+        None,
+        "pause",
+        None,
+        ControlCommandState::Accepted,
+        None,
         now(),
-    )?;
-    Ok(())
+    )?)
 }
 
-/// 继续：Paused/Pausing → Running。
-pub fn resume(store: &mut Store, run_id: RunId) -> ControlResult<()> {
+/// 继续：入队 accepted；fixup target 匹配 Paused/Pausing 时才 apply。
+pub fn wake(store: &mut Store, run_id: RunId) -> ControlResult<ControlCommand> {
     let current = store
         .run_state(run_id)?
         .ok_or_else(|| ControlError::NotFound(format!("run {run_id} 不存在")))?;
     if !matches!(current, RunState::Paused | RunState::Pausing) {
-        return Err(ControlError::NotAllowed(format!(
-            "只有 Paused/Pausing 能继续（当前 {current:?}）"
-        )));
+        return reject_control(
+            store,
+            run_id,
+            None,
+            "wake",
+            &format!("只有 Paused/Pausing 能继续（当前 {current:?}）"),
+        );
     }
-    store.transition_run_atomic(
+    Ok(store.enqueue_control_command(
         run_id,
-        RunState::Running,
-        "user",
-        "run.resumed",
-        serde_json::json!({}),
+        None,
+        "wake",
+        None,
+        ControlCommandState::Accepted,
+        None,
+        now(),
+    )?)
+}
+
+/// 应用该 run 已接受的 pause/wake；owner 驱动循环调用。返回本次处理过的命令。
+pub fn apply_pending(store: &mut Store, run_id: RunId) -> ControlResult<Vec<ControlCommand>> {
+    let pending = store.pending_control_commands(run_id)?;
+    let mut handled = Vec::with_capacity(pending.len());
+    for command in pending {
+        if let Some(target) = command.target_task {
+            let runtime = store.task_runtime(run_id, target)?;
+            let matches_target = match (command.target_generation, command.target_attempt) {
+                (Some(generation), Some(attempt)) => {
+                    runtime.map(|r| (r.generation, r.attempt)) == Some((generation, attempt))
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !matches_target {
+                store.reject_control_command(&command.id, "target execution 不匹配", now())?;
+                handled.push(store.control_command(&command.id)?.expect("rejected row"));
+                continue;
+            }
+        }
+        // 每条命令可能已改变 run/task 状态，处理前重读当前 Run 状态。
+        let current = store
+            .run_state(run_id)?
+            .ok_or_else(|| ControlError::NotFound(format!("run {run_id} 不存在")))?;
+        match command.kind.as_str() {
+            "pause" => {
+                if matches!(current, RunState::Ready | RunState::Running) {
+                    store.transition_run_atomic(
+                        run_id,
+                        RunState::Pausing,
+                        "user",
+                        "run.paused",
+                        serde_json::json!({}),
+                        now(),
+                    )?;
+                }
+                // Blocked/Reviewing/Pausing/Paused：已处于等待/暂停态，标记 applied 即可。
+                store.apply_control_command(&command.id, now())?;
+            }
+            "wake" => {
+                if matches!(current, RunState::Paused | RunState::Pausing) {
+                    store.transition_run_atomic(
+                        run_id,
+                        RunState::Running,
+                        "user",
+                        "run.resumed",
+                        serde_json::json!({}),
+                        now(),
+                    )?;
+                    store.apply_control_command(&command.id, now())?;
+                } else {
+                    store.reject_control_command(&command.id, "当前不是 Paused/Pausing", now())?;
+                }
+            }
+            _ => {
+                store.reject_control_command(&command.id, "该命令不是排队命令", now())?;
+            }
+        }
+        handled.push(
+            store
+                .control_command(&command.id)?
+                .expect("command row must exist"),
+        );
+    }
+    Ok(handled)
+}
+
+/// 写一条 rejected 审计行并返回 NotAllowed，用于「非法操作也留痕」。
+fn reject_control(
+    store: &mut Store,
+    run_id: RunId,
+    target: Option<(TaskId, u64, u32)>,
+    kind: &str,
+    reason: &str,
+) -> ControlResult<ControlCommand> {
+    store.enqueue_control_command(
+        run_id,
+        target,
+        kind,
+        None,
+        ControlCommandState::Rejected,
+        Some(reason),
         now(),
     )?;
-    Ok(())
+    Err(ControlError::NotAllowed(reason.to_string()))
 }
 
 /// 在跑任务全部结束后，把 Pausing 收敛为 Paused。
@@ -178,14 +286,29 @@ pub fn approve(
     task_id: TaskId,
     approved_by: &str,
     reason: Option<&str>,
-) -> ControlResult<()> {
+) -> ControlResult<ControlCommand> {
     store.approve_task_atomic(run_id, task_id, approved_by, reason, now())?;
+    let target = store
+        .task_runtime(run_id, task_id)?
+        .map(|runtime| (task_id, runtime.generation, runtime.attempt));
+    let audit = store.enqueue_control_command(
+        run_id,
+        target,
+        "approve",
+        Some(serde_json::json!({
+            "approved_by": approved_by,
+            "reason": reason,
+        })),
+        ControlCommandState::Applied,
+        None,
+        now(),
+    )?;
 
     // 暂停中的 Run 保持暂停：放行只持久化任务状态，恢复仍只走 resume，
     // 与 Engine::update_run_state 里 current == Pausing 的早退防护对称。
     let current = store.run_state(run_id)?;
     if matches!(current, Some(RunState::Pausing) | Some(RunState::Paused)) {
-        return Ok(());
+        return Ok(audit);
     }
 
     // 放行后按任务状态统一收敛 Run：
@@ -202,11 +325,11 @@ pub fn approve(
             now(),
         )?;
     }
-    Ok(())
+    Ok(audit)
 }
 
 /// 验收：Reviewing → Accepted。
-pub fn accept(store: &mut Store, run_id: RunId) -> ControlResult<()> {
+pub fn accept(store: &mut Store, run_id: RunId) -> ControlResult<ControlCommand> {
     let current = store
         .run_state(run_id)?
         .ok_or_else(|| ControlError::NotFound(format!("run {run_id} 不存在")))?;
@@ -234,7 +357,40 @@ pub fn accept(store: &mut Store, run_id: RunId) -> ControlResult<()> {
         serde_json::json!({}),
         now(),
     )?;
-    Ok(())
+    let audit = store.enqueue_control_command(
+        run_id,
+        None,
+        "accept",
+        None,
+        ControlCommandState::Applied,
+        None,
+        now(),
+    )?;
+    Ok(audit)
+}
+
+/// 显式批准一条被 risk 关卡拦下的复现命令（M14' D4/D5 危险命令单独批准）。
+pub fn approve_reproduction_command(
+    store: &mut Store,
+    run_id: RunId,
+    command: &str,
+    approved_by: &str,
+) -> ControlResult<ControlCommand> {
+    store
+        .enqueue_control_command(
+            run_id,
+            None,
+            "approve",
+            Some(serde_json::json!({
+                "target": "reproduction",
+                "command": command,
+                "approved_by": approved_by,
+            })),
+            ControlCommandState::Applied,
+            None,
+            now(),
+        )
+        .map_err(ControlError::from)
 }
 
 #[cfg(test)]
@@ -362,6 +518,8 @@ mod tests {
             .unwrap();
 
         pause(&mut store, run).unwrap();
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Running));
+        apply_pending(&mut store, run).unwrap();
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Pausing));
 
         assert!(!settle_pausing(&mut store, run).unwrap());
@@ -371,7 +529,8 @@ mod tests {
         assert!(settle_pausing(&mut store, run).unwrap());
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Paused));
 
-        resume(&mut store, run).unwrap();
+        wake(&mut store, run).unwrap();
+        apply_pending(&mut store, run).unwrap();
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Running));
     }
 
@@ -389,8 +548,82 @@ mod tests {
             )
             .unwrap();
         pause(&mut store, run).unwrap();
-        resume(&mut store, run).unwrap();
+        apply_pending(&mut store, run).unwrap();
+        wake(&mut store, run).unwrap();
+        apply_pending(&mut store, run).unwrap();
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Running));
+    }
+
+    /// 空闲态（Blocked）虽无 claim 循环，也能把已接受的 pause 应用掉，不留悬挂。
+    #[test]
+    fn pause_is_applied_in_idle_state() {
+        let (mut store, run, _task) = setup();
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Running,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Blocked,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+
+        let command = pause(&mut store, run).unwrap();
+        assert_eq!(command.state, ControlCommandState::Accepted);
+
+        let applied = apply_pending(&mut store, run).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].state, ControlCommandState::Applied);
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Blocked));
+        assert!(store.pending_control_commands(run).unwrap().is_empty());
+    }
+
+    /// 伪造/过期 target_execution 在 apply 时被 rejected，不落地状态过渡。
+    #[test]
+    fn stale_or_forged_target_is_rejected_on_apply() {
+        let (mut store, run, task) = setup();
+        store
+            .transition_run_atomic(
+                run,
+                RunState::Running,
+                "core",
+                "t",
+                serde_json::json!({}),
+                0,
+            )
+            .unwrap();
+        store
+            .enqueue_control_command(
+                run,
+                Some((task, 99, 99)),
+                "pause",
+                None,
+                ControlCommandState::Accepted,
+                None,
+                1,
+            )
+            .unwrap();
+
+        let handled = apply_pending(&mut store, run).unwrap();
+        assert_eq!(handled.len(), 1);
+        assert_eq!(handled[0].state, ControlCommandState::Rejected);
+        assert_eq!(
+            handled[0].reject_reason.as_deref(),
+            Some("target execution 不匹配")
+        );
+        assert_eq!(store.run_state(run).unwrap(), Some(RunState::Running));
+        assert!(store.pending_control_commands(run).unwrap().is_empty());
     }
 
     /// 放行写入 HumanApproval，并把任务推到 Succeeded。
@@ -547,6 +780,7 @@ mod tests {
             )
             .unwrap();
         pause(&mut store, run).unwrap();
+        apply_pending(&mut store, run).unwrap();
         assert!(settle_pausing(&mut store, run).unwrap());
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Paused));
 

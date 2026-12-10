@@ -945,6 +945,13 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// 应用该 Run 已接受的 control 命令（pause/wake），由 drive 循环每波调用。
+    pub fn apply_control_commands(&mut self) -> Result<(), EngineError> {
+        crate::control::apply_pending(self.store, self.run_id)
+            .map(|_| ())
+            .map_err(|error| EngineError::Store(error.to_string()))
+    }
+
     /// 释放租约。
     pub fn release_lease(&mut self) -> Result<(), EngineError> {
         if let Some(lease) = self.lease.take() {
@@ -2691,9 +2698,33 @@ impl<'a> Engine<'a> {
                         .clone(),
                 };
                 if let Some((rule, detail)) = crate::risk::scan_command(&link.command) {
-                    return Err(EngineError::Store(format!(
-                        "复现命令命中危险规则 {rule}（{detail}），拒绝自动执行；需单独批准"
-                    )));
+                    let approved = self
+                        .store
+                        .control_commands_for_run(
+                            self.run_id,
+                            crate::store::ControlCommandState::Applied,
+                        )?
+                        .iter()
+                        .any(|command| {
+                            command.kind == "approve"
+                                && command
+                                    .payload
+                                    .as_ref()
+                                    .and_then(|payload| payload.get("target"))
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some("reproduction")
+                                && command
+                                    .payload
+                                    .as_ref()
+                                    .and_then(|payload| payload.get("command"))
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some(link.command.as_str())
+                        });
+                    if !approved {
+                        return Err(EngineError::Store(format!(
+                            "复现命令命中危险规则 {rule}（{detail}），需显式批准后才执行"
+                        )));
+                    }
                 }
                 if !links
                     .iter()
@@ -2947,6 +2978,7 @@ pub fn drive_with_sink(
         if let Some(ttl) = renew_ttl {
             engine.renew_lease(ttl)?;
         }
+        engine.apply_control_commands()?;
         let report = engine.step_with_sink(exec, sink)?;
         let done = report.run_state.is_terminal()
             || report.run_state == RunState::Paused
@@ -2976,6 +3008,7 @@ pub fn drive_parallel_with_sink(
         if let Some(ttl) = renew_ttl {
             engine.renew_lease(ttl)?;
         }
+        engine.apply_control_commands()?;
         let report = engine.step_parallel_with_renew(factory, sink, max_threads, renew_ttl)?;
         let done = report.run_state.is_terminal()
             || report.run_state == RunState::Paused

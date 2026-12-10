@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::store::{StoreError, StoreResult};
 
 /// 当前代码期望的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 pub(crate) fn ensure_schema(conn: &mut Connection) -> StoreResult<i64> {
     conn.execute_batch(
@@ -66,6 +66,7 @@ fn migrate_to(conn: &rusqlite::Transaction<'_>, version: i64) -> StoreResult<()>
         7 => v7_execution_config(conn),
         8 => v8_artifacts(conn),
         9 => v9_execution_versions(conn),
+        10 => v10_control_commands(conn),
         other => Err(StoreError::Corrupt {
             field: "schema_meta.version",
             raw: format!("未知的迁移版本 {other}"),
@@ -299,6 +300,35 @@ fn v9_execution_versions(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
     .map_err(StoreError::Db)
 }
 
+/// v10：控制命令三态（M14' D5）。
+///
+/// pause/wake 入队为 `accepted`，applier=owner 驱动循环应用；cancel 保持即时
+/// 并写一条 `applied` 审计行。
+fn v10_control_commands(conn: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS control_commands (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            target_task TEXT,
+            target_generation INTEGER,
+            target_attempt INTEGER,
+            kind TEXT NOT NULL CHECK (kind IN ('pause', 'wake', 'cancel', 'approve', 'accept')),
+            payload TEXT,
+            state TEXT NOT NULL CHECK (state IN ('accepted', 'applied', 'rejected')),
+            reject_reason TEXT,
+            created_at INTEGER NOT NULL,
+            applied_at INTEGER,
+            FOREIGN KEY (run_id) REFERENCES runs(id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_control_commands_run_state
+            ON control_commands(run_id, state, created_at);
+        "#,
+    )
+    .map_err(StoreError::Db)
+}
+
 fn column_exists(conn: &rusqlite::Transaction<'_>, table: &str, column: &str) -> StoreResult<bool> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -336,6 +366,7 @@ mod tests {
             "mailbox",
             "artifacts",
             "execution_versions",
+            "control_commands",
         ] {
             let n: i64 = conn
                 .query_row(
@@ -417,6 +448,18 @@ mod tests {
         tx.commit().unwrap();
         assert!(has_col(&conn, "execution_versions", "baseline_blob"));
         assert!(has_col(&conn, "execution_versions", "frozen_accepted"));
+    }
+
+    #[test]
+    fn v10_control_commands_migration_is_idempotent() {
+        let mut conn = fresh();
+        ensure_schema(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        v10_control_commands(&tx).unwrap();
+        v10_control_commands(&tx).unwrap();
+        tx.commit().unwrap();
+        assert!(has_col(&conn, "control_commands", "reject_reason"));
+        assert!(has_col(&conn, "control_commands", "applied_at"));
     }
 
     /// 从 v1 升级到 v2：老数据完好，新列已补且默认 0。
