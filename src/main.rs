@@ -465,6 +465,8 @@ fn execute_plan(
         .into(),
         supports_mailbox: false,
         supports_cancel: options.real || options.claude,
+        checks_cfg_hash: String::new(),
+        checks: None,
     };
     store
         .create_run_with_config(

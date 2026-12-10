@@ -2092,6 +2092,28 @@ impl<'a> Engine<'a> {
             serde_json::json!({ "workflow": self.plan.workflow }),
             (self.clock)(),
         )?;
+        // D9：批准时读取并冻结 checks.cfg；配置命令过同一条风险关卡。
+        if self.store.run_runtime_snapshot(self.run_id)?.is_some() {
+            if let Some(workspace) = self.workspace.as_deref() {
+                let loaded = crate::checks::load(workspace)
+                    .map_err(|error| EngineError::Store(format!("读取检查配置失败: {error}")))?;
+                let hash = match &loaded {
+                    Some(config) => {
+                        for (phase, command) in config.commands() {
+                            if let Some((rule, detail)) = crate::risk::scan_command(command) {
+                                return Err(EngineError::Store(format!(
+                                    "检查配置 {phase} 命令命中危险规则 {rule}（{detail}）：{command}"
+                                )));
+                            }
+                        }
+                        config.hash()
+                    }
+                    None => String::new(),
+                };
+                self.store
+                    .freeze_checks_config(self.run_id, loaded.as_ref(), &hash)?;
+            }
+        }
         self.set_run_state(RunState::Ready, &mut report)?;
         Ok(())
     }

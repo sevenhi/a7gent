@@ -262,6 +262,12 @@ pub struct RuntimeSnapshot {
     pub provider: String,
     pub supports_mailbox: bool,
     pub supports_cancel: bool,
+    /// 批准时冻结的 `checks.cfg` 内容 hash；空串表示未冻结（无配置或旧快照）。
+    #[serde(default)]
+    pub checks_cfg_hash: String,
+    /// 批准时冻结的 `checks.cfg` 快照；执行期不重新读工作区（D9）。
+    #[serde(default)]
+    pub checks: Option<crate::checks::ChecksConfig>,
 }
 
 pub struct Store {
@@ -1302,6 +1308,40 @@ impl Store {
             None => Ok(None),
             Some(raw) => from_json("runs.runtime_snapshot", &raw),
         }
+    }
+
+    /// 把批准时冻结的 `checks.cfg` 合并进执行配置快照（D9）。
+    pub fn update_runtime_snapshot(
+        &mut self,
+        run_id: RunId,
+        snapshot: &RuntimeSnapshot,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE runs SET runtime_snapshot = ?1 WHERE id = ?2",
+            params![json(snapshot), run_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// 冻结 `checks.cfg`：写入 hash 与快照；执行期不再从工作区重读。
+    pub fn freeze_checks_config(
+        &mut self,
+        run_id: RunId,
+        checks: Option<&crate::checks::ChecksConfig>,
+        hash: &str,
+    ) -> StoreResult<()> {
+        let mut snapshot = self
+            .run_runtime_snapshot(run_id)?
+            .unwrap_or(RuntimeSnapshot {
+                provider: String::new(),
+                supports_mailbox: false,
+                supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
+            });
+        snapshot.checks_cfg_hash = hash.to_string();
+        snapshot.checks = checks.cloned();
+        self.update_runtime_snapshot(run_id, &snapshot)
     }
 
     pub fn run_deadline(&self, run_id: RunId) -> StoreResult<Option<i64>> {
@@ -3489,6 +3529,8 @@ mod tests {
             provider: "codex".into(),
             supports_mailbox: true,
             supports_cancel: true,
+            checks_cfg_hash: String::new(),
+            checks: None,
         };
         store
             .create_run_with_config(
@@ -3538,6 +3580,8 @@ mod tests {
                     provider: "codex".into(),
                     supports_mailbox: false,
                     supports_cancel: true,
+                    checks_cfg_hash: String::new(),
+                    checks: None,
                 }),
                 None,
             )
@@ -3558,6 +3602,8 @@ mod tests {
                 provider: "codex".into(),
                 supports_mailbox: false,
                 supports_cancel: true,
+                checks_cfg_hash: String::new(),
+                checks: None,
             })
         );
     }
@@ -3590,6 +3636,8 @@ mod tests {
                     provider: "codex".into(),
                     supports_mailbox: false,
                     supports_cancel: true,
+                    checks_cfg_hash: String::new(),
+                    checks: None,
                 }),
                 None,
             )
@@ -3758,6 +3806,8 @@ mod tests {
                     provider: "codex".into(),
                     supports_mailbox: false,
                     supports_cancel: true,
+                    checks_cfg_hash: String::new(),
+                    checks: None,
                 }),
                 None,
             )

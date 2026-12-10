@@ -24,6 +24,7 @@ pub enum SupervisorError {
     Lease(LeaseError),
     Engine(EngineError),
     NeedsConfig(&'static str),
+    Checks(String),
 }
 
 impl std::fmt::Display for SupervisorError {
@@ -32,6 +33,7 @@ impl std::fmt::Display for SupervisorError {
             SupervisorError::Store(e) => write!(f, "{e}"),
             SupervisorError::Lease(e) => write!(f, "{e}"),
             SupervisorError::Engine(e) => write!(f, "{e}"),
+            SupervisorError::Checks(e) => write!(f, "检查配置: {e}"),
             SupervisorError::NeedsConfig(field) => {
                 write!(f, "Run 缺少执行配置字段 {field}，禁止续跑")
             }
@@ -102,6 +104,19 @@ impl RunSupervisor {
             .store
             .run_runtime_snapshot(self.run_id)?
             .ok_or(SupervisorError::NeedsConfig("runtime_snapshot"))?;
+        // D9：下次 run/resume/worker 启动时，若 checks.cfg 与批准时 hash 不一致，
+        // 强制重新确认；执行期不再从工作区重读。
+        if !runtime_snapshot.checks_cfg_hash.is_empty() {
+            let current = crate::checks::load(&workspace).map_err(SupervisorError::Checks)?;
+            match current {
+                Some(config) if config.hash() == runtime_snapshot.checks_cfg_hash => {}
+                _ => {
+                    return Err(SupervisorError::Checks(
+                        "checks.cfg 与批准时不一致，需重新确认后批准".to_string(),
+                    ))
+                }
+            }
+        }
         let deadline_millis = self.store.run_deadline(self.run_id)?;
         Ok(ResumeConfig {
             workspace,
@@ -241,6 +256,8 @@ mod tests {
                     provider: "demo".into(),
                     supports_mailbox: false,
                     supports_cancel: false,
+                    checks_cfg_hash: String::new(),
+                    checks: None,
                 }),
                 None,
             )
@@ -286,6 +303,8 @@ mod tests {
                     provider: "demo".into(),
                     supports_mailbox: false,
                     supports_cancel: false,
+                    checks_cfg_hash: String::new(),
+                    checks: None,
                 }),
                 None,
             )
@@ -314,6 +333,8 @@ mod tests {
                 provider: "codex".into(),
                 supports_mailbox: false,
                 supports_cancel: true,
+                checks_cfg_hash: String::new(),
+                checks: None,
             },
             deadline_millis: None,
         };
@@ -322,5 +343,40 @@ mod tests {
             err,
             SupervisorError::NeedsConfig("runtime_snapshot.provider")
         ));
+    }
+
+    /// 批准后修改 checks.cfg 导致 hash 不一致 → load_config 返回 Checks 错误（D9）。
+    #[test]
+    fn modified_checks_config_rejects_resume_or_worker_start() {
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        let ws = tempfile::tempdir().unwrap();
+        // 写入 checks.cfg 并计算 hash
+        std::fs::write(ws.path().join("checks.cfg"), r#"{"test":"npm test"}"#).unwrap();
+        let original_hash = crate::checks::load(ws.path()).unwrap().unwrap().hash();
+        store
+            .create_run_with_config(
+                run,
+                &plan(30),
+                RunState::Draft,
+                Some(ws.path()),
+                Some(&RuntimeSnapshot {
+                    provider: "demo".into(),
+                    supports_mailbox: false,
+                    supports_cancel: false,
+                    checks_cfg_hash: original_hash.clone(),
+                    checks: crate::checks::load(ws.path()).unwrap(),
+                }),
+                None,
+            )
+            .unwrap();
+        // 修改 checks.cfg 使 hash 不匹配
+        std::fs::write(ws.path().join("checks.cfg"), r#"{"test":"yarn test"}"#).unwrap();
+        let mut supervisor = RunSupervisor::new(store, run, "worker".to_string());
+        let err = supervisor.load_config().unwrap_err();
+        assert!(
+            matches!(&err, SupervisorError::Checks(m) if m.contains("不一致")),
+            "应返回 Checks 错误，实际是 {err}"
+        );
     }
 }
