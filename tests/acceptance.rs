@@ -37,6 +37,8 @@ fn new_run(store: &mut Store, plan: &Plan) -> RunId {
                 provider: "demo".into(),
                 supports_mailbox: false,
                 supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
             }),
             None,
         )
@@ -1350,6 +1352,8 @@ fn prepare_resumeable_investigation(dir: &Path, workspace: &Path) -> (std::path:
                 provider: "demo".into(),
                 supports_mailbox: false,
                 supports_cancel: false,
+                checks_cfg_hash: String::new(),
+                checks: None,
             }),
             None,
         )
