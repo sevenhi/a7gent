@@ -2,8 +2,9 @@
 //!
 //! 模板只描述阶段、角色需求与门禁；具体文件路径、验证命令由 Planner 在运行期填充。
 
+use crate::checks::ChecksConfig;
 use crate::domain::Access;
-use crate::plan::{Gate, Plan, TaskSpec};
+use crate::plan::{CheckSpec, CheckTrust, Gate, Plan, TaskKind, TaskSpec};
 
 /// 只读排查：澄清 → 调查 → 汇总。
 pub fn investigation(objective: impl Into<String>) -> Plan {
@@ -132,6 +133,85 @@ pub fn feature(objective: impl Into<String>) -> Plan {
         workflow_version: 1,
         tasks: vec![analyze, design, implement, verify, review, accept],
         max_parallel: 2,
+    }
+}
+
+/// `feature` 的项目检查配置版本（M14' D9/F-3）：
+/// - `Some(config)`：用 `checks.cfg` 的 `test`/`lint`/`build` 生成「实现」的
+///   引擎检查（check_id 分别为 `tests`/`lint`/`build`，非空才生成），并把
+///   「验证」脚本换成 `config.test`；命令带 env 白名单。
+/// - `None`：返回明确错误，绝不默认 Cargo。
+pub fn feature_with_checks(
+    objective: impl Into<String>,
+    checks: Option<&ChecksConfig>,
+) -> Result<Plan, String> {
+    let Some(config) = checks else {
+        return Err(
+            "未配置项目检查：请在 workspace 放一个 checks.cfg，或改用 --plan 自定义计划"
+                .to_string(),
+        );
+    };
+    let mut plan = feature(objective);
+    apply_feature_config(&mut plan, config);
+    Ok(plan)
+}
+
+/// 把冻结的项目检查配置写进 feature 计划的「实现」检查与「验证」脚本。
+///
+/// 批准时（approve_plan）会用批准时读到的 config 再次调用本函数，覆盖计划生成
+/// 之后、批准之前可能被改动的 commands，保证执行的是批准时的那份配置。
+pub fn apply_feature_config(plan: &mut Plan, config: &ChecksConfig) {
+    for task in &mut plan.tasks {
+        if task.title == "实现" {
+            task.checks
+                .retain(|c| !matches!(c.check_id.as_str(), "tests" | "lint" | "build"));
+            task.gates.retain(|g| {
+                !matches!(
+                    g,
+                    Gate::CommandCheck { check_id, .. }
+                        if matches!(check_id.as_str(), "tests" | "lint" | "build")
+                )
+            });
+            for (check_id, command) in config.commands() {
+                task.checks.push(CheckSpec {
+                    check_id: check_id.to_string(),
+                    command: command.to_string(),
+                    timeout_secs: crate::plan::default_check_timeout(),
+                    env_whitelist: Some(config.env.clone()),
+                });
+                task.gates.push(Gate::CommandCheck {
+                    check_id: check_id.to_string(),
+                    trust: CheckTrust::EngineOnly,
+                });
+            }
+        }
+        if task.title == "验证" {
+            let body = config
+                .test
+                .clone()
+                .filter(|command| !command.trim().is_empty())
+                .unwrap_or_else(|| "true".to_string());
+            match &mut task.kind {
+                TaskKind::Script { body: script, .. } => *script = body,
+                TaskKind::Agent => {
+                    task.kind = TaskKind::Script {
+                        body,
+                        timeout_secs: crate::plan::default_script_timeout(),
+                        outputs: Vec::new(),
+                    };
+                }
+            }
+            if !task
+                .gates
+                .iter()
+                .any(|g| matches!(g, Gate::CommandCheck { check_id, .. } if check_id == "script"))
+            {
+                task.gates.push(Gate::CommandCheck {
+                    check_id: "script".into(),
+                    trust: CheckTrust::EngineOnly,
+                });
+            }
+        }
     }
 }
 

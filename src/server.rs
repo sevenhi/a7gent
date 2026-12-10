@@ -186,10 +186,12 @@ fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
     }
 
     let path = request.path.as_str();
-    // GET 读端点也做 Host/Origin 校验（D10）：artifact/events/snapshot
-    // 含有源码 diff、报告内容与活动细节，DNS rebinding 下可被跨源读。
+    // GET 读端点也做 Host/Origin 校验（D10）：artifact/events/snapshot 含有源码
+    // diff、报告内容与活动细节，`/runs` 与 `/devices` 会枚举全库 Run/设备，
+    // DNS rebinding 下可被跨源枚举。`/runs/` 子路径与列表端点一起纳入校验，忽略
+    // `/health` 与静态页面。
     if request.method.as_str() == "GET"
-        && path.starts_with("/runs/")
+        && (path == "/runs" || path == "/devices" || path.starts_with("/runs/"))
         && !validate_get_origin(&request, ctx)
     {
         return respond_json_status(

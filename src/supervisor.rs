@@ -86,6 +86,11 @@ impl RunSupervisor {
         &self.store
     }
 
+    /// 常驻 owner 的驱动循环需要把 Store 借给 `control::apply_pending`。
+    pub fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+
     pub fn lease_info(&self) -> Option<&Lease> {
         self.lease.as_ref()
     }

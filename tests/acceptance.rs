@@ -1182,7 +1182,28 @@ fn cli_approve_completes_bug_fix_with_two_human_gates() {
 
 #[test]
 fn cli_approve_completes_feature_with_two_human_gates() {
-    let output = run_cli_with_approve("feature");
+    // F-3/D9：feature 模板不再默认 cargo，必须先 provision 一份 checks.cfg。
+    let workspace = minimal_workspace();
+    std::fs::write(
+        workspace.path().join("checks.cfg"),
+        r#"{"test":"true","lint":"true","build":"true"}"#,
+    )
+    .unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args([
+            "run",
+            "feature",
+            "验证连续人工门禁",
+            "--yes",
+            "--approve",
+            "--accept",
+            "--cwd",
+        ])
+        .arg(workspace.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .expect("CLI feature 应能启动");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

@@ -212,3 +212,43 @@ fn approve_plan_rejects_dangerous_checks_config_command() {
     assert!(msg.contains("rm -rf"), "错误信息应包含被拒绝的命令: {msg}");
     assert!(msg.contains("test"), "错误信息应包含命令所属阶段: {msg}");
 }
+
+/// checks.cfg 的 `dangerous` 列表命中时，approve_plan 同样拒绝（D9/F-3）。
+#[test]
+fn approve_plan_rejects_user_dangerous_list_match() {
+    let mut store = Store::open_in_memory().unwrap();
+    let plan = plan_with("true", CheckTrust::EngineOnly);
+    let run = RunId::new();
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ws.path().join("checks.cfg"),
+        r#"{"test":"npm run custom-cleanup","dangerous":["custom-cleanup"]}"#,
+    )
+    .unwrap();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            Some(ws.path()),
+            Some(&RuntimeSnapshot {
+                provider: "codex".into(),
+                supports_mailbox: false,
+                supports_cancel: true,
+                checks_cfg_hash: String::new(),
+                checks: None,
+            }),
+            None,
+        )
+        .unwrap();
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    let err = engine.approve_plan().unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("custom-cleanup"),
+        "错误信息应包含命中项: {msg}"
+    );
+    assert!(msg.contains("test"), "错误信息应包含命令所属阶段: {msg}");
+}

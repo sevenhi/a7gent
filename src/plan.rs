@@ -57,9 +57,13 @@ pub struct CheckSpec {
     /// 超时秒数。
     #[serde(default = "default_check_timeout")]
     pub timeout_secs: u64,
+    /// 项目检查配置派生的命令要约束的子进程环境（`KEY=VALUE` 白名单）。
+    /// `None` 表示沿用宿主环境；`Some` 表示以最小必需环境 + 白名单取并集执行。
+    #[serde(default)]
+    pub env_whitelist: Option<Vec<String>>,
 }
 
-fn default_check_timeout() -> u64 {
+pub(crate) fn default_check_timeout() -> u64 {
     600
 }
 
@@ -85,7 +89,7 @@ pub enum TaskKind {
     },
 }
 
-fn default_script_timeout() -> u64 {
+pub(crate) fn default_script_timeout() -> u64 {
     600
 }
 
@@ -225,6 +229,7 @@ impl TaskSpec {
             check_id: check_id.to_string(),
             command: command.to_string(),
             timeout_secs: default_check_timeout(),
+            env_whitelist: None,
         });
         self.gates.push(Gate::CommandCheck {
             check_id: check_id.to_string(),

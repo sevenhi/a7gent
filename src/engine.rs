@@ -1191,6 +1191,7 @@ impl<'a> Engine<'a> {
                 check_id: link.check_id.clone(),
                 command: link.command.clone(),
                 timeout_secs: 600,
+                env_whitelist: None,
             };
             if let Some(existing) = specs
                 .iter_mut()
@@ -2093,25 +2094,28 @@ impl<'a> Engine<'a> {
             (self.clock)(),
         )?;
         // D9：批准时读取并冻结 checks.cfg；配置命令过同一条风险关卡。
-        if self.store.run_runtime_snapshot(self.run_id)?.is_some() {
-            if let Some(workspace) = self.workspace.as_deref() {
-                let loaded = crate::checks::load(workspace)
-                    .map_err(|error| EngineError::Store(format!("读取检查配置失败: {error}")))?;
-                let hash = match &loaded {
-                    Some(config) => {
-                        for (phase, command) in config.commands() {
-                            if let Some((rule, detail)) = crate::risk::scan_command(command) {
+        // 已由 CLI（feature 模板）在创建 Run 时冻结过的，此处绝不重读工作区——
+        // 这封死「生成计划后、批准前改 checks.cfg 洗白命令」的窗口（F-3）。
+        if let Some(existing) = self.store.run_runtime_snapshot(self.run_id)? {
+            if existing.checks_cfg_hash.is_empty() {
+                if let Some(workspace) = self.workspace.as_deref() {
+                    let loaded = crate::checks::load(workspace).map_err(|error| {
+                        EngineError::Store(format!("读取检查配置失败: {error}"))
+                    })?;
+                    let hash = match &loaded {
+                        Some(config) => {
+                            if let Some((phase, command, hit)) = config.scan_dangerous() {
                                 return Err(EngineError::Store(format!(
-                                    "检查配置 {phase} 命令命中危险规则 {rule}（{detail}）：{command}"
+                                    "检查配置 {phase} 命令 {command} {hit}"
                                 )));
                             }
+                            config.hash()
                         }
-                        config.hash()
-                    }
-                    None => String::new(),
-                };
-                self.store
-                    .freeze_checks_config(self.run_id, loaded.as_ref(), &hash)?;
+                        None => String::new(),
+                    };
+                    self.store
+                        .freeze_checks_config(self.run_id, loaded.as_ref(), &hash)?;
+                }
             }
         }
         self.set_run_state(RunState::Ready, &mut report)?;

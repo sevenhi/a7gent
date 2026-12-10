@@ -203,6 +203,7 @@ mod tests {
             check_id: "c".into(),
             command: "true".into(),
             timeout_secs: 10,
+            env_whitelist: None,
         });
 
         let first = WorkspaceLock::acquire_in(&script_plan, ws.path(), lock_dir.path())

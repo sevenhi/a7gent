@@ -38,6 +38,22 @@ impl ChecksConfig {
     pub fn hash(&self) -> String {
         sha256_hex(serde_json::to_vec(self).unwrap_or_default().as_slice())
     }
+
+    /// 风险关卡：任一非空命令命中内置规则或用户 `dangerous` 子串时返回
+    /// `(阶段, 命令, 命中说明)`。命中说明直接进错误信息，供模型/用户确认。
+    pub fn scan_dangerous(&self) -> Option<(&'static str, &str, String)> {
+        for (phase, command) in self.commands() {
+            if let Some((rule, detail)) = crate::risk::scan_command(command) {
+                return Some((phase, command, format!("命中内置规则 {rule}（{detail}）")));
+            }
+            for banned in &self.dangerous {
+                if !banned.trim().is_empty() && command.contains(banned) {
+                    return Some((phase, command, format!("命中 dangerous 列表「{banned}」")));
+                }
+            }
+        }
+        None
+    }
 }
 
 /// 读取并解析 `workspace/checks.cfg`。文件不存在返回 `Ok(None)`（不默认 Cargo），
@@ -86,5 +102,35 @@ mod tests {
         std::fs::write(dir.path().join("checks.cfg"), "{not json").unwrap();
         let error = load(dir.path()).unwrap_err();
         assert!(error.contains("checks.cfg"), "{error}");
+    }
+
+    #[test]
+    fn scan_dangerous_hits_builtin_rule() {
+        let config = ChecksConfig {
+            test: Some("cargo test".into()),
+            lint: Some("rm -rf /tmp/out".into()),
+            build: None,
+            env: Vec::new(),
+            dangerous: Vec::new(),
+        };
+        let (phase, command, hit) = config.scan_dangerous().unwrap();
+        assert_eq!(phase, "lint");
+        assert_eq!(command, "rm -rf /tmp/out");
+        assert!(hit.contains("rm-rf"), "{hit}");
+    }
+
+    #[test]
+    fn scan_dangerous_hits_user_banned_substring() {
+        let config = ChecksConfig {
+            test: Some("npm run evil-magic".into()),
+            lint: None,
+            build: None,
+            env: Vec::new(),
+            dangerous: vec!["evil-magic".into()],
+        };
+        let (phase, command, hit) = config.scan_dangerous().unwrap();
+        assert_eq!(phase, "test");
+        assert_eq!(command, "npm run evil-magic");
+        assert!(hit.contains("evil-magic"), "{hit}");
     }
 }

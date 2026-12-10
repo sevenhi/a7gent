@@ -80,3 +80,99 @@ fn worker_resumes_existing_run_without_creating_a_new_one() {
     let parsed: serde_json::Value = serde_json::from_str(&identity).unwrap();
     assert!(parsed["id"].as_str().is_some(), "{identity}");
 }
+
+/// F-4 / E4-2：两个独立 `serve --worker` 进程共用同一 `XDG_DATA_HOME` 时，
+/// 必须读回同一个 device id（不新建第二条身份）；后一进程注册幂等。
+#[test]
+fn device_id_is_stable_across_independent_worker_processes() {
+    let ws_one = cargo_workspace();
+    let ws_two = cargo_workspace();
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+
+    let db_one_dir = tempfile::tempdir().unwrap();
+    let db_one = db_one_dir.path().join("a7.db");
+    let run_one = {
+        let create = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+            .args(["run", "bug-fix", "device 稳定性 1", "--yes", "--db"])
+            .arg(&db_one)
+            .args(["--cwd"])
+            .arg(ws_one.path())
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .output()
+            .expect("CLI run 应能启动");
+        assert!(
+            create.status.success(),
+            "创建首个中止阶段应成功\nstdout:\n{}",
+            String::from_utf8_lossy(&create.stdout)
+        );
+        run_ids(&db_one)[0].to_string()
+    };
+
+    let worker_one = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["serve", "--worker", "--db"])
+        .arg(&db_one)
+        .args(["--run", &run_one, "--approve", "--accept"])
+        .env("XDG_DATA_HOME", data_dir.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .expect("worker 1 应能启动");
+    assert!(
+        worker_one.status.success(),
+        "worker 1 应续跑完成\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&worker_one.stdout),
+        String::from_utf8_lossy(&worker_one.stderr)
+    );
+
+    let identity_path = data_dir.path().join("a7gent").join("device.json");
+    let read_id = || {
+        let text = std::fs::read_to_string(&identity_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        parsed["id"].as_str().unwrap().to_string()
+    };
+    let first_id = read_id();
+
+    // 第二个独立 worker：新的 DB / Run，但同一 XDG_DATA_HOME。
+    let db_two_dir = tempfile::tempdir().unwrap();
+    let db_two = db_two_dir.path().join("a7.db");
+    let create_two = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "bug-fix", "device 稳定性 2", "--yes", "--db"])
+        .arg(&db_two)
+        .args(["--cwd"])
+        .arg(ws_two.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .expect("CLI run 2 应能启动");
+    assert!(
+        create_two.status.success(),
+        "创建第二个中止阶段应成功\nstdout:\n{}",
+        String::from_utf8_lossy(&create_two.stdout)
+    );
+    let run_two = run_ids(&db_two)[0].to_string();
+
+    let worker_two = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["serve", "--worker", "--db"])
+        .arg(&db_two)
+        .args(["--run", &run_two, "--approve", "--accept"])
+        .env("XDG_DATA_HOME", data_dir.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .expect("worker 2 应能启动");
+    assert!(
+        worker_two.status.success(),
+        "worker 2 应续跑完成\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&worker_two.stdout),
+        String::from_utf8_lossy(&worker_two.stderr)
+    );
+
+    let second_id = read_id();
+    assert_eq!(second_id, first_id, "两个 worker 应读回同一 device id");
+
+    // 第二个库里的设备表只有一条身份（注册幂等），且 id 一致。
+    let store = Store::open(&db_two).unwrap();
+    let devices = store.devices().unwrap();
+    assert_eq!(devices.len(), 1, "第二个进程不得新建第二条设备身份");
+    assert_eq!(devices[0].id, first_id);
+
+    let _ = (ws_two, data_dir, runtime_dir, db_two_dir, db_one_dir);
+}

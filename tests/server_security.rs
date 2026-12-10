@@ -175,6 +175,34 @@ fn loopback_bind_rejects_non_loopback_host_even_when_origin_matches() {
     );
 }
 
+/// GET 列表端点（F-1/D10）：回环绑定下用非回环 Host 请求 `/runs` 必须被拒绝，
+/// 防止 DNS rebinding 跨源枚举全库 Run。
+#[test]
+fn get_runs_list_rejects_non_loopback_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    a7gent::store::Store::open(&db).unwrap();
+    let port = start_server(&db);
+    let request = "GET /runs HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+    let (code, _) = raw_request(port, request);
+    assert_eq!(
+        code, 403,
+        "非回环 Host 的 GET /runs 应被拒绝（DNS rebinding）"
+    );
+}
+
+/// GET 列表端点（F-1/D10）：跨源 Origin 请求 `/devices` 必须被拒绝。
+#[test]
+fn get_devices_list_rejects_foreign_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    a7gent::store::Store::open(&db).unwrap();
+    let port = start_server(&db);
+    let request = "GET /devices HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n\r\n";
+    let (code, _) = raw_request(port, request);
+    assert_eq!(code, 403, "跨源 Origin 的 GET /devices 应被拒绝");
+}
+
 /// 64 个空闲连接占满上限后，第 65 个连接应被立即关闭。
 #[test]
 fn sixty_fifth_connection_is_closed_immediately() {

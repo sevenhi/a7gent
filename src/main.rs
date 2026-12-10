@@ -312,6 +312,7 @@ struct DriveOptions {
     claude: bool,
     cwd: PathBuf,
     approve_plan: bool,
+    continuous: bool,
 }
 
 fn drive_supervisor(
@@ -338,8 +339,66 @@ fn drive_supervisor(
             .map_err(|e| format!("读取人工门禁失败: {e}"))?
     };
 
-    let last_state;
     loop {
+        // D5/D6 常驻 owner：每轮先应用已接受的 pause/wake，再重读 awaiting。
+        // HTTP approve/accept/wake 可能已改变状态，之前拦在人工门禁的轮询不能
+        // 只依赖启动时的那份 awaiting 快照。
+        if options.continuous {
+            let run_id = supervisor.run_id();
+            a7gent::control::apply_pending(supervisor.store_mut(), run_id)
+                .map_err(|e| format!("应用控制命令失败: {e}"))?;
+            awaiting = {
+                let engine = supervisor
+                    .engine()
+                    .map_err(|e| format!("初始化引擎失败: {e}"))?;
+                engine
+                    .awaiting_tasks()
+                    .map_err(|e| format!("读取人工门禁失败: {e}"))?
+            };
+            let state = supervisor
+                .store()
+                .run_state(supervisor.run_id())
+                .map_err(|e| format!("读取状态失败: {e}"))?
+                .ok_or_else(|| "run 不存在".to_string())?;
+            if state.is_terminal() {
+                break;
+            }
+            // `--approve` 在常驻态轮询时兜底放行：HTTP approve 与 worker 自身的
+            // `--approve` 都能驱动原 Run 续跑，不新建替代 Run。
+            if !awaiting.is_empty() && options.approve {
+                let mut engine = supervisor
+                    .engine()
+                    .map_err(|e| format!("初始化引擎失败: {e}"))?;
+                for id in awaiting.clone() {
+                    if let Err(e) = engine.approve(id) {
+                        return Err(format!("放行 {id} 失败: {e}"));
+                    }
+                    println!("已放行人工门禁: {id}");
+                }
+                awaiting.clear();
+                continue;
+            }
+            // 只有可派发态才驱动；Paused/Reviewing/Blocked 等空闲态等待控制命令，
+            // 避免无进展时忙等（lease 仍有 TTL 覆盖，按期续租即可）。
+            let idle =
+                !matches!(state, RunState::Ready | RunState::Running) || !awaiting.is_empty();
+            if idle {
+                if options.accept && state == RunState::Reviewing {
+                    let mut engine = supervisor
+                        .engine()
+                        .map_err(|e| format!("初始化引擎失败: {e}"))?;
+                    if let Err(e) = engine.accept() {
+                        println!("未执行验收: {e}");
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                supervisor
+                    .renew(ttl)
+                    .map_err(|e| format!("续租失败（已停止推进）: {e}"))?;
+                continue;
+            }
+        }
+
         if awaiting.is_empty() {
             let reports = {
                 let mut engine = supervisor
@@ -403,8 +462,12 @@ fn drive_supervisor(
                     awaiting.push(*id);
                 }
             }
+            // 常驻模式：本轮推进完回到循环顶部，重新应用控制命令并读状态；终态
+            // 在下一轮顶部退出。
+            if options.continuous {
+                continue;
+            }
             if !options.approve || awaiting.is_empty() {
-                last_state = report.run_state;
                 break;
             }
         }
@@ -423,15 +486,17 @@ fn drive_supervisor(
             continue;
         }
 
-        last_state = supervisor
-            .store()
-            .run_state(supervisor.run_id())
-            .map_err(|e| format!("读取状态失败: {e}"))?
-            .ok_or_else(|| "run 不存在".to_string())?;
+        if options.continuous {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            supervisor
+                .renew(ttl)
+                .map_err(|e| format!("续租失败（已停止推进）: {e}"))?;
+            continue;
+        }
         break;
     }
 
-    if options.accept {
+    if options.accept && !options.continuous {
         let mut engine = supervisor
             .engine()
             .map_err(|e| format!("初始化引擎失败: {e}"))?;
@@ -443,7 +508,6 @@ fn drive_supervisor(
         .store()
         .run_state(supervisor.run_id())
         .map_err(|e| format!("读取状态失败: {e}"))?;
-    let _ = last_state;
     Ok(state)
 }
 
@@ -451,6 +515,7 @@ fn execute_plan(
     mut store: Store,
     plan: a7gent::plan::Plan,
     workspace: PathBuf,
+    checks: Option<a7gent::checks::ChecksConfig>,
     options: &RunOptions,
 ) -> Result<RunId, String> {
     let run = RunId::new();
@@ -465,8 +530,8 @@ fn execute_plan(
         .into(),
         supports_mailbox: false,
         supports_cancel: options.real || options.claude,
-        checks_cfg_hash: String::new(),
-        checks: None,
+        checks_cfg_hash: checks.as_ref().map(|c| c.hash()).unwrap_or_default(),
+        checks,
     };
     store
         .create_run_with_config(
@@ -494,6 +559,7 @@ fn execute_plan(
         claude: options.claude,
         cwd: workspace.clone(),
         approve_plan: true,
+        continuous: false,
     };
     let final_state = drive_supervisor(&mut supervisor, &plan, &drive_options)?;
 
@@ -572,6 +638,7 @@ fn resume_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
         claude: provider == "claude",
         cwd: config.workspace.clone(),
         approve_plan: false,
+        continuous: false,
     };
 
     let _lock = WorkspaceLock::acquire(&plan, &config.workspace)
@@ -712,6 +779,7 @@ fn serve_worker(args: &[String]) -> Result<(), String> {
         claude: provider == "claude",
         cwd: config.workspace.clone(),
         approve_plan: false,
+        continuous: true,
     };
 
     let _lock = WorkspaceLock::acquire(&plan, &config.workspace)
@@ -733,7 +801,8 @@ fn serve_worker(args: &[String]) -> Result<(), String> {
 
 fn run_command(args: &[String]) -> Result<(), String> {
     let options = parse_run_args(args)?;
-    let plan = if let Some(path) = &options.plan_file {
+    let workspace = canonical_workspace(options.cwd.as_deref())?;
+    let (plan, checks) = if let Some(path) = &options.plan_file {
         let (mut plan, text) = plan_from_file(path)?;
         if let Some(secs) = options.task_timeout {
             for task in &mut plan.tasks {
@@ -757,13 +826,32 @@ fn run_command(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
         }
-        plan
+        (plan, None)
     } else {
         let (Some(template), Some(objective)) = (&options.template, &options.objective) else {
             return Err("run 需要 <template> 与 <objective>，或使用 --plan <file>".into());
         };
-        let Some(mut plan) = workflow::by_name(template, objective) else {
-            return Err(format!("未知模板: {template}"));
+        // D9/F-3：feature 的项目检查由 workspace 的 checks.cfg 提供，不默认 Cargo。
+        let (mut plan, checks) = if template == "feature" {
+            let loaded = a7gent::checks::load(&workspace)
+                .map_err(|e| format!("加载项目检查配置失败: {e}"))?;
+            let Some(config) = loaded else {
+                return Err(
+                    "run feature 需要项目检查配置：请在 workspace 放一个 checks.cfg，\
+                     或改用 --plan 自定义计划"
+                        .to_string(),
+                );
+            };
+            if let Some((phase, command, hit)) = config.scan_dangerous() {
+                return Err(format!("检查配置 {phase} 命令 {command} {hit}"));
+            }
+            let plan = workflow::feature_with_checks(objective, Some(&config))?;
+            (plan, Some(config))
+        } else {
+            let Some(plan) = workflow::by_name(template, objective) else {
+                return Err(format!("未知模板: {template}"));
+            };
+            (plan, None)
         };
         if let Some(secs) = options.task_timeout {
             for task in &mut plan.tasks {
@@ -777,15 +865,14 @@ fn run_command(args: &[String]) -> Result<(), String> {
             println!("\n（未执行；加 --yes 执行此计划）");
             return Ok(());
         }
-        plan
+        (plan, checks)
     };
 
-    let workspace = canonical_workspace(options.cwd.as_deref())?;
     let store = open_run_store(options.db.as_deref())?;
     if let Some(path) = &options.db {
         println!("持久化: {}", path.display());
     }
-    execute_plan(store, plan, workspace, &options)?;
+    execute_plan(store, plan, workspace, checks, &options)?;
     Ok(())
 }
 
