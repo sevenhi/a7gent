@@ -1,0 +1,53 @@
+# M14' E5 真实模型纵向 — 阻塞（环境）
+
+## 状态
+
+**E5 阻塞（环境）。** Provider CLI（codex 0.172.0 / claude 2.1.332）已安装，
+但 `api.openai.com` / `api.anthropic.com` DNS/TLS 不可达。
+不阻塞 E4 判定。
+
+## 规格
+
+上位方案退出标准 6（E4/E5 映射 §5）：
+- investigation 模板 1 条
+- bug-fix 模板 1 条（含一次返工）
+- feature 模板 1 条
+- 三条均真实调用 codex 或 claude CLI
+
+## 恢复执行步骤
+
+当网络恢复可用后：
+
+### 1. investigation
+```bash
+cargo run -- run investigation "分析 a7gent 的 store.rs 模块结构" \
+  --real --cwd . --db /tmp/e5_investigation.db --yes --approve --accept
+```
+
+### 2. bug-fix（含返工）
+```bash
+cargo run -- run bug-fix "修复 store.rs 中的拼写错误" \
+  --real --cwd . --db /tmp/e5_bugfix.db --yes --approve
+# 观察返工链路：repro → root_cause → fix → verify
+# 确认复现门禁（前失败后通过）生效
+```
+
+### 3. feature
+```bash
+cargo run -- run feature "为 store.rs 添加 get_run_count 方法" \
+  --real --cwd . --db /tmp/e5_feature.db --yes --approve --accept
+```
+
+## 预期验证点
+
+- 三条均走完且 Run 终态为 Reviewing / Succeeded
+- bug-fix 的复现门禁正确触发 ReproductionChanged
+- 事件流包含真实 Agent 活动（非 demo fixture）
+- diff 门禁对真实代码变更生效
+
+## 当前环境
+
+- cargo/rustc: 1.100.1
+- codex CLI: 0.172.0（已安装）
+- claude CLI: 2.1.332（已安装）
+- 网络: DNS/TLS 不可达到 api.openai.com / api.anthropic.com
