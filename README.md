@@ -150,6 +150,7 @@ cargo run -- serve --bind 127.0.0.1:7777 --db ./a7gent.db
 | `GET /runs/{id}/snapshot` | 状态快照 |
 | `GET /runs/{id}/events?after=<seq>` | 事件流（SSE），从指定序号之后开始推送 |
 | `GET /runs/{id}/device` | Run 绑定的设备 |
+| `GET /runs/{id}/artifacts/{artifact_id}` | 产物/diff 内容（不透明 id，不传路径） |
 | `GET /devices` | 设备列表 |
 | `POST /runs/{id}/{action}` | 控制操作：`approve`、`accept`、`cancel`、`pause`、`resume`、`mailbox` |
 
@@ -158,8 +159,8 @@ cargo run -- serve --bind 127.0.0.1:7777 --db ./a7gent.db
 写接口没有鉴权。服务绑定在回环地址时才接受写操作；绑定其他地址时需要 `--allow-remote-writes`
 才开放写接口，此时同一网络内的任何客户端都能操作 Run，不要暴露到不可信网络。
 
-`serve` 只提供读取与控制接口，本身不执行任务。`run` 进程结束后再经 HTTP 放行人工门禁，
-后续任务不会继续执行（见[已知限制](#已知限制)）。
+`serve` 只提供读取与控制接口，本身不执行任务。`run --db` 或 `resume` 停止后，
+经 HTTP 放行人工门禁可通过 `resume` 续跑；`serve --worker` 可常驻执行与复用同一 Run。
 
 ## 架构
 
@@ -198,8 +199,6 @@ ProcessEvent { seq, activity, summary, detail }
 以下是目前仍存在的问题；已修复的缺陷与后续路线见
 [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html)。
 
-- **中间人工门禁放行后运行无法继续** —— `run` 进程退出后经 Web 放行，后续任务一直停在 Pending；
-  `bug-fix` 与 `feature` 模板必然如此，只有 `investigation` 模板能经 Web 走完
 - **并行任务共享同一工作区** —— 兄弟任务在某任务执行期间写入的改动，可能被算入该任务的 diff
 - **未知参数被静默忽略** —— 例如把 `--parallel` 拼错，命令照常以串行执行
 - **进程崩溃后接管有粗粒度延迟** —— 租约 TTL 取 `max(默认 TTL, 单任务 timeout)` 再加余量，其他进程需等整段 TTL 才能接管
@@ -207,7 +206,7 @@ ProcessEvent { seq, activity, summary, detail }
 - **文件锁与 DB 租约是两把锁** —— symlink 指向与嵌套目录可以绕过单写者文件锁
 - **提交侧过期校验必要而非充分** —— 剩余窗口由 generation 栅栏、文件锁与失租自我终止共同兜底
 - **续租只做内联** —— 没有独立心跳线程；只在每波与每个结果回调续租。真实长任务计划若 TTL 被任务总时长超界，会 fail-closed（超时错误）；完整核心跳留 v0.6。
-- **`run --plan` 危险检测是最小字面黑名单** —— 不是完整白名单，多数改写形态可绕过，当前只拦截最朴素的危险命令形式；完整命令白名单与签名验证留 M14'/v0.6。只跑内置模板或受信任的计划文件。
+- **`run --plan` 危险检测是最小字面黑名单** —— 不是完整白名单，多数改写形态可绕过，当前只拦截最朴素的危险命令形式；完整命令白名单与签名验证留 M15'/v0.6。只跑内置模板或受信任的计划文件。
 - **总 deadline 仅落库展示** —— 驱动循环不主动执行总 deadline，run 主要受每任务 timeout + `max_rounds` 约束。
 - **supervisor 用裸墙钟续租** —— 与 Engine 内 `LeaseClock` 不同源；墙钟回拨会缩短租约并 fail-closed（安全方向），但不等同于 D3 承诺的全程单调下界；统一时钟源留 v0.6。
 - **`resume` 不重跑危险检测** —— 依赖 DB 里只存已验证或模板计划的前提；DB 被篡改是纵深防御缺口（需用户级写权限）。
@@ -235,6 +234,12 @@ deadline）随 Run 持久化；`RunSupervisor` 固定「取租约 → 恢复 →
 同目录写 Run 有单写者文件锁；`run` 两阶段、`run --plan` 危险命令检测、`--approve` 与
 `--accept` 拆分、`resume` / `show` 已接好。
 
+
+M14' 已完成常驻 owner 与可信交付：typed artifact 受管存储（内容寻址、读一次校验、原子写）；
+有效代冻结与 baseline 冻结；控制命令三态（accepted/applied/rejected，cancel 保持即时）；
+`serve --worker` 稳定 device id + 文件锁 + 复用同一 Run；
+活动即时入库（20ms 粒度 drain）；项目检查配置（`checks.cfg`）批准时冻结进执行配置快照；
+不透明 artifact_id 读端点 + GET Host/Origin 校验 + snapshot 含 owner 在线与控制态。
 ## 开发
 
 ```bash
@@ -247,9 +252,9 @@ cargo fmt --check
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
 M12' 完成后的全量结果为：lib 251 通过、3 忽略；acceptance 34 通过；
 adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；server_security 5 通过；
-合计 326 通过、3 忽略。M13' 完成后的当前全量结果为：lib 280 通过、3 忽略；
-acceptance 44 通过；adapter_contract 15 通过；cli_timeout 5 通过；server 16 通过；
-server_security 5 通过；合计 365 通过、3 忽略。
+合计 326 通过、3 忽略。M14' 完成后的当前全量结果为：lib 311 通过、3 忽略；
+acceptance 44 通过；adapter_contract 15 通过；cli_timeout 5 通过；server 18 通过；
+server_security 5 通过；worker 1 通过；合计 399 通过、3 忽略。
 
 ### 文档
 
@@ -257,6 +262,7 @@ server_security 5 通过；合计 365 通过、3 忽略。
 | --- | --- |
 | [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html) | 当前代码深度评审与后续路线：缺陷清单、补丁批、里程碑 |
 | [`docs/M12-EXECUTION-PLAN-2026-12-07.html`](docs/M12-EXECUTION-PLAN-2026-12-07.html) | M12' 单一执行循环收敛的执行流程：切片顺序、语义对照表、差分测试方案 |
+| [`docs/M14-EXECUTION-PLAN-2026-12-10.html`](docs/M14-EXECUTION-PLAN-2026-12-10.html) | M14' 常驻 owner + 可信交付 + UI 闭环：设计决策 D1–D12、逐切片流程与验收映射 |
 | [`docs/M13-EXECUTION-PLAN-2026-12-09.html`](docs/M13-EXECUTION-PLAN-2026-12-09.html) | M13' 执行所有权最小版 + CLI 续跑：设计决策 D1–D10、逐切片流程与验收映射 |
 | [`docs/PLAN-v1.html`](docs/PLAN-v1.html) | 架构总纲（v1 草案） |
 | [`docs/PLAN-v1-REVIEW.html`](docs/PLAN-v1-REVIEW.html) | 总纲的评审记录 |
@@ -267,9 +273,8 @@ README 是仓库里唯一的 Markdown 文档，其余文档一律用 HTML。`PLA
 
 ### Roadmap
 
-S0 止血补丁、S0.5 收尾、M12' 单一执行循环收敛与 M13' 执行所有权 + CLI 续跑已完成。
-下一步是 M14'：做常驻执行与可信交付，随后完成开箱与发布。规划器、设备 Fleet、
-通用 Agent 适配层排在其后。
+S0 止血补丁、S0.5 收尾、M12' 单一执行循环收敛、M13' 执行所有权 + CLI 续跑、M14' 常驻 owner + 可信交付 + UI 闭环已完成。
+下一步是 M15'：规划器、设备 Fleet 与通用 Agent 适配层，随后完成开箱与发布。
 里程碑内容与验收标准见 [`docs/a7gent-plan-2026-12-07.html`](docs/a7gent-plan-2026-12-07.html)。
 
 ## 许可证
