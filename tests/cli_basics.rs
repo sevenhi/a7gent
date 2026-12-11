@@ -151,6 +151,65 @@ fn invalid_event_watermark_is_rejected() {
     assert!(stderr.contains("--event-watermark"), "实际:\n{stderr}");
 }
 
+/// `--print-plan-json` 导出合法 JSON，且只导出不执行。
+#[test]
+fn print_plan_json_exports_template_plan() {
+    let out = cli()
+        .args(["run", "investigation", "导出测试", "--print-plan-json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let plan: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 应是合法 JSON");
+    assert_eq!(plan["workflow"], "investigation");
+    assert_eq!(plan["objective"], "导出测试");
+    assert_eq!(plan["tasks"].as_array().unwrap().len(), 2);
+    assert!(!stdout.contains("未执行"), "导出模式不应打印人类可读提示");
+}
+
+/// `--print-plan-json` 不能与 `--plan` 同用。
+#[test]
+fn print_plan_json_rejects_plan_file() {
+    let out = cli()
+        .args(["run", "--plan", "x.json", "--print-plan-json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--print-plan-json"), "实际:\n{stderr}");
+}
+
+/// 带 workspace 时 `--approve` 的冻结校验必须按该 workspace 的 git tree 计算
+/// （回归：Engine 未注入 workspace 时用 "git:no-repo" 哨兵，人工门禁必然误报）。
+#[test]
+fn approve_with_workspace_does_not_misreport_frozen_change() {
+    let ws = git_workspace();
+    let db = tempfile::tempdir().unwrap();
+    let out = cli()
+        .args([
+            "run",
+            "bug-fix",
+            "冻结回归",
+            "--yes",
+            "--approve",
+            "--accept",
+        ])
+        .arg("--cwd")
+        .arg(ws.path())
+        .arg("--db")
+        .arg(db.path().join("run.db"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "实际 stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("结果: 已验收"), "实际 stdout:\n{stdout}");
+    assert!(!stderr.contains("已变化"), "不应误报冻结变化:\n{stderr}");
+}
+
 /// 多余位置参数必须报错。
 #[test]
 fn unexpected_positionals_are_rejected() {

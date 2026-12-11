@@ -1,0 +1,63 @@
+{
+  "objective": "梳理请求处理链路",
+  "workflow": "investigation",
+  "workflow_version": 1,
+  "tasks": [
+    {
+      "id": "5ebe6a92-e6a4-4a4f-9c34-1579c16d43e5",
+      "title": "调查现状",
+      "role": "investigator",
+      "access": "read",
+      "depends_on": [],
+      "gates": [
+        {
+          "artifact_required": {
+            "kind": "investigation_report"
+          }
+        }
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "5f94e3fd-03c0-49f8-8682-da1906a93397",
+      "title": "汇总结论",
+      "role": "writer",
+      "access": "read",
+      "depends_on": [
+        "5ebe6a92-e6a4-4a4f-9c34-1579c16d43e5"
+      ],
+      "gates": [
+        {
+          "artifact_required": {
+            "kind": "conclusion"
+          }
+        },
+        "human_approval"
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    }
+  ],
+  "max_parallel": 1
+}

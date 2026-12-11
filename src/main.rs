@@ -197,6 +197,7 @@ fn help_text() -> String {
             "  --parallel <n>         并行执行（默认 1，即串行）\n",
             "  --task-timeout <秒>    每个任务的整体执行时限（默认 1800）\n",
             "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档）\n",
+            "  --print-plan-json      把模板生成的计划以 JSON 打到 stdout（仅导出，不执行）\n",
             "  --db <path>            持久化到该数据库（默认内存，resume 必须 --db）\n",
             "\n",
             "resume 选项:\n",
@@ -324,6 +325,7 @@ struct RunOptions {
     parallel: usize,
     task_timeout: Option<u64>,
     event_watermark: Option<usize>,
+    print_plan_json: bool,
     cwd: Option<PathBuf>,
     db: Option<PathBuf>,
 }
@@ -375,6 +377,7 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
             .unwrap_or(1),
         task_timeout: positive_u64(args, "--task-timeout")?,
         event_watermark: parse_event_watermark(args)?,
+        print_plan_json: has(args, "--print-plan-json"),
         plan_file: value(args, "--plan").map(PathBuf::from),
         cwd: value(args, "--cwd").map(PathBuf::from),
         db: value(args, "--db").map(PathBuf::from),
@@ -389,7 +392,8 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
             index += match args[index].as_str() {
                 "--plan" | "--cwd" | "--db" | "--parallel" | "--task-timeout"
                 | "--event-watermark" => 2,
-                "--yes" | "--approve" | "--accept" | "--real" | "--claude" => 1,
+                "--yes" | "--approve" | "--accept" | "--real" | "--claude"
+                | "--print-plan-json" => 1,
                 other => return Err(format!("未知参数: {other}")),
             };
             continue;
@@ -516,7 +520,8 @@ fn drive_supervisor(
             if !awaiting.is_empty() && options.approve {
                 let mut engine = supervisor
                     .engine()
-                    .map_err(|e| format!("初始化引擎失败: {e}"))?;
+                    .map_err(|e| format!("初始化引擎失败: {e}"))?
+                    .with_workspace(&options.cwd);
                 for id in awaiting.clone() {
                     if let Err(e) = engine.approve(id) {
                         return Err(format!("放行 {id} 失败: {e}"));
@@ -534,7 +539,8 @@ fn drive_supervisor(
                 if options.accept && state == RunState::Reviewing {
                     let mut engine = supervisor
                         .engine()
-                        .map_err(|e| format!("初始化引擎失败: {e}"))?;
+                        .map_err(|e| format!("初始化引擎失败: {e}"))?
+                        .with_workspace(&options.cwd);
                     if let Err(e) = engine.accept() {
                         println!("未执行验收: {e}");
                     }
@@ -623,7 +629,8 @@ fn drive_supervisor(
         if options.approve {
             let mut engine = supervisor
                 .engine()
-                .map_err(|e| format!("初始化引擎失败: {e}"))?;
+                .map_err(|e| format!("初始化引擎失败: {e}"))?
+                .with_workspace(&options.cwd);
             for id in awaiting.clone() {
                 if let Err(e) = engine.approve(id) {
                     return Err(format!("放行 {id} 失败: {e}"));
@@ -647,7 +654,8 @@ fn drive_supervisor(
     if options.accept && !options.continuous {
         let mut engine = supervisor
             .engine()
-            .map_err(|e| format!("初始化引擎失败: {e}"))?;
+            .map_err(|e| format!("初始化引擎失败: {e}"))?
+            .with_workspace(&options.cwd);
         if let Err(e) = engine.accept() {
             println!("未执行验收: {e}");
         }
@@ -995,15 +1003,27 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "--task-timeout",
     "--event-watermark",
 ];
-const RUN_BOOL_FLAGS: &[&str] = &["--yes", "--approve", "--accept", "--real", "--claude"];
+const RUN_BOOL_FLAGS: &[&str] = &[
+    "--yes",
+    "--approve",
+    "--accept",
+    "--real",
+    "--claude",
+    "--print-plan-json",
+];
 
 fn run_command(args: &[String]) -> Result<(), String> {
     validate_flags(args, "run", RUN_VALUE_FLAGS, RUN_BOOL_FLAGS)?;
     let options = parse_run_args(args)?;
-    if options.claude {
-        probe_provider_cli("claude")?;
-    } else if options.real {
-        probe_provider_cli("codex")?;
+    if options.print_plan_json && options.plan_file.is_some() {
+        return Err("--print-plan-json 只能导出模板生成的计划，不能与 --plan 同用".into());
+    }
+    if !options.print_plan_json {
+        if options.claude {
+            probe_provider_cli("claude")?;
+        } else if options.real {
+            probe_provider_cli("codex")?;
+        }
     }
     let workspace = canonical_workspace(options.cwd.as_deref())?;
     let (plan, checks) = if let Some(path) = &options.plan_file {
@@ -1064,6 +1084,12 @@ fn run_command(args: &[String]) -> Result<(), String> {
         }
         plan.validate()
             .map_err(|e| format!("模板生成的计划不合法: {e}"))?;
+        if options.print_plan_json {
+            let json =
+                serde_json::to_string_pretty(&plan).map_err(|e| format!("序列化计划失败: {e}"))?;
+            println!("{json}");
+            return Ok(());
+        }
         print_plan(&plan);
         if !options.yes {
             println!("\n（未执行；加 --yes 执行此计划）");

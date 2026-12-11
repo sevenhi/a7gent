@@ -1,0 +1,195 @@
+{
+  "objective": "给 calc 增加 safe_div",
+  "workflow": "feature",
+  "workflow_version": 1,
+  "tasks": [
+    {
+      "id": "37c2efe0-6edb-4a4e-8110-b238039cdd96",
+      "title": "影响面分析",
+      "role": "analyzer",
+      "access": "read",
+      "depends_on": [],
+      "gates": [
+        {
+          "artifact_required": {
+            "kind": "impact_analysis"
+          }
+        }
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "b81e41e1-77ad-4903-a989-2369f0c22588",
+      "title": "技术方案",
+      "role": "designer",
+      "access": "read",
+      "depends_on": [
+        "37c2efe0-6edb-4a4e-8110-b238039cdd96"
+      ],
+      "gates": [
+        {
+          "artifact_required": {
+            "kind": "design"
+          }
+        }
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "7aabb0d1-38e5-4f6c-b35e-9d4616895cdb",
+      "title": "实现",
+      "role": "developer",
+      "access": "write",
+      "depends_on": [
+        "b81e41e1-77ad-4903-a989-2369f0c22588"
+      ],
+      "gates": [
+        {
+          "artifact_required": {
+            "kind": "diff"
+          }
+        },
+        {
+          "command_check": {
+            "check_id": "test",
+            "trust": "engine_only"
+          }
+        },
+        {
+          "command_check": {
+            "check_id": "lint",
+            "trust": "engine_only"
+          }
+        }
+      ],
+      "max_attempts": 2,
+      "checks": [
+        {
+          "check_id": "test",
+          "command": "python3 -m unittest -q",
+          "timeout_secs": 600,
+          "env_whitelist": []
+        },
+        {
+          "check_id": "lint",
+          "command": "python3 -m compileall -q calc.py test_calc.py",
+          "timeout_secs": 600,
+          "env_whitelist": []
+        }
+      ],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "1e11e78d-702a-41d2-b9da-fe575fd69044",
+      "title": "验证",
+      "role": "verifier",
+      "access": "read",
+      "depends_on": [
+        "7aabb0d1-38e5-4f6c-b35e-9d4616895cdb"
+      ],
+      "gates": [
+        {
+          "command_check": {
+            "check_id": "script",
+            "trust": "engine_only"
+          }
+        }
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "script",
+        "body": "python3 -m unittest -q",
+        "timeout_secs": 600,
+        "outputs": []
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "04db2481-6413-482f-bf81-61240dd704fa",
+      "title": "审查",
+      "role": "reviewer",
+      "access": "read",
+      "depends_on": [
+        "1e11e78d-702a-41d2-b9da-fe575fd69044"
+      ],
+      "gates": [
+        "human_approval"
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": "7aabb0d1-38e5-4f6c-b35e-9d4616895cdb",
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "bdd6d310-1805-4fd4-af35-f1d4f24a6839",
+      "title": "用户验收",
+      "role": "user",
+      "access": "read",
+      "depends_on": [
+        "04db2481-6413-482f-bf81-61240dd704fa"
+      ],
+      "gates": [
+        "human_approval"
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    }
+  ],
+  "max_parallel": 2
+}

@@ -1,0 +1,177 @@
+{
+  "objective": "修复滚动抖动",
+  "workflow": "bug-fix",
+  "workflow_version": 1,
+  "tasks": [
+    {
+      "id": "7c0649ce-9137-4dfc-96c4-308ec04ef4be",
+      "title": "复现问题",
+      "role": "investigator",
+      "access": "read",
+      "depends_on": [],
+      "gates": [
+        {
+          "reproduction_baseline": {
+            "check_id": "repro"
+          }
+        }
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": "repro",
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "6c283a16-07e1-44f8-ad73-bfc4ad4631ce",
+      "title": "定位根因",
+      "role": "investigator",
+      "access": "read",
+      "depends_on": [
+        "7c0649ce-9137-4dfc-96c4-308ec04ef4be"
+      ],
+      "gates": [
+        {
+          "artifact_required": {
+            "kind": "root_cause"
+          }
+        }
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "fcb070b9-7d04-493b-9522-a3b586768de9",
+      "title": "实施修复",
+      "role": "developer",
+      "access": "write",
+      "depends_on": [
+        "6c283a16-07e1-44f8-ad73-bfc4ad4631ce",
+        "7c0649ce-9137-4dfc-96c4-308ec04ef4be"
+      ],
+      "gates": [
+        {
+          "artifact_required": {
+            "kind": "diff"
+          }
+        }
+      ],
+      "max_attempts": 2,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": "7c0649ce-9137-4dfc-96c4-308ec04ef4be",
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "7a1b627e-7767-4113-a1ea-b1b06bfb1c50",
+      "title": "同场景复验",
+      "role": "verifier",
+      "access": "read",
+      "depends_on": [
+        "fcb070b9-7d04-493b-9522-a3b586768de9",
+        "7c0649ce-9137-4dfc-96c4-308ec04ef4be"
+      ],
+      "gates": [
+        {
+          "command_check": {
+            "check_id": "script",
+            "trust": "engine_only"
+          }
+        },
+        {
+          "reproduction_changed": {
+            "check_id": "repro"
+          }
+        }
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": "fcb070b9-7d04-493b-9522-a3b586768de9",
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": "7c0649ce-9137-4dfc-96c4-308ec04ef4be",
+      "max_reworks": 2,
+      "kind": {
+        "type": "script",
+        "body": "true",
+        "timeout_secs": 600,
+        "outputs": []
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "980d976d-67b7-4119-baeb-07bb46f05b70",
+      "title": "独立审查",
+      "role": "reviewer",
+      "access": "read",
+      "depends_on": [
+        "7a1b627e-7767-4113-a1ea-b1b06bfb1c50"
+      ],
+      "gates": [
+        "human_approval"
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": "fcb070b9-7d04-493b-9522-a3b586768de9",
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    },
+    {
+      "id": "bf472c02-7915-4e88-9a46-346f97fbbf36",
+      "title": "用户验收",
+      "role": "user",
+      "access": "read",
+      "depends_on": [
+        "980d976d-67b7-4119-baeb-07bb46f05b70"
+      ],
+      "gates": [
+        "human_approval"
+      ],
+      "max_attempts": 1,
+      "checks": [],
+      "reject_to": null,
+      "review_of": null,
+      "reproduction_baseline": null,
+      "reproduction_source": null,
+      "max_reworks": 2,
+      "kind": {
+        "type": "agent"
+      },
+      "objective": "",
+      "timeout_secs": 1800
+    }
+  ],
+  "max_parallel": 2
+}
