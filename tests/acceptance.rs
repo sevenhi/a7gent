@@ -1358,6 +1358,52 @@ fn cli_run_plan_dangerous_with_yes_executes() {
     assert!(!stdout.contains("结果: 已验收"), "{stdout}");
 }
 
+/// run 以 Failed 收尾时 `--accept` 不再尝试验收，也不打印误导性的「存储错误」。
+#[test]
+fn cli_accept_on_failed_run_does_not_report_storage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = minimal_workspace();
+    let mut task = TaskSpec::new("必败检查", "dev", Access::Read);
+    task.checks.push(a7gent::plan::CheckSpec {
+        check_id: "fails".into(),
+        command: "false".into(),
+        timeout_secs: 30,
+        env_whitelist: None,
+    });
+    task.gates.push(Gate::CommandCheck {
+        check_id: "fails".into(),
+        trust: a7gent::plan::CheckTrust::EngineOnly,
+    });
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![task],
+        max_parallel: 1,
+    };
+    let plan_file = write_plan_file(dir.path(), &plan);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "--plan"])
+        .arg(&plan_file)
+        .arg("--cwd")
+        .arg(workspace.path())
+        .args(["--yes", "--accept"])
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .expect("CLI 应能启动");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("结果: Failed"),
+        "任务门禁失败应收尾于 Failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("未执行验收"),
+        "失败终态不应尝试验收\n{stdout}"
+    );
+    assert!(!stderr.contains("存储错误"), "{stderr}");
+}
+
 fn prepare_resumeable_investigation(dir: &Path, workspace: &Path) -> (std::path::PathBuf, RunId) {
     let db = dir.join("a7.db");
     let plan = workflow::investigation("双进程争抢");

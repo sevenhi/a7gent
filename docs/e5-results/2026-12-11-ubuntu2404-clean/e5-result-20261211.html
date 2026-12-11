@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>E5 干净机器验收结果 — a7gent 0.5.0（2026-12-11）</title>
+<style>
+  body{font-family:-apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif;max-width:960px;margin:32px auto;padding:0 20px;line-height:1.65;color:#222}
+  h1{border-bottom:2px solid #ddd;padding-bottom:8px}
+  h2{margin-top:32px;color:#0a4}
+  code{background:#f4f4f4;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;font-size:92%}
+  pre{background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:10px 14px;overflow-x:auto;font-size:88%}
+  table{border-collapse:collapse;width:100%;margin:12px 0}
+  th,td{border:1px solid #ddd;padding:6px 10px;text-align:center}
+  th{background:#f6f6f6}
+  .fail{color:#b00;font-weight:600}
+  .ok{color:#080;font-weight:600}
+  .finding{border-left:4px solid #b00;padding:8px 16px;background:#fff5f5;margin:16px 0}
+  .meta{color:#666;font-size:90%}
+</style>
+</head>
+<body>
+<h1>E5 干净机器验收结果 — a7gent 0.5.0</h1>
+<p class="meta">执行日期 2026-12-11 · 判定口径：docs/e5-checklist.md §8</p>
+
+<h2>结论：<span class="fail">E5 未通过</span>（功能缺陷，非环境阻塞）</h2>
+<p>三条真实模型纵向<strong>全部 Failed</strong>，失败原因均为<strong>产品侧门禁/证据采集缺陷</strong>，不属于 §8 的「provider 环境阻塞」或「二进制无法启动」口径。0.5.0 不能按 D9 收口，需修复后重出候选包重跑 E5。安装、校验、二进制运行本身全部正常。</p>
+
+<h2>安装机环境</h2>
+<table>
+<tr><th>项</th><th>值</th></tr>
+<tr><td>系统</td><td>Ubuntu 24.04，Linux 7.0.0-44-generic x86_64</td></tr>
+<tr><td>glibc</td><td>2.39（≥ 2.36 要求）</td></tr>
+<tr><td>sha256sum -c</td><td class="ok">OK</td></tr>
+<tr><td>a7gent --version</td><td>a7gent 0.5.0</td></tr>
+<tr><td>Provider</td><td>codex-cli 0.177.0（--real 实际使用）+ claude 2.1.341</td></tr>
+<tr><td>git / python3</td><td>2.43.0 / 3.12.3</td></tr>
+</table>
+
+<h2>三条纵向结果</h2>
+<table>
+<tr><th>模板</th><th>Run</th><th>终态</th><th>失败点</th></tr>
+<tr><td>investigation</td><td>run-6918b284</td><td class="fail">Failed</td><td>调查现状：<code>artifact:investigation_report: 缺少必需产物</code></td></tr>
+<tr><td>bug-fix</td><td>run-a6216ead</td><td class="fail">Failed</td><td>复现问题：<code>reproduction-baseline:repro: 修复前检查已通过，没有复现出缺陷</code></td></tr>
+<tr><td>feature</td><td>run-3f35d6ed</td><td class="fail">Failed</td><td>影响面分析：<code>artifact:impact_analysis: 缺少必需产物</code></td></tr>
+</table>
+<p>三条链中真实 agent 本身表现正常：正确读仓库、跑测试（bug-fix 场景 agent 实际跑出了 <code>test_sub FAIL: 8 != 2</code>）、产出结构完整的报告内容。失败全部发生在 a7gent 引擎侧的门禁判定/证据采集。</p>
+
+<h2>缺陷 1：模板要求的产物 kind 无任何运行时路径可产出（阻断三条模板）</h2>
+<div class="finding">
+<p>内置模板给只读分析任务下发了 <code>ArtifactRequired</code> 门禁，kind 为 <code>investigation_report</code> / <code>conclusion</code> / <code>root_cause</code> / <code>impact_analysis</code> / <code>design</code>（src/workflow.rs）。但真实运行时只可能产出三种产物 kind：</p>
+<ul>
+<li>agent 最终消息 → <code>report</code>（src/runtime/codex_exec.rs:328）</li>
+<li>Core 自采 → <code>git_diff</code> / <code>text_report</code>，且 store 层 <code>write_artifact_at</code> 只接受这两种受管 kind（src/store.rs:614），<code>typed_artifacts_for_execution</code> 遇到其它 kind 直接判 Corrupt（src/store.rs:795）</li>
+</ul>
+<p>门禁匹配为<strong>全等</strong>，仅 <code>diff</code>→<code>git_diff</code> 有别名（src/gate.rs:273 <code>artifact_kind_matches</code>）。因此 investigation / feature 的第一类分析任务、bug-fix 的「定位根因」在真实执行下<strong>确定性失败</strong>，与模型行为无关。此前的演示/脚本化执行器测试由测试代码显式构造同名 kind 产物，掩盖了这条断链。</p>
+</div>
+
+<h2>缺陷 2：复现基线提取依赖 agent 命令的裸退出码（bug-fix 第一环）</h2>
+<div class="finding">
+<p><code>reproduction_baseline</code> 的 Before 记录由「agent 会话中失败命令列表」推导：<code>passed: failed.is_empty()</code>，取第一条失败命令作为复现命令（src/runtime/codex_exec.rs:348-364）。真实 agent 跑测试时习惯写成：</p>
+<pre>cd ws &amp;&amp; PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v 2&gt;&amp;1; echo "EXIT=$?"</pre>
+<p>整条 shell 命令的退出码是末尾 <code>echo</code> 的 0，codex 层看不到 unittest 的失败退出码 → <code>failed</code> 为空 → 引擎记「修复前检查已通过」→ 门禁判「没有复现出缺陷」。agent 明确复现出了缺陷（其输出含 <code>FAIL: test_sub ... AssertionError: 8 != 2</code>），且没有任何命令失败。该提取方式对真实模型的 shell 风格（<code>&amp;&amp;</code> 链、<code>; echo $?</code>）天然脆弱；更稳的做法是引擎自己在派发前后各跑一次 checks.cfg 的复现命令（After 侧已经是引擎自跑，Before 侧没有）。</p>
+</div>
+
+<h2>次要观察（不构成失败，如实记录）</h2>
+<ul>
+<li>三条 run 结束时均输出一行噪音：<code>未执行验收: 存储错误: Run 不在待验收状态（当前 Failed）</code>——run 已 Failed 时 <code>--accept</code> 的收尾报错措辞易误导为存储故障，建议静默或改为「Run 非 PendingAcceptance，跳过验收」。</li>
+<li>investigation 场景 agent 在只读沙箱内跑 <code>compileall</code> 因无法写 <code>__pycache__</code> 报错，agent 自行用 <code>PYTHONDONTWRITEBYTECODE</code> 规避并在报告中正确归因，属预期行为。</li>
+<li>agent 的全局 AGENTS.md（「文档一律 HTML」）被真实 codex 会话读取并遵循，报告以 HTML 呈现——跨机器可复现，无碍验收。</li>
+</ul>
+
+<h2>证据清单（随本报告回传）</h2>
+<pre>evidence/
+├── investigation.log      # §3 完整日志（含时间线 JSON）
+├── bugfix.log             # §4 完整日志
+├── feature.log            # §5 完整日志
+├── show-investigation.txt # a7gent show run-6918b284 --db e5-investigation.db
+├── show-bugfix.txt        # a7gent show run-a6216ead --db e5-bugfix.db
+├── show-feature.txt       # a7gent show run-3f35d6ed --db e5-feature.db
+└── install-machine.txt    # sha256 / version / ldd / uname / provider</pre>
+<p>另附原始 db：e5-investigation.db、e5-bugfix.db、e5-feature.db（可用 a7gent show 复核）。</p>
+
+<h2>§8 判定对照</h2>
+<table>
+<tr><th>口径</th><th>是否命中</th></tr>
+<tr><td>全部勾选 → E5 通过</td><td class="fail">否（三条纵向均 Failed）</td></tr>
+<tr><td>provider 安装/登录/网络不可达 → 阻塞（环境）</td><td>否（codex 会话全程正常，模型真实工作）</td></tr>
+<tr><td>二进制无法启动（glibc）/ 产物缺失 → 回打包环节</td><td>否（安装与二进制运行全部正常，SHA256 OK）</td></tr>
+</table>
+<p><strong>处置建议：</strong>修复缺陷 1（模板产物 kind 与运行时对齐，或让引擎把 agent 最终消息按任务所需 kind 落受管存储）与缺陷 2（Before 基线改为引擎自跑复现命令），重出候选包后重跑 E5。在修复前，任何真实模型纵向都无法到达「已验收」。</p>
+</body>
+</html>

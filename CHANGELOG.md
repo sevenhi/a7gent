@@ -34,6 +34,15 @@ M15' 收口「v0.5 可信执行」主题，对应产品版本 0.5.0。
 - `--event-watermark` 不带 `--db` 时不再被静默忽略（内存存储显式拒绝）。
 - README 两处流程描述：`--print-plan-json` 的 feature 示例补 `--cwd`（需 checks.cfg）；
   Web 快速开始去掉 `--approve`（否则 Run 停在待验收而非人工门禁，页面无「放行」可点）。
+- 真实 provider 下模板分析任务必然失败（E5 第二轮暴露）：适配器只把 Agent 最终回复登记为
+  `report`，而 investigation / bug-fix / feature 的产物门禁使用语义化种类
+  （`investigation_report` / `conclusion` / `root_cause` / `impact_analysis` / `design`）。
+  任务声明**唯一**必需产物时，引擎按该种类登记该回复，下游上下文也按该 kind 选中；
+  `diff` 仍只认 Core 从 Git 采集的 `git_diff`。
+- bug-fix 的复现基线不再依赖 Agent 报告的命令退出码（Agent 用 `; echo $?` 就能把失败抹成 0）：
+  workspace 有 `checks.cfg` 时，`test` 命令作为 `repro` 检查由引擎在派发任务时自跑并按
+  Before 记录，Agent 自报的同名结果作废；该命令也不再按 After 重跑。
+- `run --accept` 在 Run 已 Failed 时不再尝试验收，也不再打印误导性的「存储错误」。
 
 ### Changed
 

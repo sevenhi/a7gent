@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>E5 验收结果（新候选包 c2e56b96）— a7gent 0.5.0（2026-12-11）</title>
+<style>
+  body{font-family:-apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif;max-width:960px;margin:32px auto;padding:0 20px;line-height:1.65;color:#222}
+  h1{border-bottom:2px solid #ddd;padding-bottom:8px}
+  h2{margin-top:32px;color:#0a4}
+  code{background:#f4f4f4;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;font-size:92%}
+  pre{background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:10px 14px;overflow-x:auto;font-size:88%}
+  table{border-collapse:collapse;width:100%;margin:12px 0}
+  th,td{border:1px solid #ddd;padding:6px 10px;text-align:center}
+  th{background:#f6f6f6}
+  .fail{color:#b00;font-weight:600}
+  .ok{color:#080;font-weight:600}
+  .warn{color:#b60;font-weight:600}
+  .finding{border-left:4px solid #b00;padding:8px 16px;background:#fff5f5;margin:16px 0}
+  .meta{color:#666;font-size:90%}
+</style>
+</head>
+<body>
+<h1>E5 干净机器验收结果 — 新候选包</h1>
+<p class="meta">执行日期 2026-12-11 · 产物：a7gent-0.5.0-x86_64-unknown-linux-gnu.tar.gz · SHA256 <code>c2e56b9600e59433fe7b03bb6eeaeb6ed4b079ef8a905bcdbb642718f4bd108f</code>（本地实测一致，SHA256SUMS 校验 OK）· 构建时间 2026-12-11T09:09:54Z</p>
+
+<h2>结论：<span class="fail">E5 仍未通过</span></h2>
+<p>三条真实模型纵向再次全部 Failed，仍为产品侧门禁缺陷。新包返工提交 <code>2bc76b5</code> 改的是冻结误报、游标回绕、README 流程与文档回填，<strong>未涉及本次 E5 报告的两个缺陷</strong>（模板产物 kind 断链、复现基线依赖裸退出码），源码复核 <code>src/workflow.rs</code> 与 <code>src/runtime/codex_exec.rs:353</code> 均未变化。</p>
+
+<h2>本次三条纵向结果（run 均为新包执行）</h2>
+<table>
+<tr><th>模板</th><th>Run</th><th>终态</th><th>失败点</th></tr>
+<tr><td>investigation</td><td>run-ada913f2</td><td class="fail">Failed</td><td>调查现状：<code>artifact:investigation_report: 缺少必需产物</code></td></tr>
+<tr><td>bug-fix</td><td>run-f4882017</td><td class="fail">Failed</td><td>复现问题 <span class="ok">Succeeded</span>；定位根因：<code>artifact:root_cause: 缺少必需产物</code></td></tr>
+<tr><td>feature</td><td>run-e7031628</td><td class="fail">Failed</td><td>影响面分析：<code>artifact:impact_analysis: 缺少必需产物</code></td></tr>
+</table>
+
+<h2>缺陷 1（本次稳定复现，阻断三条模板）：模板产物 kind 无运行时路径可产出</h2>
+<div class="finding">
+<p>模板给只读分析任务下发 <code>investigation_report</code> / <code>conclusion</code> / <code>root_cause</code> / <code>impact_analysis</code> / <code>design</code> 门禁（src/workflow.rs），而真实运行时只会产 <code>report</code>（agent 最终消息，codex_exec.rs:328）与 <code>git_diff</code>/<code>text_report</code>（Core 自管，store.rs:614 只收这两种；typed 视图遇到其它 kind 判 Corrupt，store.rs:795）。门禁匹配为全等，仅 <code>diff</code>→<code>git_diff</code> 有别名（gate.rs:273）。→ 三条链的分析任务在真实执行下必然卡在产物门禁。本次三条 run 均在第一个带此类门禁的任务上失败，失败事件与上轮完全一致。</p>
+</div>
+
+<h2>缺陷 2（本轮未触发，但脆弱性仍在）：复现基线依赖 agent 命令的裸退出码</h2>
+<div class="finding">
+<p>Before 基线由「agent 失败命令列表」推导（codex_exec.rs:348-364 <code>passed: failed.is_empty()</code>）。<strong>上一候选包</strong>运行时，agent 用 <code>python3 -m unittest -v 2&gt;&amp;1; echo "EXIT=$?"</code> 把退出码抹成 0，引擎误判「修复前检查已通过」。</p>
+<p><strong>本次新包</strong>运行中 agent 恰好直接跑了裸命令 <code>python3 -m unittest -v test_calc.CalcTest.test_sub</code>（exit 1），基线成立、复现任务 Succeeded，run 前进到第二环才被缺陷 1 拦住。即缺陷 2 是否暴露<strong>取决于真实模型的命令写法，行为不稳定</strong>——产品侧仍应把 Before 改为引擎自跑复现命令（After 侧已是引擎自跑），否则同一场景时过时不过。</p>
+</div>
+
+<h2>次要观察</h2>
+<ul>
+<li>run 以 Failed 收尾时仍打印 <code>未执行验收: 存储错误: Run 不在待验收状态（当前 Failed）</code>，措辞易误导为存储故障（两轮候选包均如此）。</li>
+<li>真实 agent 三轮均正常完成自身的读取/测试/报告工作，provider（codex 0.177.0）全程健康，问题完全在引擎侧门禁与证据采集。</li>
+</ul>
+
+<h2>安装机环境</h2>
+<table>
+<tr><th>项</th><th>值</th></tr>
+<tr><td>系统</td><td>Ubuntu 24.04，Linux 7.0.0-44-generic x86_64</td></tr>
+<tr><td>glibc</td><td>2.39</td></tr>
+<tr><td>sha256sum -c</td><td class="ok">OK（c2e56b96… 与发布 SHA256SUMS 一致）</td></tr>
+<tr><td>a7gent --version</td><td>a7gent 0.5.0</td></tr>
+<tr><td>Provider</td><td>codex-cli 0.177.0（--real）+ claude 2.1.341</td></tr>
+</table>
+
+<h2>证据清单</h2>
+<pre>evidence/
+├── investigation.log      # §3 完整日志（run-ada913f2）
+├── bugfix.log             # §4 完整日志（run-f4882017）
+├── feature.log            # §5 完整日志（run-e7031628）
+├── show-investigation.txt # a7gent show run-ada913f2 --db e5-investigation.db
+├── show-bugfix.txt        # a7gent show run-f4882017 --db e5-bugfix.db
+├── show-feature.txt       # a7gent show run-e7031628 --db e5-feature.db
+└── install-machine.txt    # sha256 / version / ldd / uname / provider</pre>
+<p>另附原始 db：e5-investigation.db、e5-bugfix.db、e5-feature.db。上一候选包（dc345f39…，已作废）的证据保留在 <code>docs/e5-results/2026-12-11-ubuntu2404-clean/</code> 作历史对照。</p>
+
+<h2>§8 判定对照</h2>
+<table>
+<tr><th>口径</th><th>是否命中</th></tr>
+<tr><td>全部勾选 → E5 通过</td><td class="fail">否</td></tr>
+<tr><td>provider 安装/登录/网络不可达 → 阻塞（环境）</td><td>否（codex 全程正常）</td></tr>
+<tr><td>二进制无法启动（glibc）/ 产物缺失 → 回打包环节</td><td>否（安装、校验、运行均正常）</td></tr>
+</table>
+<p><strong>处置建议：</strong>修复缺陷 1（模板产物 kind 与运行时对齐，或由引擎把 agent 最终消息按任务所需 kind 落受管存储）与缺陷 2（Before 基线改为引擎自跑复现命令），重出候选包后重跑 E5。0.5.0 暂不能收口。</p>
+</body>
+</html>

@@ -661,12 +661,19 @@ fn drive_supervisor(
     }
 
     if options.accept && !options.continuous {
-        let mut engine = supervisor
-            .engine()
-            .map_err(|e| format!("初始化引擎失败: {e}"))?
-            .with_workspace(&options.cwd);
-        if let Err(e) = engine.accept() {
-            println!("未执行验收: {e}");
+        let state = supervisor
+            .store()
+            .run_state(supervisor.run_id())
+            .map_err(|e| format!("读取状态失败: {e}"))?;
+        // 只有真正到待验收才执行验收；Failed 等终态不再报成「存储错误」。
+        if state == Some(RunState::Reviewing) {
+            let mut engine = supervisor
+                .engine()
+                .map_err(|e| format!("初始化引擎失败: {e}"))?
+                .with_workspace(&options.cwd);
+            if let Err(e) = engine.accept() {
+                println!("未执行验收: {e}");
+            }
         }
     }
     let state = supervisor
@@ -1080,6 +1087,18 @@ fn run_command(args: &[String]) -> Result<(), String> {
             }
             let plan = workflow::feature_with_checks(objective, Some(&config))?;
             (plan, Some(config))
+        } else if template == "bug-fix" || template == "bugfix" {
+            // 有 checks.cfg 时项目测试命令作为引擎自跑的复现基线；没有时保持
+            // 模板原样（基线由真实 Agent 的命令历史提供）。
+            let loaded = a7gent::checks::load(&workspace)
+                .map_err(|e| format!("加载项目检查配置失败: {e}"))?;
+            if let Some((phase, command, hit)) = loaded.as_ref().and_then(|c| c.scan_dangerous()) {
+                return Err(format!("检查配置 {phase} 命令 {command} {hit}"));
+            }
+            (
+                workflow::bug_fix_with_checks(objective, loaded.as_ref()),
+                loaded,
+            )
         } else {
             let Some(plan) = workflow::by_name(template, objective) else {
                 return Err(format!("未知模板: {template}"));

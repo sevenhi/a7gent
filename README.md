@@ -148,6 +148,10 @@ a7gent show <run-id> --db ./a7gent.db
 
 `env` 是允许透传的环境变量白名单；`dangerous` 是项目自定义的危险子串。
 文件缺失时 `feature` 模板会明确拒绝并提示放置 `checks.cfg`，不会默认猜成 Cargo 命令。
+`bug-fix` 模板在 workspace 有 `checks.cfg` 时，把 `test` 命令用作复现基线（`repro`），
+由引擎在派发「复现问题」时**自己执行**并按修复前（Before）记录——不采信 Agent 自述的
+命令退出码（Agent 用 `; echo $?` 就能把失败抹成 0）；复验再由引擎重跑同一命令验证
+「前失败后通过」。没有 `checks.cfg` 时沿用模板默认（基线由 Agent 报告的命令历史提供）。
 
 ### 非 Rust 示例
 
@@ -301,9 +305,9 @@ cargo fmt --check
 
 `cargo test` 默认不访问任何模型。3 项真实模型测试标了 `#[ignore]`，
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
-0.5.0 收口实测（2026-12-11）：lib 318 通过、3 忽略；acceptance 44；adapter_contract 15；
+0.5.0 收口实测（2026-12-11）：lib 322 通过、3 忽略；acceptance 45；adapter_contract 15；
 checks_config 3；cli_basics 13；cli_timeout 5；server 24；server_security 7；worker 2；
-worker_control 2；合计 **433 通过、3 忽略**，fmt/clippy 零告警。
+worker_control 2；合计 **438 通过、3 忽略**，fmt/clippy 零告警。
 
 打包与干净目录自测：
 

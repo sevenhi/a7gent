@@ -1535,3 +1535,107 @@ fn repro_r10_serial_step_cancelled_midway_returns_ok() {
     let report = result.expect("R10 复现：取消发生在第一个任务执行期间，串行 step 以 Err 收尾");
     assert_eq!(report.run_state, RunState::Cancelled);
 }
+
+/// 真实适配器只能把最终回复登记为 `report`。模板声明的语义化产物
+/// （investigation_report 等）必须按该种类登记，否则真实执行必然卡产物门禁。
+#[test]
+fn runtime_report_is_registered_under_declared_artifact_kind() {
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "investigation".into(),
+        workflow_version: 1,
+        tasks: vec![
+            TaskSpec::new("调查现状", "investigator", Access::Read).gate(
+                crate::plan::Gate::ArtifactRequired {
+                    kind: "investigation_report".into(),
+                },
+            ),
+        ],
+        max_parallel: 1,
+    };
+    plan.validate().unwrap();
+    let (mut store, run) = store_with(&plan);
+    let task_id = plan.tasks[0].id;
+    let mut engine = Engine::new(&mut store, run).unwrap();
+    engine.approve_plan().unwrap();
+    let mut exec = ScriptedExecutor::new().with(
+        "调查现状",
+        outcome().artifact("report").reporting("调查结论"),
+    );
+    let reports = drive(&mut engine, &mut exec, 4).unwrap();
+    assert_eq!(
+        engine.store.task_state(run, task_id).unwrap(),
+        Some(TaskState::Succeeded),
+        "report 应按任务声明的 investigation_report 登记并通过门禁：{reports:?}"
+    );
+    let evidence = engine.store.evidence(run, task_id).unwrap();
+    assert!(evidence
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.kind == "investigation_report"));
+}
+
+/// 复现基线由引擎自跑：Agent 谎报 Before 通过（`; echo $?` 就能做到）无效，
+/// 且基线命令不按 After 重跑。
+#[test]
+fn engine_runs_reproduction_baseline_and_ignores_agent_claim() {
+    let mut reproduce =
+        TaskSpec::new("复现问题", "investigator", Access::Read).reproduction_baseline("repro");
+    reproduce.checks.push(crate::plan::CheckSpec {
+        check_id: "repro".into(),
+        command: "false".into(),
+        timeout_secs: 30,
+        env_whitelist: None,
+    });
+    let reproduce_id = reproduce.id;
+    let plan = Plan {
+        objective: "o".into(),
+        workflow: "w".into(),
+        workflow_version: 1,
+        tasks: vec![reproduce],
+        max_parallel: 1,
+    };
+    plan.validate().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let (mut store, run) = store_with(&plan);
+    let mut engine = Engine::new(&mut store, run)
+        .unwrap()
+        .with_workspace(ws.path());
+    engine.approve_plan().unwrap();
+    let mut exec = ScriptedExecutor::new().with(
+        "复现问题",
+        outcome()
+            .check("repro", CheckPhase::Before, true)
+            .reproduction_command("repro", "false"),
+    );
+    let reports = drive(&mut engine, &mut exec, 4).unwrap();
+    assert_eq!(
+        engine.store.task_state(run, reproduce_id).unwrap(),
+        Some(TaskState::Succeeded),
+        "{reports:?}"
+    );
+
+    let checks: Vec<_> = engine
+        .store
+        .evidence(run, reproduce_id)
+        .unwrap()
+        .checks
+        .into_iter()
+        .filter(|check| check.check_id == "repro")
+        .collect();
+    let before: Vec<_> = checks
+        .iter()
+        .filter(|check| check.phase == CheckPhase::Before)
+        .collect();
+    assert_eq!(
+        before.len(),
+        1,
+        "Agent 自报的 Before 应以引擎结果为准：{checks:?}"
+    );
+    assert_eq!(before[0].source, crate::domain::CheckSource::Engine);
+    assert!(!before[0].passed, "命令 false 应判基线失败");
+    assert!(
+        checks.iter().all(|check| check.phase == CheckPhase::Before),
+        "基线不应按 After 重跑：{checks:?}"
+    );
+}

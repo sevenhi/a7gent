@@ -102,6 +102,31 @@ enum Settled {
     Aborted,
 }
 
+/// 真实适配器只能把 Agent 的最终回复登记为 `report`，而模板的产物门禁使用
+/// 语义化交付物种类（investigation_report / root_cause / impact_analysis /
+/// design / conclusion）。任务声明的**唯一**必需产物就是它的交付物，按该
+/// 种类登记，下游上下文也才能按 kind 选中它。
+///
+/// `diff` 由 Core 从真实 Git 采集，不接受任何自述映射；声明多个必需产物的
+/// 任务无法从一条回复推断对齐关系，保持原样。
+fn declare_report_artifact_kind(
+    task: &crate::plan::TaskSpec,
+    evidence: &mut crate::domain::AgentEvidence,
+) {
+    let mut required = task.gates.iter().filter_map(|gate| match gate {
+        crate::plan::Gate::ArtifactRequired { kind } if kind != "diff" => Some(kind.clone()),
+        _ => None,
+    });
+    let (Some(kind), None) = (required.next(), required.next()) else {
+        return;
+    };
+    for artifact in &mut evidence.artifacts {
+        if artifact.kind == "report" {
+            artifact.kind = kind.clone();
+        }
+    }
+}
+
 impl WorkspaceFingerprint {
     fn try_capture(ws: &std::path::Path) -> Option<Self> {
         let git = |args: &[&str]| -> Option<Vec<u8>> {
@@ -1177,6 +1202,11 @@ impl<'a> Engine<'a> {
         cancel: &crate::executor::CancelToken,
     ) -> Result<Vec<crate::runner::CheckRun>, EngineError> {
         let mut specs = task.checks.clone();
+        // 复现基线由引擎在 settle 里按 Before 前置运行（见 settle），
+        // 不再按 After 重跑同一命令。
+        if let Some(baseline) = task.reproduction_baseline.as_deref() {
+            specs.retain(|spec| spec.check_id != baseline);
+        }
         if let Some(source) = task.reproduction_source {
             let Some(link) = reproduction_links
                 .iter()
@@ -1855,8 +1885,62 @@ impl<'a> Engine<'a> {
             .evidence
             .artifacts
             .retain(|artifact| !matches!(artifact.kind.as_str(), "git_diff" | "text_report"));
+        // 真实适配器只能把最终回复登记为 `report`；模板的产物门禁使用语义化
+        // 交付物种类（investigation_report / root_cause / impact_analysis …）。
+        declare_report_artifact_kind(&job.task, &mut outcome.evidence);
 
         let mut engine_evidence = crate::domain::AgentEvidence::default();
+        // 复现基线由引擎自己跑：命令来自计划里的同名 check（bug-fix 模板从
+        // checks.cfg 注入），不接受 Agent 自述的退出码——Agent 用 `; echo $?`
+        // 就能把失败抹成 0。没有同名 check 时保持原行为（演示执行器与自定义
+        // 计划由执行器提供 Before 证据）。
+        if let Some(check_id) = job.task.reproduction_baseline.as_deref() {
+            if let Some(spec) = job
+                .task
+                .checks
+                .iter()
+                .find(|spec| spec.check_id == check_id)
+            {
+                let Some(workspace) = self.workspace.as_deref() else {
+                    return Err(EngineError::Store(format!(
+                        "任务「{}」声明了复现基线检查，但未指定 workspace；\
+                         用 Engine::with_workspace() 明确检查要在哪个目录执行",
+                        job.task.title
+                    )));
+                };
+                let run = crate::runner::run_check_cancellable(
+                    spec,
+                    workspace,
+                    job.exec_id.attempt,
+                    Some(&job.cancel),
+                );
+                sink.on_event(
+                    job.task.id,
+                    &crate::runtime::ProcessEvent::new(
+                        0,
+                        crate::runtime::Activity::RunningCommand,
+                        format!(
+                            "复现基线: {} · {}",
+                            spec.command,
+                            if run.result.passed {
+                                "通过（未复现出缺陷）"
+                            } else {
+                                "失败（缺陷已复现）"
+                            }
+                        ),
+                    ),
+                );
+                let mut result = run.result;
+                result.phase = crate::domain::CheckPhase::Before;
+                result.reproduction_command = Some(spec.command.clone());
+                engine_evidence.checks.push(result);
+                // Agent 自报的同名 Before 记录作废：以引擎自己跑的结果为准。
+                outcome.evidence.checks.retain(|check| {
+                    !(check.check_id == check_id
+                        && check.phase == crate::domain::CheckPhase::Before)
+                });
+            }
+        }
         let check_runs = self.run_task_checks(&job.task, &job.exec_id, &job.links, &job.cancel)?;
         if self.store.run_state(self.run_id)? == Some(RunState::Cancelled) {
             return Ok(Settled::Aborted);

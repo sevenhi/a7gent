@@ -215,6 +215,36 @@ pub fn apply_feature_config(plan: &mut Plan, config: &ChecksConfig) {
     }
 }
 
+/// `bug-fix` 的项目检查配置版本：有 `checks.cfg` 时，把 `test` 命令注入
+/// 「复现问题」的基线检查（`check_id = repro`），由引擎在派发前后自己执行，
+/// 不再依赖 Agent 报告的命令退出码（Agent 用 `; echo $?` 就能把失败抹成 0）。
+/// 「同场景复验」本来就用引擎重跑该基线命令验证修复效果。
+///
+/// 没有配置时退回模板原样：基线由执行器提供的 Before 证据决定。
+pub fn bug_fix_with_checks(objective: impl Into<String>, checks: Option<&ChecksConfig>) -> Plan {
+    let mut plan = bug_fix(objective);
+    let Some(command) = checks
+        .and_then(|config| config.test.clone())
+        .filter(|command| !command.trim().is_empty())
+    else {
+        return plan;
+    };
+    for task in &mut plan.tasks {
+        if task.title == "复现问题" {
+            task.checks.retain(|spec| spec.check_id != "repro");
+            task.checks.push(CheckSpec {
+                check_id: "repro".into(),
+                command: command.clone(),
+                timeout_secs: crate::plan::default_check_timeout(),
+                // 与复验侧按链接重跑保持同一环境口径（checks.cfg 的 env
+                // 白名单只作用于实现任务的引擎检查）。
+                env_whitelist: None,
+            });
+        }
+    }
+    plan
+}
+
 pub fn by_name(name: &str, objective: &str) -> Option<Plan> {
     match name {
         "investigation" => Some(investigation(objective)),
@@ -274,5 +304,43 @@ mod tests {
     #[test]
     fn unknown_template_returns_none() {
         assert!(by_name("nope", "x").is_none());
+    }
+
+    #[test]
+    fn bug_fix_with_checks_injects_engine_baseline() {
+        let config = ChecksConfig {
+            test: Some("python3 -m unittest -q".into()),
+            ..ChecksConfig::default()
+        };
+        let plan = bug_fix_with_checks("x", Some(&config));
+        plan.validate().unwrap();
+        let reproduce = plan
+            .tasks
+            .iter()
+            .find(|task| task.title == "复现问题")
+            .unwrap();
+        assert_eq!(reproduce.reproduction_baseline.as_deref(), Some("repro"));
+        let spec = reproduce
+            .checks
+            .iter()
+            .find(|spec| spec.check_id == "repro")
+            .expect("应注入 repro 引擎检查");
+        assert_eq!(spec.command, "python3 -m unittest -q");
+    }
+
+    #[test]
+    fn bug_fix_without_checks_keeps_agent_baseline() {
+        for checks in [None, Some(&ChecksConfig::default())] {
+            let plan = bug_fix_with_checks("x", checks);
+            let reproduce = plan
+                .tasks
+                .iter()
+                .find(|task| task.title == "复现问题")
+                .unwrap();
+            assert!(
+                reproduce.checks.is_empty(),
+                "没有 test 命令时不应注入基线检查"
+            );
+        }
     }
 }
