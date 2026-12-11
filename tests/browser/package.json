@@ -1,0 +1,14 @@
+{
+  "name": "a7gent-browser-tests",
+  "private": true,
+  "type": "module",
+  "description": "a7gent 真实浏览器验收：生命周期 + R5 跨站用例（使用系统 Chrome，不下载浏览器）",
+  "scripts": {
+    "test": "node run.mjs",
+    "test:lifecycle": "node run.mjs lifecycle",
+    "test:security": "node run.mjs security"
+  },
+  "dependencies": {
+    "playwright-core": "^1.65.0"
+  }
+}

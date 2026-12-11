@@ -23,3 +23,7 @@
 .vscode/
 *.swp
 .a7gent/
+
+# 浏览器验收（tests/browser，node/playwright 本地依赖与结果）
+tests/browser/node_modules/
+tests/browser/results/

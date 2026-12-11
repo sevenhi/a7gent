@@ -15,6 +15,7 @@
 | 能力 | 结构 | API | 真实验收与证据指针 |
 | --- | --- | --- | --- |
 | Workflow 模板与任务图 | ✓ `src/workflow.rs`（investigation / bug-fix / feature） | ✓ `run <template>` | 演示执行器：acceptance 44 项；`release.sh` 解包自测跑通至「已验收」。真实模型：E5 阻塞（环境），见下 |
+| 计划导出与示例 | ✓ `run --print-plan-json`；`examples/` 三套模板计划 + 非 Rust Python 项目 | ✓ 导出 JSON 直接喂 `run --plan` | `print_plan_json_exports_template_plan`、`print_plan_json_rejects_plan_file`；Python 示例的 `compileall` / `unittest` 手工实测通过 |
 | 门禁求值（产物 / diff / 复现 / 人工） | ✓ `src/plan.rs`、`src/engine.rs` | ✓ 状态机内置 | acceptance：`ac4_missing_artifact_blocks_success`、`ac5_reproduction_gate_rejects_unreproducible_fix`、`downstream_receives_upstream_artifacts` |
 | 单一执行循环 + 真实并行 | ✓ 串行/并行共用波次驱动循环 | ✓ `--parallel <n>` | `src/engine/tests/differential.rs` 串行/并行差分测试；`parallel_diff_gate_works_without_initial_commit` |
 | 状态持久化与恢复 | ✓ `src/store.rs` + `src/migrations.rs`（SCHEMA_VERSION 10） | ✓ `run --db` / `resume` / `show` | `dual_process_resume_dispatches_only_once`、`b3_pause_then_resume_completes`、`cli_resume_continues_after_stopping_at_human_gate` |
@@ -27,9 +28,9 @@
 | `checks.cfg` 项目检查 | ✓ 批准时冻结 hash + 快照 | ✓ `feature` 模板 | `non_rust_feature_runs_checks_config_commands`、`approve_plan_freezes_checks_config_into_runtime_snapshot`、`approve_plan_rejects_dangerous_checks_config_command` |
 | 三态控制（accepted / applied / rejected） | ✓ 控制面 + 存储 | ✓ `POST /runs/{id}/{action}` | `m3_control_rejects_invalid_state_with_409`、`worker_continues_after_http_approve_and_accept` |
 | 常驻 worker | ✓ `serve --worker` 稳定 device id + 文件锁 | ✓ `--worker --run <id>` | `worker_stays_alive_and_applies_idle_pause`、`device_id_is_stable_across_independent_worker_processes` |
-| CLI 基本功 | ✓ 白名单参数解析、provider 探测 | ✓ `--version` / `--help` / 未知参数报错 | `tests/cli_basics.rs` 9 项；`--version` 与 `/health` 同源 |
+| CLI 基本功 | ✓ 白名单参数解析、provider 探测 | ✓ `--version` / `--help` / 未知参数报错 | `tests/cli_basics.rs` 12 项；`--version` 与 `/health` 同源 |
 | 打包与分发 | ✓ `scripts/release.sh` | ✓ tar.gz + SHA256SUMS | 实跑通过：干净目录解包自测三步（`--version` / demo run / serve `/health`） |
-| 浏览器验收（含 R5 跨站） | ✓ `tests/browser/`（playwright + 系统 Chrome） | —（非产品接口） | 0.5.0 执行结果：待切片 6/7 回填 |
+| 浏览器验收（含 R5 跨站） | ✓ `tests/browser/`（playwright-core + 系统 Chrome） | —（非产品接口） | 2026-12-11 全过：生命周期 5 断言（放行 2 次 → accepted → 产物端点 200）+ R5 3 断言（恶意 Origin 写 403、rebinding 读 403、非回环 Host GET 403）；`node run.mjs`，结果 JSON/截图在 `tests/browser/results/`（gitignore） |
 | 设备 Fleet（注册 / 绑定） | ✓ 数据模型 + `fleet.rs` | 部分：`GET /devices`、`GET /runs/{id}/device` 只读 | 未接入调度（v0.6） |
 | Planner v1 | — | — | v0.6 |
 | 命令白名单与签名验证 | — | — | v0.6（当前是最小字面黑名单） |

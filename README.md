@@ -300,8 +300,8 @@ cargo fmt --check
 `cargo test` 默认不访问任何模型。3 项真实模型测试标了 `#[ignore]`，
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
 0.5.0 收口实测（2026-12-11）：lib 318 通过、3 忽略；acceptance 44；adapter_contract 15；
-checks_config 3；cli_basics 9；cli_timeout 5；server 23；server_security 7；worker 2；
-worker_control 2；合计 **428 通过、3 忽略**，fmt/clippy 零告警。
+checks_config 3；cli_basics 12；cli_timeout 5；server 23；server_security 7；worker 2；
+worker_control 2；合计 **431 通过、3 忽略**，fmt/clippy 零告警。
 
 打包与干净目录自测：
 
@@ -317,7 +317,9 @@ npm install
 npm test        # 使用系统 Chrome（playwright channel: "chrome"），不下载浏览器
 ```
 
-需要 Node 18+ 与 Google Chrome；结果 JSON 与截图落在 `tests/browser/results/`（gitignore）。
+需要 Node 18+、Google Chrome 与 python3（用例从 SQLite 取一个产物 id 用于读取端点断言）；
+结果 JSON 与截图落在 `tests/browser/results/`（gitignore）。`npm test` 等价于
+`node run.mjs`，也可单独跑 `node run.mjs lifecycle` / `node run.mjs security`。
 
 ### 文档
 
