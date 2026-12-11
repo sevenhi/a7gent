@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>a7gent M15' 开箱与发布准备 · 执行方案 · 2026-12-11</title>
+<style>
+:root{--bg:#f3f5fa;--paper:#fff;--ink:#17243b;--muted:#58657a;--line:#dbe2ee;--blue:#2456a6;--red:#a72a34;--amber:#875515;--green:#246447}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.8 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1180px;margin:28px auto;padding:42px 48px;background:var(--paper);border:1px solid var(--line);border-radius:14px}h1{font-size:31px;line-height:1.4;margin:10px 0 14px}h2{margin:42px 0 14px;padding-top:12px;border-top:2px solid var(--line);font-size:24px}h3{margin:26px 0 10px;font-size:19px}h4{margin:18px 0 8px}p{margin:10px 0}a{color:var(--blue)}code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}code{font-size:.9em;background:#eef2f8;padding:2px 5px;border-radius:4px;overflow-wrap:anywhere}pre{padding:18px;background:#13223a;color:#e6eefb;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}th,td{text-align:left;vertical-align:top;border:1px solid var(--line);padding:10px 12px}th{background:#eaf0fa}tr:nth-child(even) td{background:#fafbfd}.muted{color:var(--muted);font-size:14px}.lead{padding:20px 24px;background:#edf3ff;border-left:5px solid var(--blue);border-radius:6px}.warning{padding:14px 20px;background:#fff3e5;border-left:4px solid #bc7a22}.good{padding:14px 20px;background:#edf7f1;border-left:4px solid var(--green)}.stop{padding:14px 20px;background:#fff0f1;border-left:4px solid var(--red)}nav{padding:18px 24px;background:#f5f7fb;border-radius:8px}nav ol{columns:2;margin:0;padding-left:22px}li{margin:4px 0}.slice{border:1px solid var(--line);border-radius:8px;margin:18px 0;padding:4px 20px 16px}.slice h3{margin-top:16px}footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}@media(max-width:760px){main{margin:0;padding:22px 18px;border:0;border-radius:0}nav ol{columns:1}h1{font-size:25px}table{font-size:13px}th,td{padding:7px}}@media print{body{background:white}main{max-width:none;margin:0;padding:0;border:0}nav{display:none}.slice{break-inside:avoid}a{color:inherit}pre{background:#eee;color:#111}h2{break-after:avoid}}
+</style>
+</head>
+<body><main>
+<div class="muted">开发阶段文档 · 执行方案 · 2026-12-11 · 评审修订版（已吸收独立复审发现）</div>
+<h1>a7gent：M15' 开箱与发布准备<br>执行方案（评审修订版）</h1>
+<p class="muted">上位依据：<a href="a7gent-plan-2026-12-07.html">深度评审与整体方案</a> §6.4（M15' 内容、退出标准、风险）、§7.5（R9 落点）、§6.5（测试分层口径）。基线 = M14' 合入 main（<code>75afdd4</code>，全量 411 通过 / 3 忽略，SCHEMA_VERSION=10，E4×5 全 PASS，E5 阻塞（环境））。</p>
+
+<div class="lead"><strong>一句话：把 M12'–M14' 打下的执行核心变成「开箱可用」的产品。</strong><p>缺口全部是交付面的：CLI 拼错参数仍被静默忽略、没有 <code>--version</code>；SSE 断线重连会全量回放、无保留水位；README 按旧接口写、Roadmap 口径有误（把 v0.6 的 Planner/Fleet/Provider 误挂到 M15'）；版本编号 Cargo 0.1.0 与路线图 v0.x 两套不通；没有可分发产物。顺序：<strong>CLI 基本功 → SSE 重连与事件治理 → 版本/CHANGELOG/打包 → README 与文档治理 → 示例 → 真实浏览器验收 → 干净机器 E5 → 收口发布</strong>。E5 同时关闭 M14' 遗留的「E5 阻塞（环境）」欠账（见 D8）。</p></div>
+
+<nav aria-label="目录"><ol>
+<li><a href="#scope">目的与范围</a></li>
+<li><a href="#baseline">前置条件与基线</a></li>
+<li><a href="#design">设计决策</a></li>
+<li><a href="#slices">逐切片执行流程</a></li>
+<li><a href="#accept">验收标准映射（E4/E5）</a></li>
+<li><a href="#stop">停止规则</a></li>
+<li><a href="#review">评审记录</a></li>
+<li><a href="#verify">验证命令汇总</a></li>
+</ol></nav>
+
+<section id="scope"><h2>1. 目的与范围</h2>
+<table><thead><tr><th>本文要达成</th><th>明确不做（留给 v0.6 / v0.7）</th></tr></thead><tbody>
+<tr><td>CLI 基本功：<code>--version</code>/<code>-V</code>（与 <code>/health</code> 同源）、<code>--help</code>/<code>-h</code>、<strong>未知参数报错</strong>（run/serve/resume/show 全部子命令）、<code>--real</code>/<code>--claude</code> 启动前 provider CLI 探测（缺失明确报错，绝不静默降级 demo）</td><td>不做交互式 TUI、参数补全、配置文件</td></tr>
+<tr><td>SSE 重连与事件治理：<code>Last-Event-ID</code> 断线续播、事件游标分页（<strong>独立路径</strong> <code>GET /runs/{id}/events/page?after=&amp;limit=</code>，与 SSE 路径分离）、保留水位（超水位归档落盘 + 引用，<code>Store</code> 追加路径同事务触发）、慢订阅者不拖住同进程其它连接的断言</td><td>不做 WAL / Store-actor 重构（v0.6）、SSE 压缩、多 Run 合流</td></tr>
+<tr><td>版本与发布：semver 统一到 <strong>0.5.0</strong>、CHANGELOG（<code>docs/CHANGELOG.html</code>，遵守「文档一律 HTML」约定，不引入 Markdown 例外）、<code>scripts/release.sh</code> 一键打包（tar.gz + SHA256SUMS）</td><td>不做 CI（GitHub Actions 留 v0.6）、代码签名、多平台矩阵（仅 <code>x86_64-unknown-linux-gnu</code>，musl 为兼容性后备）</td></tr>
+<tr><td>文档：README 按新接口重写（安装 / 快速开始 / 能力状态 / 已知限制刷新）、文档总纲 + <strong>能力状态矩阵</strong>（结构 / API / 真实验收三档）、Roadmap 口径订正（M15' = 开箱与发布，Planner/Fleet/Provider 归 v0.6/v0.7）</td><td>不做 ADR 目录（v0.6）、视频 / 动图（可选，不做硬性要求）</td></tr>
+<tr><td>示例目录：<code>examples/</code>（三模板等价 <code>--plan</code> JSON、非 Rust 项目 + <code>checks.cfg</code> 示例、serve + UI 演示指引）；说明并进主 README，不在 examples 内另立 .md</td><td>不做新模板、不做模板市场</td></tr>
+<tr><td>真实浏览器验收：完整生命周期（创建 → 批准 → 执行 → 中间门禁 → 续跑 → 验收）+ R5 跨站用例（恶意 Origin / 非回环 Host / rebinding 读尝试），真实浏览器而非 curl（§6.5 口径）</td><td>不做浏览器兼容性矩阵、不做前端框架化（v0.7）</td></tr>
+<tr><td>干净机器 E5：打包产物在用户本地机器按 README 从安装到跑完真实模型纵向（三模板各一条，bug-fix 含返工）——同时关闭 M14' 的「E5 阻塞（环境）」欠账</td><td>E5 仍为<strong>显式 opt-in、独立判定</strong>；环境不可达记「阻塞（环境）」，此时 M15' 只能条件收口（带欠账），须经用户确认后才打 tag（见 D8）</td></tr>
+</tbody></table>
+<p class="muted">Planner v1、结构化 AgentReview、所有权 full、Store-actor/WAL、Fleet/Provider、ACP、前端框架化均不在本里程碑（主方案 §7.6 定稿顺序：M15' →（v0.6）Planner v1 + 结构化 AgentReview + 所有权 full → Fleet / Provider / WAL →（v0.7）…）。<strong>相对 §6.4 原文的删减</strong>（用户 2026-12-11 已确认）：ADR 目录留 v0.6（本里程碑只做 docs/OVERVIEW.md 总纲）；截图/动图不作硬性要求（可选）。</p>
+</section>
+
+<section id="baseline"><h2>2. 前置条件与基线</h2>
+<p>开始切片 0 之前先确认。任何一件不成立就停下报告。</p>
+<table><thead><tr><th>检查</th><th>命令</th><th>要求</th></tr></thead><tbody>
+<tr><td>工作区干净</td><td><code>git status --short</code></td><td>除本方案文档（唯一未跟踪项）外无其它改动</td></tr>
+<tr><td>基线是 M14' 合入之后</td><td><code>git log --oneline -4</code></td><td>包含 <code>75afdd4</code>（M14' 合并）</td></tr>
+<tr><td>全量测试通过</td><td><code>cargo test</code></td><td>全部通过；以实测为准（M14' 末 411 / 3 ignored，需复核）</td></tr>
+<tr><td>静态检查零告警</td><td><code>cargo clippy --all-targets -- -D warnings</code>；<code>cargo fmt --check</code></td><td>通过</td></tr>
+</tbody></table>
+<p>四项成立后切分支 <code>feat/m15-out-of-the-box-release</code>，记录冻结值到<a href="#review">执行记录</a>：基线提交；<code>src/main.rs</code>/<code>src/server.rs</code>/<code>src/store.rs</code> 生产行数；测试通过数；当前 <code>Cargo.toml</code> version 与 <code>SCHEMA_VERSION</code>（应为 0.1.0 / 10）。切片 0 另做三项<strong>勘定</strong>（只勘不改）：</p>
+<table><thead><tr><th>勘定项</th><th>方式</th><th>结果决定</th></tr></thead><tbody>
+<tr><td>发布构建可用性</td><td><code>cargo build --release</code> 后把二进制拷到干净的空目录，<code>./a7gent --help</code> 与 demo run 各跑一次</td><td>干净目录跑不起来 → 停下报告（路径假设 / 动态库问题），不带病进切片 1</td></tr>
+<tr><td>浏览器工具可用性</td><td>尝试 <code>npm i playwright</code>（或 puppeteer）+ 无头 chromium 启动</td><td>可用 → 切片 6 在开发机自跑；不可用 → 脚本照写进仓，执行挪到切片 7（本地机器）</td></tr>
+<tr><td>本地机器验收条件</td><td>与用户确认：本地机可安装产物、provider CLI 可装且<strong>登录/凭据可用</strong>、网络可达 api.openai.com / api.anthropic.com；若浏览器用例挪到本地机（切片 0 勘定），还需 node + playwright</td><td>条件具备 → 切片 7 排期；不具备 → E5 记「阻塞（环境）」，按 D8 走条件收口</td></tr>
+</tbody></table>
+</section>
+
+<section id="design"><h2>3. 设计决策</h2>
+<table><thead><tr><th style="width:52px">编号</th><th>决策</th><th>理由</th></tr></thead><tbody>
+<tr><td><strong>D1</strong></td><td><strong>CLI 基本功：全部子命令拒绝未知参数，<code>--version</code> 与 <code>/health</code> 同源。</strong>① <code>parse_run_args</code> / <code>serve</code> / <code>serve_worker</code> / <code>resume</code> / <code>show</code> 的参数解析改为<strong>白名单遍历</strong>：遇到不在该子命令合法集内的 <code>--flag</code> 立即报错退出非零，错误信息列出该子命令的全部合法参数（现状 <code>main.rs</code> 解析循环 <code>_ =&gt; 1</code> 静默吞掉未知 flag；<code>serve</code> 用 <code>has</code>/<code>value</code> 根本不校验）。② 顶层与各子命令支持 <code>--version</code>/<code>-V</code>（打印 <code>env!("CARGO_PKG_VERSION")</code>，与 <code>server.rs</code> 的 <code>/health</code> 是同一常量）和 <code>--help</code>/<code>-h</code>（stdout、退出 0；无参数与未知子命令仍走 stderr、退出 2）。③ <code>--real</code>/<code>--claude</code> 启动前探测：<code>PATH</code> 上找 <code>codex</code>/<code>claude</code> 并执行 <code>--version</code>，缺失或不可执行 → 明确报错退出，<strong>绝不静默降级 demo</strong>；demo（默认无 <code>--real</code>）行为不变。探测覆盖<strong>所有最终 provider 为真实 CLI 的入口</strong>——含 <code>resume</code> / <code>serve --worker</code> 从持久化执行配置推导出 provider 的路径，推导出真实 CLI 而探测失败同样报错（复审 P7）。</td><td>主方案退出标准 2（拼错参数明确报错 + <code>--version</code> 与 <code>/health</code> 一致）；README 已知限制第一条（「<code>--parallel</code> 拼错照常串行执行」）即此缺口。切片 0 已核实静默忽略的确切代码位置。</td></tr>
+<tr><td><strong>D2</strong></td><td><strong>SSE 重连 + 事件分页 + 保留水位，不改 schema。</strong>① <strong>Last-Event-ID</strong>：SSE 连接建立时读 <code>Last-Event-ID</code> 请求头，<strong>头优先于 <code>?after=</code> 查询参数</strong>（浏览器自动重连带头；前端显式带 after 时以头为准，复审 P3）。<code>after</code> 语义三态：<strong>显式 <code>after=N</code> → 从 N 之后回放</strong>（<code>after=0</code> 即全量，保持现有测试与前端首屏行为不变）；既无头也无 <code>after</code> → 从当前尾部起播（live，不回放历史）。② <strong>游标分页走独立路径</strong>：<code>Store</code> 新增 <code>events_page(run_id, after, limit)</code>（<code>sequence &gt; after</code> 升序、limit 上限），HTTP <code>GET /runs/{id}/events/page?after=&amp;limit=</code> 返回事件数组 + <code>next_after</code>（JSON）；<strong>SSE 端点 <code>/runs/{id}/events</code> 路径与行为均不变</strong>——同 method+path 不可能既是 event-stream 又是 JSON，复审指出原稿把分页写在 SSE 路径上属硬矛盾，已改独立路径（阻塞 1）。③ <strong>保留水位，写入方触发</strong>（复审重要 3）：水位检查落 <code>Store::append_event</code>——追加后按 run 计数，超过水位（默认 5000）即在同一事务内把最老事件整行追加写 <code>&lt;workspace&gt;/.a7gent/events-archive/&lt;run_id&gt;.jsonl</code> 后删除该行（<code>events</code> PK=(run_id,sequence)，<code>MAX(sequence)+1</code> 不受删行影响，不会重号）。水位值经 <code>Store</code> 打开参数注入：<code>run</code>/<code>resume</code>/<code>serve --worker</code> 用 <code>--event-watermark</code> 可配；纯读的 <code>serve</code> 不写库不触发。水位 = 该 Run 在表内最小 sequence；请求低于水位 → <code>410 Gone</code> + 归档文件路径引用，<code>web/app.js</code> 提示「历史已归档，按需人工取阅」（前端改动并入切片 2 验收，复审 P4）。归档文件 append-only，不提供回灌。④ <strong>慢订阅者断言</strong>（复审 P2 修订措辞）：SSE 每连接一线程（<code>MAX_CONNECTIONS=64</code> 已有上限），断言改为可判定的同进程命题——挂起一个不读的客户端灌满其发送缓冲，断言<strong>同进程的其它 HTTP 连接（第二订阅者与写端点）不被拖住</strong>；执行驱动在另一进程，跨进程命题不可测不作断言。并发回归：追加与归档删行并发时锁冲突可接受（当前仅 <code>busy_timeout=5000</code>、无 WAL）。不引入 WAL/Store-actor，<code>events</code> 表结构不动（水位即表内最小 sequence，归档由文件承担，无需迁移）。</td><td>主方案 6.4「SSE 游标分页 + Last-Event-ID 重连、慢订阅者不拖住执行、日志保留水位与事件细节超限落盘并保存引用」；R9（P2，§7.5 明确落 M15'）。WAL 留 v0.6，本里程碑用「文件归档 + sequence 水位」达到同等语义，避免为一个发布项引入存储重构。</td></tr>
+<tr><td><strong>D3</strong></td><td><strong>版本编号统一：产品 semver 定为 0.5.0。</strong>Cargo.toml version 改 0.5.0——对应「v0.5 可信执行」主题（M12'–M15' 收官）；README Roadmap 说明：路线图的 v0.6 / v0.7 是<strong>里程碑代号</strong>（内容集），与产品 semver 不一一对应（v0.6 交付时预计版本号 0.6.0）。新建根 <code>CHANGELOG.md</code>（Keep a Changelog 格式，从 0.5.0 起记，回填 S0 / S0.5 / M12' / M13' / M14' 各批次一句话要点）——<strong>用户 2026-12-11 拍板：仓库托管在 GitHub，HTML 在 GitHub 上不便阅读，新文档一律 Markdown</strong>；README 的「README 是仓库里唯一的 Markdown 文档」约定行改为「新文档一律 Markdown；<code>docs/</code> 下存量 HTML 开发文档维持原样」。复审重要 4 相应关闭：<code>docs/e5-scripts/README.md</code> 保持 .md 不再转 HTML，存量 HTML 不回转。</td><td>主方案 3.4「未核对版本标签与发布历史；Cargo.toml 为 0.1.0，路线图中的 v0.3 / v0.4 与 semver 不是同一套编号，需统一（M15'）」。0.5.0 而非 1.0.0：API 与 CLI 面仍在演进（v0.6 还有 Planner 等），0.x 语义更诚实。</td></tr>
+<tr><td><strong>D4</strong></td><td><strong>打包与分发：<code>scripts/release.sh</code> 一键出物。</strong>流程：校验工作区干净 → <code>cargo build --release</code>（rusqlite bundled，除 glibc 外无系统依赖）→ 组装 <code>dist/a7gent-&lt;version&gt;-x86_64-unknown-linux-gnu/</code>（二进制 + README + LICENSE + CHANGELOG.md + <code>examples/</code> <strong>若存在</strong>——切片 5 前允许缺失，脚本对缺失目录跳过并在输出标注；切片 7 重跑产出含示例的完整候选包，复审重要 2）→ tar.gz + SHA256SUMS → 在<strong>干净空目录</strong>解包自测（<code>--version</code>、demo run、serve 起 <code>/health</code> 三步），自测不过即失败退出。README「安装」一节写：源码构建（cargo）与产物安装（下载 tar.gz、解压、PATH）两条路。<strong>glibc 兼容决策树</strong>：记录构建机 <code>ldd --version</code> 与产物 <code>ldd</code> 依赖清单入 SHA256SUMS 附注与 README（复审 P8：同机干净目录测不出 glibc 不兼容，真实检验只在切片 7 的本地机器）；用户本地机若 glibc 更旧，release.sh 切换 musl 静态目标重出（决策树写在脚本注释里）。<code>dist/</code> 进 .gitignore。不做安装器、自更新、CI。</td><td>用户验收方式（2026-12-11）：「出一个临时版本，拿到本地机器验证，需要有可用的产品打包」——打包从主方案的「可选」升为必做。单二进制 + tar.gz 是这个体量（单 crate、4 依赖、无 cffi）最简可交付形态；CI / 签名 / 多平台留给正式开源发布（v0.6+）。</td></tr>
+<tr><td><strong>D5</strong></td><td><strong>README 重写 + 文档治理。</strong>① README 按新接口重写，结构：简介 → 安装（D4 两条路）→ 快速开始（demo 三条命令、serve + 浏览器操作、非 Rust 示例）→ 模板与 <code>--plan</code> → <code>checks.cfg</code> → 安全模型摘要（M13'/M14' 收口的能力：来源校验、风险关卡、冻结、三态控制）→ 已知限制（<strong>刷新</strong>：删掉本里程碑关闭的「未知参数被静默忽略」；订正 README:209「完整命令白名单与签名验证留 M15'/v0.6」→ <strong>v0.6</strong>，M15' 不做命令白名单，复审 P6；保留仍成立项）→ 开发。快速开始现有示例 <code>cargo run -- run feature "加分页" &gt; plan.json</code> 是<strong>坏的</strong>——<code>print_plan</code> 输出人类可读文本而非 JSON，重写时改为切片 5 的 <code>--print-plan-json</code> 导出（复审重要 1）。② 新建 <code>docs/OVERVIEW.html</code> 总纲：能力状态矩阵（每个能力标注 <strong>结构（代码在位）/ API（接口可用）/ 真实验收（有真实运行证据）</strong>三档）+ 文档索引 + 开发阶段文档说明。③ <strong>Roadmap 口径订正</strong>：M15' = 开箱与发布准备；下一步 v0.6 = Planner v1 + 结构化 AgentReview + 所有权 full。现状 README 把「规划器、设备 Fleet 与通用 Agent 适配层」误写进 M15'，与主方案 §7.6 定稿顺序冲突，属笔误，本片订正。④ 文档表把本文档与 OVERVIEW 加进去；开发阶段文档的归档说明写进 OVERVIEW（正式发布时移 <code>docs/archive/</code>，只留 README 与 CHANGELOG）。⑤ 文档约定行订正为「新文档一律 Markdown（GitHub 可直接阅读）；docs/ 下存量 HTML 开发文档维持原样」（用户 2026-12-11 拍板，复审重要 4 随之关闭，<code>docs/e5-scripts/README.md</code> 保持 .md）。</td><td>主方案 6.4 交付项 + 退出标准 5（文档能力状态与实际一致，三档可区分）。Roadmap 笔误是本轮侦察新发现，必须在本里程碑订正否则版本叙事是错的。</td></tr>
+<tr><td><strong>D6</strong></td><td><strong>示例目录：三件套，说明进主 README，不另立 .md。</strong>① <code>examples/plan-*.json</code>：<strong>新增最小导出能力 <code>run &lt;template&gt; &lt;objective&gt; --print-plan-json</code></strong>（stdout 输出等价 <code>--plan</code> JSON——现状 <code>print_plan</code> 只打印人类可读文本，没有任何 CLI 路径能导出 JSON，复审重要 1），用该命令生成三内置模板（investigation / bug-fix / feature）的 plan JSON 进仓，供 <code>run --plan</code> 直接用；② <code>examples/non-rust-python/</code>：最小 Python 项目 + <code>checks.cfg</code>（命令只用解释器内置：<code>python3 -m compileall</code> 当 build、<code>python3 -m unittest discover</code> 当 test，不引入网络安装依赖），配合 demo executor 走通 feature 模板——证明非 Rust 项目检查配置闭环可用；③ serve + UI 演示指引（README 快速开始里给完整命令序列）。examples 内容要求：<strong>每条示例在切片内实测跑通</strong>，跑不通的示例不进仓。</td><td>主方案 6.4「示例目录（含非 Rust 项目）」；checks.cfg（M14' D9/F-3）目前没有面向用户的使用样例，发布前必须补。</td></tr>
+<tr><td><strong>D7</strong></td><td><strong>真实浏览器验收脚本进仓，执行位置按切片 0 勘定。</strong><code>tests/browser/</code>（node + playwright，无头 chromium）：① <strong>生命周期用例</strong>——真实 serve 进程 + demo executor，浏览器完成 创建 → 计划批准 → 执行观察（活动流 / SSE）→ 中间人工门禁放行 → 续跑至待验收 → accept → 终态断言；产物 / diff 阅读端点在页面可达。② <strong>R5 跨站用例</strong>——恶意 <code>Origin</code> 的写请求被拒、非回环 <code>Host</code> 的 GET 被拒、rebinding 场景（外部域名解析到 127.0.0.1）的读尝试被拒，全部以浏览器发出的真实请求断言，<strong>不得用 curl 替代</strong>（主方案 §6.5 口径）。③ 断言产物：JSON 结果 + 截图落 <code>tests/browser/results/</code>（gitignore）。脚本不进 <code>cargo test</code>（非 Rust 测试面），README 开发节说明运行方式。</td><td>主方案退出标准 4 + §6.5「浏览器用例单独测，不用 curl 替代浏览器结论」；M14' 切片 7 只用 HTTP 客户端验收过，真实浏览器显式留 M15'。脚本进仓使该验收从一次性动作变成可回归资产。</td></tr>
+<tr><td><strong>D8</strong></td><td><strong>E5 干净机器验收：合并 M14' 欠账，独立判定。</strong>① 交付物 = D4 打包产物 + <code>docs/e5-checklist.html</code>（一键命令序列 + 逐项观察点，即 <code>docs/e5-scripts/README.md</code> 恢复步骤的产物版）；② 用户在其本地机器按 README 安装产物 → 三模板各一条真实模型纵向（investigation / bug-fix 含返工 / feature），全部用打包二进制执行（不用 cargo）→ 证据（事件流、终态、diff 门禁、复现门禁观察点）回传归档进 <code>docs/e5-results/</code>；③ 浏览器验收若开发机未跑（切片 0 勘定），也在本地机补跑 D7 脚本；④ <strong>判定与收口口径</strong>（复审重要 5，修订）：本地机 provider 网络不可达 → E5 记「阻塞（环境）」；E5 是 M15' 的<strong>第一条退出标准</strong>，受阻即未满足，M15' 只能判定为<strong>条件收口（带欠账）</strong>——其余退出标准照常判定、工作可继续完成，但<strong>打 tag 与 GitHub Release 须用户显式确认「带 E5 欠账发布」后才执行</strong>（M14' D12 是该里程碑的一次性裁定，不是可复用规则）；⑤ E5 通过后把 <code>docs/e5-scripts/</code> 的阻塞标注改为已闭环。</td><td>主方案退出标准 1（干净机器按 README 从安装到跑完一次真实运行，中途不需要查源码）+ M14' 切片 8 遗留。用户 2026-12-11 明确：验收路径 = 临时版本拿到本地机器验证，前提是有可用的产品打包。</td></tr>
+<tr><td><strong>D9</strong></td><td><strong>收口发布动作。</strong>① 评审（Reviewer 独立只读复审 + 终审）→ 按发现返工；② 全量测试数字、能力状态矩阵、README 数字<strong>全部以实测为准</strong>填写；③ 合并 <code>main</code>（ff-only）推送；④ 打 annotated tag <code>v0.5.0</code>；⑤ GitHub Release 附产物与 SHA256SUMS（网络可达则做，不可达记待办）。</td><td>与 M12'–M14' 收口流程保持一致；tag 与 CHANGELOG 的 0.5.0 对应。</td></tr>
+</tbody></table>
+</section>
+
+<section id="slices"><h2>4. 逐切片执行流程</h2>
+<p>每片：实现 → 测试 → <code>cargo fmt --check</code> + <code>cargo clippy --all-targets -- -D warnings</code> + <code>cargo test</code> → 单独提交。任一门禁失败即停，不带着红进下一片。本里程碑无 schema 迁移（SCHEMA_VERSION 保持 10）。</p>
+
+<div class="slice"><h3>切片 0 · 分支、冻结值与三项勘定</h3>
+<ul>
+<li>核对前置条件（实跑 cargo 三件套，复核 411 / 3）。</li>
+<li><code>git checkout -b feat/m15-out-of-the-box-release</code>。</li>
+<li>记录冻结值到执行记录；完成三项勘定（发布构建、浏览器工具、本地机器条件，见 §2）。</li>
+</ul>
+<p>不产出代码；勘定结果决定切片 6 / 7 的执行位置与排期。</p></div>
+
+<div class="slice"><h3>切片 1 · CLI 基本功（D1）</h3>
+<ul>
+<li>参数解析白名单化：五个子命令入口全部改为「未知 <code>--flag</code> 即报错」，错误信息列出该子命令合法参数；位置参数数量与组合校验（模板名 / objective / run_id 缺失时报错而非走 usage）。</li>
+<li><code>--version</code>/<code>-V</code>（顶层 + 各子命令，与 <code>/health</code> 同源常量）；<code>--help</code>/<code>-h</code>（stdout 退出 0），usage 文本与实际参数集<strong>逐项核对一致</strong>（已知漂移一并订正：usage 里 <code>serve --worker</code> 未列 <code>--approve</code>/<code>--accept</code>/<code>--parallel</code>，<code>resume</code> 只写「[选项]」，复审 P9）。</li>
+<li><code>--real</code>/<code>--claude</code> 启动前 provider 探测（含 <code>resume</code> / <code>serve --worker</code> 从持久化配置推导出真实 CLI 的路径，复审 P7）；缺失/不可执行 → 报错退出，不静默降级。</li>
+<li>测试：拼错参数非零退出且错误信息指明未知参数名；<code>--version</code> 输出 == <code>/health</code> 的 version 字段；provider 缺失时报错文案断言；<code>--help</code> 退出码 0。</li>
+</ul>
+<p>退出标准 2（拼错参数报错 + <code>--version</code> 与 <code>/health</code> 一致）在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 2 · SSE 重连、分页与保留水位（D2）</h3>
+<ul>
+<li><code>Store::events_page(run_id, after, limit)</code> + <code>GET /runs/{id}/events/page?after=&amp;limit=</code>（JSON + <code>next_after</code>）；SSE 端点路径与行为不变。</li>
+<li>SSE：读 <code>Last-Event-ID</code> 头且<strong>优先于 <code>?after=</code></strong>；显式 <code>after=N</code> 照旧回放（<code>after=0</code> 兼容，现有测试不破坏），无头无 <code>after</code> 从尾部起播；低于水位返回 410 + 归档引用，<code>web/app.js</code> 的归档提示并入本片。</li>
+<li>保留水位：<code>Store::append_event</code> 同事务触发（追加后按 run 计数、超阈值归档 jsonl + 删行）；<code>run</code>/<code>resume</code>/<code>serve --worker</code> 加 <code>--event-watermark</code>（默认 5000，经 Store 打开参数注入）。</li>
+<li>慢订阅者断言：不读的客户端灌满其发送缓冲，断言同进程第二订阅者与写端点不被拖住；追加与归档删行的并发回归。</li>
+<li>测试：重连只收增量（Last-Event-ID，不重复回放全量）；<code>after=0</code> 兼容；水位外请求 410 + 引用；归档文件与删除行一致；分页游标衔接正确。</li>
+</ul>
+<p>退出标准 3（断线重连不丢语义、不重复回放全量）在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 3 · 版本统一 + CHANGELOG + 打包（D3 / D4）</h3>
+<ul>
+<li>Cargo.toml → 0.5.0；新建根 <code>CHANGELOG.md</code>（Keep a Changelog，回填 S0 / S0.5 / M12' / M13' / M14'）；<code>dist/</code> 进 .gitignore。</li>
+<li><code>scripts/release.sh</code>：构建 → 组装（<code>examples/</code> 缺失时跳过并标注）→ tar.gz + SHA256SUMS（附构建机 <code>ldd --version</code> 与产物依赖清单）→ 干净目录解包自测三步（<code>--version</code> / demo run / serve <code>/health</code>）。</li>
+<li>实测：跑一次 release.sh，产物在干净目录全过；记录构建机 glibc 基线（真实兼容检验在切片 7 的本地机器，本片仅记录）。</li>
+</ul></div>
+
+<div class="slice"><h3>切片 4 · README 重写 + 文档治理（D5）</h3>
+<ul>
+<li>README 按新接口重写（结构见 D5）：已知限制刷新（含「留 M15'/v0.6」→ v0.6）、坏示例 <code>&gt; plan.json</code> 改为 <code>--print-plan-json</code> 导出、Roadmap 口径订正；安装节指向切片 3 产物。</li>
+<li>新建 <code>docs/OVERVIEW.md</code>：能力状态矩阵（结构 / API / 真实验收三档）+ 文档索引；文档表加本文档与 OVERVIEW；文档约定行订正（新文档一律 Markdown，存量 HTML 不动）。</li>
+<li>自检：矩阵每一条对着代码与测试实测核对，三档判定逐条给出证据指针（测试名 / 提交）。</li>
+</ul>
+<p>退出标准 5（文档能力状态与实际一致）在本片锁定。</p></div>
+
+<div class="slice"><h3>切片 5 · 示例目录（D6）</h3>
+<ul>
+<li>新增 <code>run &lt;template&gt; &lt;objective&gt; --print-plan-json</code> 导出能力（切片 1 的白名单与 usage 同步登记）；用它生成 <code>examples/plan-investigation.json</code> / <code>plan-bug-fix.json</code> / <code>plan-feature.json</code>；<code>examples/non-rust-python/</code>（含 checks.cfg）。</li>
+<li>每条示例实测：三个 plan JSON 用 demo executor 各跑一遍；python 示例走通 feature 模板的 implement checks（compileall / unittest 由 checks.cfg 供给）。</li>
+<li>README 快速开始补「从示例开始」命令序列。</li>
+</ul></div>
+
+<div class="slice"><h3>切片 6 · 真实浏览器验收脚本（D7）</h3>
+<ul>
+<li><code>tests/browser/</code>：生命周期用例（真实 serve + demo executor 全流程页面操作）+ R5 跨站用例（恶意 Origin / 非回环 Host / rebinding）。</li>
+<li>切片 0 勘定 playwright 可用 → 本片在开发机实跑出结果（JSON + 截图）；不可用 → 脚本进仓，执行挪切片 7。</li>
+<li>README 开发节写运行方式；<code>tests/browser/results/</code> 进 gitignore。</li>
+</ul>
+<p>退出标准 4（真实浏览器覆盖完整生命周期含 R5）在本片或切片 7 锁定。</p></div>
+
+<div class="slice"><h3>切片 7 · 干净机器 E5 验收（D8，opt-in）</h3>
+<ul>
+<li>出正式候选包（release.sh 重跑，版本 0.5.0）+ <code>docs/e5-checklist.html</code>（命令序列 + 观察点）。</li>
+<li>用户本地机器：安装产物 → 三模板各一条真实模型纵向（bug-fix 含返工）；若切片 6 未跑，补浏览器用例。</li>
+<li>证据回传归档 <code>docs/e5-results/</code>；<code>docs/e5-scripts/</code> 阻塞标注按结果更新。</li>
+<li>本地机网络不可达 → E5 记「阻塞（环境）」：其余退出标准照常判定，但收口打 tag 须用户确认「带 E5 欠账发布」（D8）。</li>
+</ul>
+<p>退出标准 1（干净机器按 README 全程）与 M14' E5 欠账在本片闭环。</p></div>
+
+<div class="slice"><h3>切片 8 · 收口发布（D9）</h3>
+<ul>
+<li>Reviewer 复审 + 终审 → 返工；全量测试数字、矩阵、README 以实测订正。</li>
+<li>合并 <code>main</code>（ff-only）推送；annotated tag <code>v0.5.0</code>；GitHub Release 附产物（网络可达时）。</li>
+</ul></div>
+</section>
+
+<section id="accept"><h2>5. 验收标准映射（E4/E5）</h2>
+<table><thead><tr><th>上位方案退出标准（§6.4）</th><th>落点</th><th>真实断言</th></tr></thead><tbody>
+<tr><td>1 · 干净机器按 README 从安装到跑完一次真实运行，中途不需要查阅源码（E5）</td><td>切片 7</td><td>打包产物 + 本地机器 + 三模板真实模型纵向（bug-fix 含返工）；证据归档 <code>docs/e5-results/</code>；环境不可达 → 记「阻塞（环境）」，条件收口需用户确认（D8）</td></tr>
+<tr><td>2 · 拼错参数得到明确报错；<code>--version</code> 与 <code>/health</code> 版本一致</td><td>切片 1</td><td>五个子命令未知参数非零退出 + 错误信息含参数名；<code>--version</code> == <code>/health.version</code>（同一常量 + 集成断言）</td></tr>
+<tr><td>3 · 断线重连不丢语义、不重复回放全量历史</td><td>切片 2</td><td>重连只收增量（Last-Event-ID）；显式 <code>after=N</code> 兼容；水位外 410 + 归档引用；慢订阅者不影响同进程其它连接（第二订阅者与写端点）</td></tr>
+<tr><td>4 · 浏览器自动化覆盖完整生命周期——含 R5 跨站来源用例，真实浏览器而非 curl（E4）</td><td>切片 6 / 7</td><td>playwright 无头浏览器真实请求：生命周期全流程终态断言 + 恶意 Origin / 非回环 Host / rebinding 三类拒绝断言 + 截图</td></tr>
+<tr><td>5 · 文档中的能力状态与实际一致：结构 / API / 真实验收三档可区分</td><td>切片 4</td><td>能力状态矩阵逐条附证据指针（测试名 / 提交 / E5 结果），评审时抽样核对</td></tr>
+</tbody></table>
+<p class="muted">附：M14' 退出标准 6（E5 三模板纵向，当时阻塞于环境）由切片 7 一并闭环；两笔 E5 不重复计。</p>
+</section>
+
+<section id="stop"><h2>6. 停止规则</h2>
+<div class="stop">
+<ul>
+<li>任一 cargo test / clippy / fmt 红，先修再进下一片；不得积压。</li>
+<li>打包产物在干净目录跑不起来（路径假设 / 动态库缺失 / glibc 不兼容）→ 停下修，不带病交付；musl 切换按 D4 决策树，切换后仍失败即停报。</li>
+<li>E5 与浏览器验收依赖环境（provider 网络、playwright）：不可达 → 按 D8 记「阻塞（环境）」，<strong>不降低断言、不用 curl 替代浏览器用例</strong>；E5 是本里程碑第一条退出标准，受阻时打 tag 前须用户确认「带欠账发布」，不得自行按 M14' D12 口径收口。</li>
+<li>文档里的数字（测试计数、能力状态、版本）必须实测后填；沿用旧值 = 执行记录失实，停止并订正。</li>
+<li>示例跑不通不进仓；README 命令序列逐条实测。</li>
+<li>不提交与本里程碑无关改动；文档格式遵循 2026-12-11 拍板：新文档一律 Markdown，<code>docs/</code> 存量 HTML 不回转。</li>
+</ul>
+</div>
+</section>
+
+<section id="review"><h2>7. 评审记录</h2>
+<table><thead><tr><th>项</th><th>值 / 结论</th></tr></thead><tbody>
+<tr><td>基线提交</td><td><code>75afdd4</code>（Merge M14' 可信交付与 UI 闭环）</td></tr>
+<tr><td>冻结值（切片 0 实测）</td><td>基线 <code>75afdd4</code>；全量 <strong>411 通过 / 3 忽略</strong>（lib 315+3i、acceptance 44、adapter_contract 15、cli_timeout 5、server 18、server_security 5、worker 7、worker_acceptance 2、plan_load 2；比 M14' 记录多出的 7+2+2 三套件为 M14' 切片 7/8 后新增）；fmt/clippy 零告警；version 0.1.0；SCHEMA_VERSION 10；<code>src/main.rs</code> 911 行 / <code>src/server.rs</code> 981 行 / <code>src/store.rs</code> 4093 行。<strong>基线修复 1 项</strong>：<code>spec_or_tree_change_invalidates_frozen_approval</code> 在本机因用户全局 gitignore（<code>**/*.txt</code>）导致 <code>git add .</code> 暂存不到文件而失败——测试改为 <code>git -c core.excludesfile= add .</code> 隔离全局排除文件（环境隔离修复，非产品改动）。</td></tr>
+<tr><td>切片 0 勘定结果</td><td>① 发布构建可用性：<strong>通过</strong>——release 二进制拷干净空目录可跑（usage 退出 2、demo 生成计划退出 0）；动态依赖仅 libc/libm/libgcc_s；构建机 glibc 2.36（Debian 12），已记入基线，真实兼容检验在切片 7。② 浏览器工具：见交付值节更新。③ 本地机器验收条件：待用户确认（不阻塞切片 1–6）。</td></tr>
+<tr><td>现状核实（侦察 + 复审核对）</td><td>① 未知 flag 静默忽略坐实：<code>parse_run_args</code> 循环 <code>_ =&gt; 1</code>（main.rs:255-265），<code>serve</code>（705-732）/ <code>serve_worker</code>（739-800）/ <code>resume</code>（590-665）/ <code>show</code>（667-703）用 <code>has</code>/<code>value</code> 不校验；② 无 <code>--version</code>，仅 <code>/health</code> 带 <code>env!("CARGO_PKG_VERSION")</code>（server.rs:204-207）；③ SSE 无 Last-Event-ID：每 500ms tick <code>store.events(run_id)</code> 全量拉取再按 <code>sequence &gt; after</code> 过滤（server.rs:819-903）；④ README Roadmap 把 Planner/Fleet/Provider 误挂 M15'（README.md:277），与主方案 §7.6 冲突；⑤ 打包：rusqlite bundled、直接依赖 4 个 crate、无 openssl/native-tls，单二进制可行；⑥ <code>print_plan</code>（main.rs:147-170）输出人类可读文本非 JSON——README:98-100 的 <code>&gt; plan.json</code> 示例当前无效；⑦ <code>docs/e5-scripts/README.md</code> 是第二份被跟踪的 .md，「README 是唯一 Markdown」现状不成立；⑧ README 开发节测试数 399/3 是 F-1..F-4 返工前旧值（收口值 411/3）。</td></tr>
+<tr><td>评审方式与结果</td><td>独立只读对抗复审（2026-12-11）。因 Paseo 派发通道长期阻塞（固定 reviewer a0f89378 所在 daemon 在 bjysw0159 仅监听该机回环、SSH 无凭据、relay 未启用），由本机独立评审 agent 替代执行；<strong>用户 2026-12-11 拍板「不走 paseo 了」，后续评审一律本机 Agent 工具派发</strong>。结论：初稿不可直接冻结——1 阻塞（分页端点与 SSE 同路径）+ 5 重要（示例 JSON 无生成手段、打包切片顺序倒挂、保留水位触发位置未定、Markdown 约定前提失实、E5 收口口径）+ 9 建议（P1–P9）。修订版全部吸收：阻塞 1 → 分页独立路径 <code>/events/page</code>；重要 1 → 新增 <code>--print-plan-json</code>；重要 2 → release.sh 容错 + 切片 7 重跑完整包；重要 3 → 水位落 <code>Store::append_event</code> 同事务、写入方触发；重要 4 → 已由用户拍板关闭（新文档一律 Markdown，CHANGELOG.md 放根目录，e5-scripts/README.md 保持 .md）；重要 5 → E5 受阻须用户确认才打 tag；P1–P9 逐条并入 D1/D2/D4/D5 与切片 1/2/3/4/5/7。事实核对未发现方案与代码不符的断言。<strong>用户 2026-12-11 确认：冻结执行，§6.4 删减项（ADR 目录留 v0.6、动图可选）认可。</strong></td></tr>
+<tr><td>相对 §6.4 的删减（用户已确认）</td><td>ADR 目录留 v0.6（本里程碑只做 docs/OVERVIEW.md 总纲）；截图/动图不作硬性要求（可选）。用户 2026-12-11 认可。</td></tr>
+<tr><td>交付值</td><td>待切片 8 收口后填写。</td></tr>
+</tbody></table>
+</section>
+
+<section id="verify"><h2>8. 验证命令汇总</h2>
+<pre>cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+./scripts/release.sh            # 打包 + 干净目录自测
+node tests/browser/lifecycle.mjs  # 真实浏览器生命周期 + R5 跨站（依赖 playwright）
+# E5 干净机器验收：打包产物 + docs/e5-checklist.html，显式 opt-in（见 D8）</pre>
+</section>
+
+<footer>a7gent · M15' 执行方案 · 2026-12-11 · 评审修订版 · 上位：深度评审与整体方案 §6.4 / §7.5 / §6.5</footer>
+</main></body></html>
