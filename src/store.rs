@@ -2802,9 +2802,12 @@ impl Store {
              FROM events WHERE run_id = ?1 AND sequence > ?2
              ORDER BY sequence ASC LIMIT ?3",
         )?;
+        // after 来自查询参数：超过 i64::MAX 时不能符号回绕成负数
+        // （会命中全部事件），钳到 i64::MAX 即返回空页。
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
         #[allow(clippy::type_complexity)]
         let raws = stmt
-            .query_map(params![run_id.to_string(), after as i64, limit], |r| {
+            .query_map(params![run_id.to_string(), after, limit], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,

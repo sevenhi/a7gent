@@ -1111,6 +1111,52 @@ fn seed_run_with_archived_events(
     (run, workspace)
 }
 
+/// 超大游标（u64::MAX）：水位判断不得回绕成 0（debug 会 panic），
+/// 分页不得符号回绕成负数而返回全量；一律返回空页。
+#[test]
+fn m15_huge_cursor_returns_empty_without_wrapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let (run, _workspace) = seed_run_with_archived_events(&db, 5);
+    let plain = seed_run(&db);
+    let (port, shutdown) = start_server(&db);
+
+    // 归档过的 Run（floor > 1）：saturating 后不误报 410，直接空页。
+    let (code, body) = http_get(
+        port,
+        &format!("/runs/{run}/events/page?after={}&limit=10", u64::MAX),
+    );
+    assert_eq!(code, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        v["events"].as_array().unwrap().is_empty(),
+        "超大游标应返回空页: {body}"
+    );
+
+    // 未归档的 Run：同样空页（此前 `after as i64` 回绕成 -1 会返回全量）。
+    let (code, body) = http_get(
+        port,
+        &format!("/runs/{plain}/events/page?after={}&limit=10", u64::MAX),
+    );
+    assert_eq!(code, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        v["events"].as_array().unwrap().is_empty(),
+        "未归档 Run 的超大游标也应返回空页: {body}"
+    );
+
+    // SSE 路径带超大 Last-Event-ID：水位判断共用，不能 panic / 断连。
+    let (status, _) = sse_get(
+        port,
+        &format!("/runs/{run}/events"),
+        &[("Last-Event-ID", &u64::MAX.to_string())],
+        Duration::from_secs(2),
+    );
+    assert!(status.contains("200"), "{status}");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 水位外请求：分页与 SSE 都返回 410 + 归档文件引用；水位内照常返回。
 #[test]
 fn m15_requests_below_watermark_get_410_with_archive_reference() {

@@ -151,6 +151,28 @@ fn invalid_event_watermark_is_rejected() {
     assert!(stderr.contains("--event-watermark"), "实际:\n{stderr}");
 }
 
+/// `--event-watermark` 只对持久化存储有意义：内存存储显式拒绝，不静默忽略。
+#[test]
+fn event_watermark_without_db_is_rejected() {
+    let out = cli()
+        .args([
+            "run",
+            "investigation",
+            "o",
+            "--event-watermark",
+            "0",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--event-watermark") && stderr.contains("--db"),
+        "应说明需要 --db，实际:\n{stderr}"
+    );
+}
+
 /// `--print-plan-json` 导出合法 JSON，且只导出不执行。
 #[test]
 fn print_plan_json_exports_template_plan() {

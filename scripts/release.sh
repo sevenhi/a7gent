@@ -97,7 +97,12 @@ cleanup() {
         kill "$SERVE_PID" 2>/dev/null || true
         wait "$SERVE_PID" 2>/dev/null || true
     fi
-    rm -rf "$TEST_DIR"
+    # 自测全部通过才删目录；失败时保留 run.log / serve.log 供排查。
+    if [ -f "$TEST_DIR/.selftest-ok" ]; then
+        rm -rf "$TEST_DIR"
+    elif [ -d "$TEST_DIR" ]; then
+        echo "自测未完成，保留诊断目录: $TEST_DIR" >&2
+    fi
 }
 trap cleanup EXIT
 tar -C "$TEST_DIR" -xzf "$DIST/$NAME.tar.gz"
@@ -144,6 +149,7 @@ echo "    serve /health: $health"
 kill "$SERVE_PID" 2>/dev/null || true
 wait "$SERVE_PID" 2>/dev/null || true
 SERVE_PID=""
+touch "$TEST_DIR/.selftest-ok"
 
 echo
 echo "完成: $DIST/$NAME.tar.gz"

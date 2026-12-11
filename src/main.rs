@@ -196,7 +196,7 @@ fn help_text() -> String {
             "  --claude --cwd <path>  用真实 Claude Code 执行\n",
             "  --parallel <n>         并行执行（默认 1，即串行）\n",
             "  --task-timeout <秒>    每个任务的整体执行时限（默认 1800）\n",
-            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档）\n",
+            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档；需 --db）\n",
             "  --print-plan-json      把模板生成的计划以 JSON 打到 stdout（仅导出，不执行）\n",
             "  --db <path>            持久化到该数据库（默认内存，resume 必须 --db）\n",
             "\n",
@@ -205,7 +205,7 @@ fn help_text() -> String {
             "  --approve / --accept   同 run\n",
             "  --real / --claude      显式指定 provider（须与 Run 配置一致）\n",
             "  --parallel <n>         并行执行\n",
-            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档）\n",
+            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档；需 --db）\n",
             "  --db <path>            必须提供\n",
             "\n",
             "serve --worker 选项:\n",
@@ -213,7 +213,7 @@ fn help_text() -> String {
             "  --name <label>         worker 名称\n",
             "  --approve / --accept   同 run\n",
             "  --parallel <n>         并行执行\n",
-            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档）\n",
+            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档；需 --db）\n",
             "  --db <path>            必须提供\n",
             "\n",
             "未知参数会直接报错。可用模板: investigation | bug-fix | feature\n"
@@ -452,7 +452,16 @@ fn open_run_store(path: Option<&Path>, event_watermark: Option<usize>) -> Result
                 .map_err(|e| format!("打开存储失败: {e}")),
             None => Store::open(path).map_err(|e| format!("打开存储失败: {e}")),
         },
-        None => Store::open_in_memory().map_err(|e| format!("打开内存存储失败: {e}")),
+        // 内存存储不落地事件，水位归档没有意义；显式拒绝而不是静默忽略
+        // （内存 Store 固定用默认水位，用户传 --event-watermark 0 想关归档也会失效）。
+        None => {
+            if event_watermark.is_some() {
+                return Err(
+                    "--event-watermark 需要配合 --db（内存存储不保存事件，谈不上水位）".into(),
+                );
+            }
+            Store::open_in_memory().map_err(|e| format!("打开内存存储失败: {e}"))
+        }
     }
 }
 

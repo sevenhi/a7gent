@@ -164,11 +164,13 @@ a7gent run feature "给 calc 增加 safe_div" --yes --approve --accept --db /tmp
 ### Web 服务
 
 ```bash
-# 先建一个 Run（这里停在人工门禁前）
-a7gent run bug-fix "修复滚动抖动" --db ./a7gent.db --yes --approve
+# 先建一个 Run（--yes 批准计划，Run 停在人工门禁前；--approve 会自动放行，
+# 想在页面里点「放行」就不要带它）
+a7gent run bug-fix "修复滚动抖动" --db ./a7gent.db --yes
 
-# 启动 Web 服务（默认 127.0.0.1:7777）
+# 启动 Web 服务（默认 127.0.0.1:7777）和一个常驻 worker（执行方）
 a7gent serve --bind 127.0.0.1:7777 --db ./a7gent.db
+a7gent serve --worker --db ./a7gent.db --run <run-id> --name w1
 ```
 
 打开 <http://127.0.0.1:7777>：
@@ -179,12 +181,11 @@ a7gent serve --bind 127.0.0.1:7777 --db ./a7gent.db
 - 事件超过保留水位（默认 5000 条/Run）时，旧事件归档到
   `<workspace>/.a7gent/events-archive/<run_id>.jsonl`，页面会提示归档位置
 
-`serve` 只提供读取与控制接口，本身不执行任务。放行人工门禁后，用 `resume`
-或常驻的 `serve --worker` 推进执行：
+`serve` 只提供读取与控制接口，本身不执行任务；`serve --worker` 持有 Run 并在
+你放行后续跑。不用常驻 worker 的话，也可以在页面放行后用 `resume` 推进：
 
 ```bash
-a7gent resume <run-id> --db ./a7gent.db --yes --approve --accept
-a7gent serve --worker --db ./a7gent.db --run <run-id> --name w1 --approve --accept
+a7gent resume <run-id> --db ./a7gent.db --yes
 ```
 
 ### 真实模式
@@ -229,8 +230,9 @@ a7gent run feature "加分页" --real --cwd . --parallel 4 --db ./a7gent.db --ye
 计划可以导出、人工修改后显式执行：
 
 ```bash
-# 导出计划 JSON（examples/ 下有三套模板的导出示例）
-a7gent run feature "加分页" --print-plan-json > plan.json
+# 导出计划 JSON（feature 模板构造计划时要读 checks.cfg，
+# examples/non-rust-python 里现成一份；examples/ 下有三套模板的导出示例）
+a7gent run feature "加分页" --cwd examples/non-rust-python --print-plan-json > plan.json
 
 # 编辑后执行
 a7gent run --plan plan.json --yes --cwd /path/to/repo --db ./a7gent.db
@@ -253,7 +255,7 @@ a7gent run --plan plan.json --yes --cwd /path/to/repo --db ./a7gent.db
 | `GET /runs/{id}/device` | Run 绑定的设备 |
 | `GET /runs/{id}/artifacts/{artifact_id}` | 产物/diff 内容（不透明 id，不传路径） |
 | `GET /devices` | 设备列表 |
-| `POST /runs/{id}/{action}` | 控制操作：`approve`、`accept`、`cancel`、`pause`、`resume`、`mailbox` |
+| `POST /runs/{id}/{action}` | 控制操作：`approve`、`accept`、`cancel`、`pause`、`resume`、`approve_reproduction`、`mailbox` |
 
 请求游标低于保留水位（所需历史已归档）时，事件接口返回 `410` 并给出归档路径。
 
@@ -300,8 +302,8 @@ cargo fmt --check
 `cargo test` 默认不访问任何模型。3 项真实模型测试标了 `#[ignore]`，
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
 0.5.0 收口实测（2026-12-11）：lib 318 通过、3 忽略；acceptance 44；adapter_contract 15；
-checks_config 3；cli_basics 12；cli_timeout 5；server 23；server_security 7；worker 2；
-worker_control 2；合计 **431 通过、3 忽略**，fmt/clippy 零告警。
+checks_config 3；cli_basics 13；cli_timeout 5；server 24；server_security 7；worker 2；
+worker_control 2；合计 **433 通过、3 忽略**，fmt/clippy 零告警。
 
 打包与干净目录自测：
 

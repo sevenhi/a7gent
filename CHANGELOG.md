@@ -21,6 +21,19 @@ M15' 收口「v0.5 可信执行」主题，对应产品版本 0.5.0。
   `<workspace>/.a7gent/events-archive/<run_id>.jsonl` 后删行，水位以下的请求返回 410 + 归档路径。
 - 发布：根目录 `CHANGELOG.md`；`scripts/release.sh` 一键打包
   （release 构建 → 组装 dist 目录 → tar.gz + SHA256SUMS → 干净目录解包自测）。
+- 计划导出：`run <template> --print-plan-json` 把模板生成的计划导出为 JSON（不执行）；
+  `examples/` 提供三套模板的导出样例与非 Rust 的 Python 示例项目。
+- 浏览器验收：`tests/browser/`（playwright + 系统 Chrome）生命周期与 R5 跨站用例。
+
+### Fixed
+
+- CLI `--approve` / `--accept` 放行人工门禁时未按 workspace 计算 git tree hash，
+  导致带 `--cwd` 的 Run 必然误报「执行环境或检查配置已变化」。
+- 事件游标取 `u64::MAX` 时：水位判断回绕（debug 构建 panic）改为饱和运算，
+  分页 `after as i64` 符号回绕（返回全量）改为超界返回空页。
+- `--event-watermark` 不带 `--db` 时不再被静默忽略（内存存储显式拒绝）。
+- README 两处流程描述：`--print-plan-json` 的 feature 示例补 `--cwd`（需 checks.cfg）；
+  Web 快速开始去掉 `--approve`（否则 Run 停在待验收而非人工门禁，页面无「放行」可点）。
 
 ### Changed
 

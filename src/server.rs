@@ -883,7 +883,8 @@ fn below_watermark(
 ) -> std::io::Result<bool> {
     let floor = store.event_floor(run_id).unwrap_or(0);
     // floor = 1 表示一条都没删过；after + 1 < floor 才说明 after 与 floor 之间有空档。
-    if floor > 1 && after + 1 < floor {
+    // saturating：after 来自查询参数，取 u64::MAX 时 +1 不能回绕（debug 会 panic）。
+    if floor > 1 && after.saturating_add(1) < floor {
         let archive = store
             .event_archive_path(run_id)
             .ok()

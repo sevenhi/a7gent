@@ -22,13 +22,13 @@
 | 执行所有权（租约 / generation / 文件锁） | ✓ lease、WorkspaceLock、RunSupervisor | ✓ `resume` / `serve --worker` | 双进程 resume 只派发一次；`worker_resumes_existing_run_without_creating_a_new_one` |
 | Agent 运行时（Codex / Claude Code） | ✓ parser + 录制 fixture | ✓ `--real` / `--claude` | adapter_contract 15 项（含 fixture 回放）；CLI 缺失探测见 `real_without_provider_cli_errors_instead_of_demo_fallback`。真实模型：E5 阻塞（环境） |
 | 事件流 SSE | ✓ `src/server.rs` `stream_events` | ✓ `GET /runs/{id}/events` | `m15_sse_last_event_id_wins_over_after_and_replays_only_increment`、`m15_sse_without_cursor_starts_from_tail`、`m15_slow_subscriber_does_not_block_other_connections`（真实 TCP） |
-| 事件分页与保留水位 | ✓ `Store::events_page` / `enforce_event_watermark` 同事务归档 | ✓ `GET /runs/{id}/events/page`、`--event-watermark` | `m15_events_page_cursor_walks_the_whole_log`、`m15_requests_below_watermark_get_410_with_archive_reference`；store 归档/翻页 3 项测试 |
+| 事件分页与保留水位 | ✓ `Store::events_page` / `enforce_event_watermark` 同事务归档 | ✓ `GET /runs/{id}/events/page`、`--event-watermark` | `m15_events_page_cursor_walks_the_whole_log`、`m15_requests_below_watermark_get_410_with_archive_reference`、`m15_huge_cursor_returns_empty_without_wrapping`；store 归档/翻页 3 项测试 |
 | Web UI | ✓ `web/`（零依赖） | ✓ `GET /` | HTTP 集成：`bug_fix_through_http_middle_gate_completes`、`feature_through_http_middle_gate_completes`。真实浏览器：`tests/browser/`（0.5.0 进仓，执行结果见下） |
 | 产物存储与读取 | ✓ 内容寻址、原子写、读一次校验 | ✓ `GET /runs/{id}/artifacts/{artifact_id}` | M14' 集成测试 + `server_security` GET Host/Origin 校验 |
 | `checks.cfg` 项目检查 | ✓ 批准时冻结 hash + 快照 | ✓ `feature` 模板 | `non_rust_feature_runs_checks_config_commands`、`approve_plan_freezes_checks_config_into_runtime_snapshot`、`approve_plan_rejects_dangerous_checks_config_command` |
 | 三态控制（accepted / applied / rejected） | ✓ 控制面 + 存储 | ✓ `POST /runs/{id}/{action}` | `m3_control_rejects_invalid_state_with_409`、`worker_continues_after_http_approve_and_accept` |
 | 常驻 worker | ✓ `serve --worker` 稳定 device id + 文件锁 | ✓ `--worker --run <id>` | `worker_stays_alive_and_applies_idle_pause`、`device_id_is_stable_across_independent_worker_processes` |
-| CLI 基本功 | ✓ 白名单参数解析、provider 探测 | ✓ `--version` / `--help` / 未知参数报错 | `tests/cli_basics.rs` 12 项；`--version` 与 `/health` 同源 |
+| CLI 基本功 | ✓ 白名单参数解析、provider 探测 | ✓ `--version` / `--help` / 未知参数报错 | `tests/cli_basics.rs` 13 项；`--version` 与 `/health` 同源 |
 | 打包与分发 | ✓ `scripts/release.sh` | ✓ tar.gz + SHA256SUMS | 实跑通过：干净目录解包自测三步（`--version` / demo run / serve `/health`） |
 | 浏览器验收（含 R5 跨站） | ✓ `tests/browser/`（playwright-core + 系统 Chrome） | —（非产品接口） | 2026-12-11 全过：生命周期 5 断言（放行 2 次 → accepted → 产物端点 200）+ R5 3 断言（恶意 Origin 写 403、rebinding 读 403、非回环 Host GET 403）；`node run.mjs`，结果 JSON/截图在 `tests/browser/results/`（gitignore） |
 | 设备 Fleet（注册 / 绑定） | ✓ 数据模型 + `fleet.rs` | 部分：`GET /devices`、`GET /runs/{id}/device` 只读 | 未接入调度（v0.6） |
