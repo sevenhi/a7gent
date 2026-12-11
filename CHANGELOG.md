@@ -1,0 +1,40 @@
+# Changelog
+
+本文件记录 a7gent 的产品变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+说明：路线图中的 v0.6 / v0.7 是**里程碑代号**（内容集），与产品 semver 不一一对应；
+M15' 收口「v0.5 可信执行」主题，对应产品版本 0.5.0。
+
+## [Unreleased]
+
+## [0.5.0] - 2026-12-11
+
+### Added
+
+- CLI：`--version` / `-V`（与 `GET /health` 的 version 同源）、`--help` / `-h`；
+  未知参数与拼错参数在五个子命令入口（run / resume / show / serve / serve --worker）一律明确报错并点名；
+  `--real` / `--claude` 缺 provider CLI 时明确报错，不再静默降级 demo。
+- 事件流：SSE 支持 `Last-Event-ID` 重连（只回放增量，优先于 `?after=`）；无游标时从尾部起播；
+  新增 `GET /runs/{id}/events/page?after=&limit=` 游标分页；单 Run 事件保留水位
+  （默认 5000 条，`--event-watermark` 可调，0 关闭），溢出事件归档为
+  `<workspace>/.a7gent/events-archive/<run_id>.jsonl` 后删行，水位以下的请求返回 410 + 归档路径。
+- 发布：根目录 `CHANGELOG.md`；`scripts/release.sh` 一键打包
+  （release 构建 → 组装 dist 目录 → tar.gz + SHA256SUMS → 干净目录解包自测）。
+
+### Changed
+
+- 产品版本号由 `0.1.0` 统一为 `0.5.0`（对应「v0.5 可信执行」）。
+
+### 历史批次（回填）
+
+- S0：止血补丁批 #1–#10——收口取消、复现门禁、返工缺口等已知问题。
+- S0.5：收尾补丁——diff 指纹、超时、HTTP 层与返工提示。
+- M12'：单一执行循环收敛（串行/并行差分测试、过程事件恰好一次、并行推进尊重 Run 终态）。
+- M13'：执行所有权最小版 + CLI 续跑（LeaseClock、lease 与单写者锁、supervisor 续跑、
+  `run` / `--plan` / `approve` / `accept`、双进程 resume）。
+- M14'：可信交付与 UI 闭环（内容寻址产物、执行版本与基线冻结、checks.cfg 冻结、
+  三态控制与复现审批、常驻 `serve --worker` 设备身份、活动流、Web UI 产物端点、
+  E5 真模型纵向脚本——当时阻塞于环境）。
+
+[0.5.0]: https://github.com/sevenhi/a7gent/releases/tag/v0.5.0

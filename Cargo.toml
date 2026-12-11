@@ -1,6 +1,6 @@
 [package]
 name = "a7gent"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 description = "Workflow-driven multi-agent orchestration with gated execution"
 repository = "https://github.com/sevenhi/a7gent"

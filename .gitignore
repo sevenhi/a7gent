@@ -10,6 +10,9 @@
 *.db-wal
 *.db-shm
 
+# 发布打包产物（scripts/release.sh 生成）
+/dist/
+
 # CodeGraph 索引（本地生成，不入库）
 .codegraph/*
 !.codegraph/.gitignore
@@ -19,3 +22,4 @@
 .idea/
 .vscode/
 *.swp
+.a7gent/
