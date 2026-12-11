@@ -5,6 +5,7 @@
 //!   a7gent run --plan <file> [--yes] [--approve] [--accept]
 //!   a7gent resume <run_id> --db <path> [--approve] [--accept]
 //!   a7gent show <run_id> --db <path>
+//!   a7gent --version | --help
 
 use a7gent::domain::{CheckPhase, RunId, RunState, TaskId, TaskState, Verdict};
 use a7gent::engine::{drive_parallel_with_sink, drive_with_sink};
@@ -169,27 +170,142 @@ fn print_plan(plan: &a7gent::plan::Plan) {
     }
 }
 
+/// 产品版本：与 `/health` 的 version 字段同源（M15' D1）。
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn help_text() -> String {
+    format!(
+        concat!(
+            "a7gent {VERSION}\n",
+            "\n",
+            "用法:\n",
+            "  a7gent run <template> \"<objective>\" [选项]\n",
+            "  a7gent run --plan <file> [选项]\n",
+            "  a7gent resume <run_id> --db <path> [选项]\n",
+            "  a7gent show <run_id> --db <path>\n",
+            "  a7gent serve [--bind <addr>] [--db <path>] [--allow-remote-writes]\n",
+            "  a7gent serve --worker --db <path> --run <id> [--name <label>] [选项]\n",
+            "  a7gent --version | -V      打印版本（与 GET /health 的 version 同源）\n",
+            "  a7gent --help | -h         显示本帮助\n",
+            "\n",
+            "run 选项:\n",
+            "  --yes                  确认执行（默认只打印计划，不执行）\n",
+            "  --approve              自动放行人工门禁（不再兼验收）\n",
+            "  --accept               到达待验收后执行最终验收\n",
+            "  --real --cwd <path>    用真实 Codex 执行（默认演示执行器）\n",
+            "  --claude --cwd <path>  用真实 Claude Code 执行\n",
+            "  --parallel <n>         并行执行（默认 1，即串行）\n",
+            "  --task-timeout <秒>    每个任务的整体执行时限（默认 1800）\n",
+            "  --db <path>            持久化到该数据库（默认内存，resume 必须 --db）\n",
+            "\n",
+            "resume 选项:\n",
+            "  --yes                  确认推进执行\n",
+            "  --approve / --accept   同 run\n",
+            "  --real / --claude      显式指定 provider（须与 Run 配置一致）\n",
+            "  --parallel <n>         并行执行\n",
+            "  --db <path>            必须提供\n",
+            "\n",
+            "serve --worker 选项:\n",
+            "  --run <id>             接管的 Run\n",
+            "  --name <label>         worker 名称\n",
+            "  --approve / --accept   同 run\n",
+            "  --parallel <n>         并行执行\n",
+            "  --db <path>            必须提供\n",
+            "\n",
+            "未知参数会直接报错。可用模板: investigation | bug-fix | feature\n"
+        ),
+        VERSION = VERSION
+    )
+}
+
 fn usage() -> ExitCode {
-    eprintln!("用法:");
-    eprintln!("  a7gent run <template> \"<objective>\" [选项]");
-    eprintln!("  a7gent run --plan <file> [选项]");
-    eprintln!("  a7gent resume <run_id> --db <path> [选项]");
-    eprintln!("  a7gent show <run_id> --db <path>");
-    eprintln!("  a7gent serve [--bind <addr>] [--db <path>] [--allow-remote-writes]");
-    eprintln!("  a7gent serve --worker --db <path> --run <id> [--name <label>]");
-    eprintln!();
-    eprintln!("run 选项:");
-    eprintln!("  --yes                确认执行（默认只打印计划，不执行）");
-    eprintln!("  --approve            自动放行人工门禁（不再兼验收）");
-    eprintln!("  --accept             到达待验收后执行最终验收");
-    eprintln!("  --real --cwd <path>  用真实 Codex 执行（默认演示执行器）");
-    eprintln!("  --claude --cwd <path> 用真实 Claude Code 执行");
-    eprintln!("  --parallel <n>       并行执行（默认 1，即串行）");
-    eprintln!("  --task-timeout <秒>  每个任务的整体执行时限（默认 1800）");
-    eprintln!("  --db <path>          持久化到该数据库（默认内存，resume 必须 --db）");
-    eprintln!();
-    eprintln!("可用模板: investigation | bug-fix | feature");
+    eprint!("{}", help_text());
     ExitCode::from(2)
+}
+
+/// 拦截任意位置的 `--version`/`-V` 与 `--help`/`-h`（顶层与各子命令通用）。
+/// 返回 `Some(退出码)` 表示已处理，调用方直接返回。
+fn intercept_global_flags(args: &[String]) -> Option<ExitCode> {
+    for arg in args {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("a7gent {VERSION}");
+                return Some(ExitCode::SUCCESS);
+            }
+            "--help" | "-h" => {
+                print!("{}", help_text());
+                return Some(ExitCode::SUCCESS);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 白名单校验（M15' D1）：未知 `--flag` 直接报错，并列出该子命令的合法参数。
+/// `value_flags` 是需要参数值的 flag，`bool_flags` 是开关型 flag。
+fn validate_flags(
+    args: &[String],
+    command: &str,
+    value_flags: &[&str],
+    bool_flags: &[&str],
+) -> Result<(), String> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg.starts_with("--") {
+            if value_flags.contains(&arg) {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("{arg} 缺少参数值"))?;
+                if value.starts_with("--") {
+                    return Err(format!("{arg} 缺少参数值（其后跟的是另一个参数 {value}）"));
+                }
+                index += 2;
+                continue;
+            }
+            if bool_flags.contains(&arg) {
+                index += 1;
+                continue;
+            }
+            let mut known: Vec<&str> = Vec::new();
+            known.extend_from_slice(value_flags);
+            known.extend_from_slice(bool_flags);
+            return Err(format!(
+                "未知参数: {arg}\na7gent {command} 的合法参数: {}\n（a7gent {command} --help 查看完整用法）",
+                known.join(" ")
+            ));
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// 真实 provider 启动前探测（M15' D1）：CLI 缺失或不可运行时明确报错，
+/// 绝不静默降级到演示执行器。覆盖显式 `--real`/`--claude` 与从 Run 配置
+/// 推导出真实 provider 的 resume / serve --worker 路径。
+fn probe_provider_cli(provider: &str) -> Result<(), String> {
+    let program = match provider {
+        "claude" => "claude",
+        "codex" => "codex",
+        other => return Err(format!("未知 provider: {other}")),
+    };
+    match std::process::Command::new(program)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "provider CLI `{program}` 探测失败（退出码非零: {status}）；\
+             {provider} 模式需要本机可正常运行的 {program}，不会静默降级到演示执行器"
+        )),
+        Err(_) => Err(format!(
+            "未找到 provider CLI `{program}`（PATH 上不存在）；\
+             {provider} 模式需要先安装 {program}，不会静默降级到演示执行器"
+        )),
+    }
 }
 
 #[derive(Default)]
@@ -254,16 +370,28 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
     let mut index = 0;
     while index < args.len() {
         if args[index].starts_with("--") {
+            // 白名单之外的 flag 已由 validate_flags 拦截；这里只负责跳过值。
             index += match args[index].as_str() {
                 "--plan" | "--cwd" | "--db" | "--parallel" | "--task-timeout" => 2,
-                _ => 1,
+                "--yes" | "--approve" | "--accept" | "--real" | "--claude" => 1,
+                other => return Err(format!("未知参数: {other}")),
             };
             continue;
         }
         positional.push(args[index].clone());
         index += 1;
     }
-    if options.plan_file.is_none() {
+    if options.plan_file.is_some() {
+        if !positional.is_empty() {
+            return Err("run --plan 不接受位置参数（模板与目标由计划文件给出）".into());
+        }
+    } else {
+        if positional.len() > 2 {
+            return Err(format!(
+                "run 最多接受两个位置参数（模板、目标），多出: {}",
+                positional[2]
+            ));
+        }
         options.template = positional.first().cloned();
         options.objective = positional.get(1).cloned();
     }
@@ -587,7 +715,12 @@ fn execute_plan(
     Ok(run)
 }
 
+/// `resume` 的合法参数；`--plan` 单列（识别但拒绝，错误信息更具体）。
+const RESUME_VALUE_FLAGS: &[&str] = &["--db", "--parallel", "--plan"];
+const RESUME_BOOL_FLAGS: &[&str] = &["--yes", "--approve", "--accept", "--real", "--claude"];
+
 fn resume_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
+    validate_flags(args, "resume", RESUME_VALUE_FLAGS, RESUME_BOOL_FLAGS)?;
     if !has(args, "--db") {
         return Err("resume 必须提供 --db <path>，内存库无法跨进程续跑".into());
     }
@@ -630,6 +763,12 @@ fn resume_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("provider 不匹配: {e}"))?;
     }
     let provider = requested_provider.unwrap_or(config.runtime_snapshot.provider.as_str());
+    // 从 Run 配置推导出真实 provider 时同样探测（M15' D1：所有真实 CLI 入口）。
+    match provider {
+        "codex" => probe_provider_cli("codex")?,
+        "claude" => probe_provider_cli("claude")?,
+        _ => {}
+    }
     let drive_options = DriveOptions {
         approve,
         accept,
@@ -665,6 +804,7 @@ fn resume_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn show_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
+    validate_flags(args, "show", &["--db"], &[])?;
     let db = value(args, "--db")
         .ok_or_else(|| "show 需要 --db <path>（当前没有内存 Show 路径）".to_string())?;
     let run_id: RunId = run_id_str
@@ -703,7 +843,21 @@ fn show_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn serve(args: &[String]) -> ExitCode {
-    if has(args, "--worker") {
+    // serve 与 serve --worker 的合法参数集不同，先按 worker 与否选择白名单。
+    let worker = has(args, "--worker");
+    let (value_flags, bool_flags): (&[&str], &[&str]) = if worker {
+        (
+            &["--db", "--run", "--name", "--parallel"],
+            &["--worker", "--approve", "--accept"],
+        )
+    } else {
+        (&["--bind", "--db"], &["--worker", "--allow-remote-writes"])
+    };
+    if let Err(e) = validate_flags(args, "serve", value_flags, bool_flags) {
+        eprintln!("错误: {e}");
+        return ExitCode::FAILURE;
+    }
+    if worker {
         return match serve_worker(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -771,6 +925,12 @@ fn serve_worker(args: &[String]) -> Result<(), String> {
         .load_plan()
         .map_err(|e| format!("读取计划失败: {e}"))?;
     let provider = config.runtime_snapshot.provider.as_str();
+    // 从 Run 配置推导出真实 provider 时同样探测（M15' D1：所有真实 CLI 入口）。
+    match provider {
+        "codex" => probe_provider_cli("codex")?,
+        "claude" => probe_provider_cli("claude")?,
+        _ => {}
+    }
     let drive_options = DriveOptions {
         approve,
         accept,
@@ -799,8 +959,18 @@ fn serve_worker(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `run` 的合法参数（与 usage 文本保持一致）。
+const RUN_VALUE_FLAGS: &[&str] = &["--plan", "--cwd", "--db", "--parallel", "--task-timeout"];
+const RUN_BOOL_FLAGS: &[&str] = &["--yes", "--approve", "--accept", "--real", "--claude"];
+
 fn run_command(args: &[String]) -> Result<(), String> {
+    validate_flags(args, "run", RUN_VALUE_FLAGS, RUN_BOOL_FLAGS)?;
     let options = parse_run_args(args)?;
+    if options.claude {
+        probe_provider_cli("claude")?;
+    } else if options.real {
+        probe_provider_cli("codex")?;
+    }
     let workspace = canonical_workspace(options.cwd.as_deref())?;
     let (plan, checks) = if let Some(path) = &options.plan_file {
         let (mut plan, text) = plan_from_file(path)?;
@@ -881,6 +1051,9 @@ fn main() -> ExitCode {
     let Some(command) = args.first().map(String::as_str) else {
         return usage();
     };
+    if let Some(code) = intercept_global_flags(&args) {
+        return code;
+    }
     let rest = &args[1..];
 
     let result = match command {
@@ -890,15 +1063,24 @@ fn main() -> ExitCode {
             let Some(id) = rest.first() else {
                 return usage();
             };
+            if id.starts_with("--") {
+                return usage();
+            }
             resume_run(id, &rest[1..])
         }
         "show" => {
             let Some(id) = rest.first() else {
                 return usage();
             };
+            if id.starts_with("--") {
+                return usage();
+            }
             show_run(id, &rest[1..])
         }
-        _ => return usage(),
+        _ => {
+            eprintln!("未知命令: {command}\n");
+            return usage();
+        }
     };
 
     match result {

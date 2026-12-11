@@ -4,10 +4,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// 写一个只会 sleep 的假 codex CLI，并通过 PATH 让 `codex` 解析到它。
+/// `--version` 必须立即成功：CLI 启动前的 provider 探测（M15' D1）会先跑一次。
 fn sleepy_codex(bin_dir: &Path) {
     std::fs::create_dir_all(bin_dir).unwrap();
     let fake = bin_dir.join("codex");
-    std::fs::write(&fake, "#!/bin/sh\ncat >/dev/null\nsleep 60\n").unwrap();
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo fake-codex; exit 0; fi\ncat >/dev/null\nsleep 60\n",
+    )
+    .unwrap();
     let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(&fake, permissions).unwrap();
