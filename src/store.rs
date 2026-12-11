@@ -272,10 +272,26 @@ pub struct RuntimeSnapshot {
 
 pub struct Store {
     conn: Connection,
+    /// 单个 Run 在 `events` 表中保留的事件条数上限（0 = 不归档）。
+    event_watermark: usize,
 }
+
+/// 事件保留水位默认值：每个 Run 在表内保留最近 5000 条事件（M15' D2）。
+pub const DEFAULT_EVENT_WATERMARK: usize = 5000;
+
+/// 单次分页请求的事件条数上限。
+pub const MAX_EVENTS_PAGE: usize = 1000;
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        Self::open_with_event_watermark(path, DEFAULT_EVENT_WATERMARK)
+    }
+
+    /// 打开数据库并指定事件保留水位（0 = 不归档，事件只增不删）。
+    pub fn open_with_event_watermark(
+        path: impl AsRef<Path>,
+        event_watermark: usize,
+    ) -> StoreResult<Self> {
         let path = path.as_ref();
         // 失败信息带上路径，便于排障。
         let conn = Connection::open(path).map_err(|e| {
@@ -284,7 +300,9 @@ impl Store {
                 Some(format!("无法打开数据库 {}: {e}", path.display())),
             ))
         })?;
-        Self::from_connection(conn)
+        let mut store = Self::from_connection(conn)?;
+        store.event_watermark = event_watermark;
+        Ok(store)
     }
 
     pub fn open_in_memory() -> StoreResult<Self> {
@@ -1175,7 +1193,10 @@ impl Store {
         )?;
         // 表结构与版本统一由迁移模块管理，避免"新库 DDL"与"升级路径"两套逻辑漂移。
         crate::migrations::ensure_schema(&mut conn)?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            event_watermark: DEFAULT_EVENT_WATERMARK,
+        };
         store.mark_legacy_unverified()?;
         Ok(store)
     }
@@ -2620,6 +2641,7 @@ impl Store {
     }
 
     /// 追加事件；`sequence` 在事务内分配，调用方无需维护。
+    /// 超过保留水位时，最老事件在同一事务内追加进归档文件后删除（M15' D2）。
     pub fn append_event(
         &mut self,
         run_id: RunId,
@@ -2629,6 +2651,7 @@ impl Store {
         payload: serde_json::Value,
         ts_millis: i64,
     ) -> StoreResult<EventEnvelope> {
+        let watermark = self.event_watermark;
         let tx = self.write_tx()?;
         let next: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?1",
@@ -2660,18 +2683,128 @@ impl Store {
                 payload.to_string(),
             ],
         )?;
+        Self::enforce_event_watermark(&tx, run_id, watermark)?;
         tx.commit()?;
         Ok(event)
     }
 
+    /// 保留水位（M15' D2）：事件数超过水位时，把最老的溢出事件整行追加到
+    /// `<workspace>/.a7gent/events-archive/<run_id>.jsonl` 后从表中删除。
+    ///
+    /// 与追加同一事务：先落盘再删行，宁可归档重复也不丢事件；没有 workspace
+    /// 的 Run（内存库 / 未配置）不归档也不删——宁可不腾空间也不能丢事件。
+    fn enforce_event_watermark(
+        tx: &rusqlite::Transaction<'_>,
+        run_id: RunId,
+        watermark: usize,
+    ) -> StoreResult<()> {
+        if watermark == 0 {
+            return Ok(());
+        }
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM events WHERE run_id = ?1",
+            params![run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if count <= watermark as i64 {
+            return Ok(());
+        }
+        let workspace: Option<String> = tx
+            .query_row(
+                "SELECT workspace FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(workspace) = workspace else {
+            return Ok(());
+        };
+        let overflow = count - watermark as i64;
+        let mut stmt = tx.prepare(
+            "SELECT sequence, event_id, ts_millis, task_id, actor, kind, payload
+             FROM events WHERE run_id = ?1 ORDER BY sequence ASC LIMIT ?2",
+        )?;
+        #[allow(clippy::type_complexity)]
+        let rows = stmt
+            .query_map(params![run_id.to_string(), overflow], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let dir = Path::new(&workspace).join(".a7gent").join("events-archive");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{run_id}.jsonl"));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        {
+            use std::io::Write;
+            for (seq, event_id, ts, task_id, actor, kind, payload) in &rows {
+                let line = serde_json::json!({
+                    "sequence": seq,
+                    "event_id": event_id,
+                    "ts_millis": ts,
+                    "run_id": run_id.to_string(),
+                    "task_id": task_id,
+                    "actor": actor,
+                    "kind": kind,
+                    "payload": serde_json::from_str::<serde_json::Value>(payload)
+                        .unwrap_or(serde_json::Value::Null),
+                });
+                writeln!(file, "{line}")?;
+            }
+            file.sync_data()?;
+        }
+        let last = rows.last().map(|row| row.0).unwrap_or(0);
+        tx.execute(
+            "DELETE FROM events WHERE run_id = ?1 AND sequence <= ?2",
+            params![run_id.to_string(), last],
+        )?;
+        Ok(())
+    }
+
     pub fn events(&self, run_id: RunId) -> StoreResult<Vec<EventEnvelope>> {
+        // SQLite 的 LIMIT -1 表示不设上限。
+        self.query_events(run_id, 0, -1)
+    }
+
+    /// 游标分页（M15' D2）：按 sequence 升序返回 `after` 之后的至多
+    /// `limit` 条事件；`limit` 收敛到 [1, `MAX_EVENTS_PAGE`]。
+    pub fn events_page(
+        &self,
+        run_id: RunId,
+        after: u64,
+        limit: usize,
+    ) -> StoreResult<Vec<EventEnvelope>> {
+        let limit = limit.clamp(1, MAX_EVENTS_PAGE) as i64;
+        self.query_events(run_id, after, limit)
+    }
+
+    fn query_events(
+        &self,
+        run_id: RunId,
+        after: u64,
+        limit: i64,
+    ) -> StoreResult<Vec<EventEnvelope>> {
         let mut stmt = self.conn.prepare(
             "SELECT sequence, event_id, ts_millis, task_id, actor, kind, payload
-             FROM events WHERE run_id = ?1 ORDER BY sequence ASC",
+             FROM events WHERE run_id = ?1 AND sequence > ?2
+             ORDER BY sequence ASC LIMIT ?3",
         )?;
         #[allow(clippy::type_complexity)]
         let raws = stmt
-            .query_map(params![run_id.to_string()], |r| {
+            .query_map(params![run_id.to_string(), after as i64, limit], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -2700,6 +2833,37 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// 事件保留水位：表内最老的 sequence（0 表示没有事件）。
+    /// 请求低于该水位说明所需历史已归档。
+    pub fn event_floor(&self, run_id: RunId) -> StoreResult<u64> {
+        let seq: Option<i64> = self.conn.query_row(
+            "SELECT MIN(sequence) FROM events WHERE run_id = ?1",
+            params![run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(seq.unwrap_or(0).max(0) as u64)
+    }
+
+    /// 最近一条事件的 sequence（0 表示没有事件），用于 SSE 从尾部起播。
+    pub fn last_event_sequence(&self, run_id: RunId) -> StoreResult<u64> {
+        let seq: Option<i64> = self.conn.query_row(
+            "SELECT MAX(sequence) FROM events WHERE run_id = ?1",
+            params![run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(seq.unwrap_or(0).max(0) as u64)
+    }
+
+    /// 该 Run 的事件归档文件路径（Run 没有 workspace 时为 None）。
+    pub fn event_archive_path(&self, run_id: RunId) -> StoreResult<Option<PathBuf>> {
+        Ok(self.run_workspace(run_id)?.map(|workspace| {
+            workspace
+                .join(".a7gent")
+                .join("events-archive")
+                .join(format!("{run_id}.jsonl"))
+        }))
     }
 }
 
@@ -4089,5 +4253,100 @@ mod robustness_tests {
         let store = Store::open(&db).unwrap();
         assert_eq!(store.run_state(run).unwrap(), Some(RunState::Draft));
         assert_eq!(store.task_states(run).unwrap().len(), 2);
+    }
+
+    /// M15' D2：超过保留水位时，最老事件追加进归档文件后从表中删除。
+    #[test]
+    fn event_watermark_archives_oldest_rows_and_deletes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a7.db");
+        let run = RunId::new();
+        let p = crate::workflow::investigation("x");
+        let mut store = Store::open_with_event_watermark(&db, 3).unwrap();
+        store
+            .create_run_with_config(run, &p, RunState::Draft, Some(workspace.path()), None, None)
+            .unwrap();
+        for i in 0..6 {
+            store
+                .append_event(run, None, "test", "tick", serde_json::json!({ "i": i }), i)
+                .unwrap();
+        }
+
+        // 表内只剩最近 3 条（sequence 4/5/6），水位 = 4。
+        let kept = store.events(run).unwrap();
+        let seqs: Vec<u64> = kept.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![4, 5, 6]);
+        assert_eq!(store.event_floor(run).unwrap(), 4);
+        assert_eq!(store.last_event_sequence(run).unwrap(), 6);
+
+        // 归档文件与删除行一致：sequence 1/2/3 各一行，payload 原样。
+        let archive = store.event_archive_path(run).unwrap().unwrap();
+        assert!(archive.ends_with(format!(".a7gent/events-archive/{run}.jsonl")));
+        let lines: Vec<String> = std::fs::read_to_string(&archive)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 3, "归档行数应等于删除行数");
+        for (index, line) in lines.iter().enumerate() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["sequence"], (index + 1) as u64);
+            assert_eq!(v["payload"]["i"], index as u64);
+            assert_eq!(v["run_id"], run.to_string());
+        }
+    }
+
+    /// 没有 workspace 的 Run 不归档也不删：宁可不腾空间也不能丢事件。
+    #[test]
+    fn event_watermark_without_workspace_keeps_all_events() {
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store
+            .create_run(run, &crate::workflow::investigation("x"), RunState::Draft)
+            .unwrap();
+        store.event_watermark = 2;
+        for i in 0..5 {
+            store
+                .append_event(run, None, "test", "tick", serde_json::json!({ "i": i }), i)
+                .unwrap();
+        }
+        assert_eq!(store.events(run).unwrap().len(), 5);
+    }
+
+    /// 分页游标衔接：`events_page(after=next_after)` 不重不漏；limit 收敛到上限。
+    #[test]
+    fn events_page_cursor_pagination_covers_everything_once() {
+        let mut store = Store::open_in_memory().unwrap();
+        let run = RunId::new();
+        store
+            .create_run(run, &crate::workflow::investigation("x"), RunState::Draft)
+            .unwrap();
+        for i in 0..7 {
+            store
+                .append_event(run, None, "test", "tick", serde_json::json!({ "i": i }), i)
+                .unwrap();
+        }
+
+        let mut after = 0;
+        let mut seen = Vec::new();
+        loop {
+            let page = store.events_page(run, after, 3).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            let next = page.last().unwrap().sequence;
+            assert!(next > after, "游标必须前进");
+            seen.extend(page.iter().map(|e| e.sequence));
+            after = next;
+        }
+        assert_eq!(seen, vec![1, 2, 3, 4, 5, 6, 7]);
+
+        // limit 0 收敛为 1，超大 limit 收敛为 MAX_EVENTS_PAGE。
+        assert_eq!(store.events_page(run, 0, 0).unwrap().len(), 1);
+        assert_eq!(
+            store.events_page(run, 0, usize::MAX).unwrap().len(),
+            7.min(MAX_EVENTS_PAGE)
+        );
     }
 }

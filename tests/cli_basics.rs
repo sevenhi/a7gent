@@ -139,6 +139,18 @@ fn value_flag_without_value_is_rejected() {
     assert!(stderr.contains("--parallel 缺少参数值"), "实际:\n{stderr}");
 }
 
+/// `--event-watermark` 的值必须是非负整数（0 表示关闭归档）。
+#[test]
+fn invalid_event_watermark_is_rejected() {
+    let out = cli()
+        .args(["run", "investigation", "o", "--event-watermark", "-1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--event-watermark"), "实际:\n{stderr}");
+}
+
 /// 多余位置参数必须报错。
 #[test]
 fn unexpected_positionals_are_rejected() {

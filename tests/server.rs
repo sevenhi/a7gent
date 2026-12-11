@@ -938,3 +938,296 @@ fn m11_device_endpoints_return_devices_and_run_binding() {
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+// ---------------------------------------------------------------------------
+// M15' 切片 2：SSE 断线重连（Last-Event-ID）、事件分页、保留水位。
+// ---------------------------------------------------------------------------
+
+/// 发送一个带自定义请求头的 GET，返回原始响应状态行与 SSE 数据行。
+fn sse_get(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    read_timeout: Duration,
+) -> (String, Vec<String>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.set_read_timeout(Some(read_timeout)).unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status).unwrap();
+    let mut data_lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Some(rest) = line.strip_prefix("data: ") {
+                    data_lines.push(rest.trim().to_string());
+                }
+                if line.starts_with("event: end") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (status, data_lines)
+}
+
+/// 重连只收增量：Last-Event-ID 头优先于 ?after=，不重复回放全量历史。
+#[test]
+fn m15_sse_last_event_id_wins_over_after_and_replays_only_increment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let run = seed_run(&db);
+    let last = {
+        let store = Store::open(&db).unwrap();
+        store.last_event_sequence(run).unwrap()
+    };
+    assert!(last > 1);
+    let (port, shutdown) = start_server(&db);
+
+    // 头带 last-1、查询串故意带 after=0：以头为准，只收到最后一条。
+    let (status, data) = sse_get(
+        port,
+        &format!("/runs/{run}/events?after=0"),
+        &[("Last-Event-ID", &(last - 1).to_string())],
+        Duration::from_secs(2),
+    );
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(data.len(), 1, "只应收到增量一条，实际 {data:?}");
+    let event: serde_json::Value = serde_json::from_str(&data[0]).unwrap();
+    assert_eq!(event["sequence"], last);
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// live：无 Last-Event-ID 也无 after 时从尾部起播，不回放历史。
+#[test]
+fn m15_sse_without_cursor_starts_from_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let run = seed_run(&db);
+    let (port, shutdown) = start_server(&db);
+
+    let (status, data) = sse_get(
+        port,
+        &format!("/runs/{run}/events"),
+        &[],
+        Duration::from_secs(2),
+    );
+    assert!(status.contains("200"), "{status}");
+    assert!(data.is_empty(), "live 起播不应回放历史，实际 {data:?}");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 分页端点：游标衔接不重不漏，next_after 推进到底。
+#[test]
+fn m15_events_page_cursor_walks_the_whole_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let run = seed_run(&db);
+    let expected: Vec<u64> = {
+        let store = Store::open(&db).unwrap();
+        store
+            .events(run)
+            .unwrap()
+            .iter()
+            .map(|e| e.sequence)
+            .collect()
+    };
+    assert!(expected.len() > 3);
+    let (port, shutdown) = start_server(&db);
+
+    let mut after = 0u64;
+    let mut seen = Vec::new();
+    loop {
+        let (code, body) = http_get(
+            port,
+            &format!("/runs/{run}/events/page?after={after}&limit=2"),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let events = v["events"].as_array().expect("events 数组");
+        if events.is_empty() {
+            assert_eq!(v["next_after"].as_u64().unwrap(), after, "空页游标不动");
+            break;
+        }
+        for event in events {
+            seen.push(event["sequence"].as_u64().unwrap());
+        }
+        let next = v["next_after"].as_u64().unwrap();
+        assert!(next >= after, "游标不能倒退");
+        if next == after {
+            break;
+        }
+        after = next;
+    }
+    assert_eq!(seen, expected, "分页遍历应恰好覆盖全部事件");
+    assert!(expected.len() > 3);
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 建一个带 workspace 的 Run，并注入超过保留水位的事件；返回 (run, workspace)。
+fn seed_run_with_archived_events(
+    db: &std::path::Path,
+    event_count: usize,
+) -> (RunId, tempfile::TempDir) {
+    let workspace = tempfile::tempdir().unwrap();
+    let plan = workflow::investigation("归档事件");
+    let run = RunId::new();
+    let mut store = Store::open_with_event_watermark(db, 2).unwrap();
+    store
+        .create_run_with_config(
+            run,
+            &plan,
+            RunState::Draft,
+            Some(workspace.path()),
+            None,
+            None,
+        )
+        .unwrap();
+    for i in 0..event_count {
+        store
+            .append_event(
+                run,
+                None,
+                "test",
+                "tick",
+                serde_json::json!({ "i": i }),
+                i as i64,
+            )
+            .unwrap();
+    }
+    (run, workspace)
+}
+
+/// 水位外请求：分页与 SSE 都返回 410 + 归档文件引用；水位内照常返回。
+#[test]
+fn m15_requests_below_watermark_get_410_with_archive_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let (run, workspace) = seed_run_with_archived_events(&db, 5);
+    let (port, shutdown) = start_server(&db);
+
+    let (code, body) = http_get(port, &format!("/runs/{run}/events/page?after=1&limit=10"));
+    assert_eq!(code, 410, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["watermark"], 4);
+    let archive = v["archive"].as_str().expect("应给出归档文件路径");
+    assert!(
+        archive.ends_with(&format!(".a7gent/events-archive/{run}.jsonl")),
+        "{archive}"
+    );
+    assert!(
+        std::path::Path::new(archive).exists(),
+        "410 引用的归档文件必须真实存在: {archive}"
+    );
+    assert!(archive.starts_with(workspace.path().to_str().unwrap()));
+
+    // 水位内游标不受影响：3 之后的事件仍可取到 4/5。
+    let (code, body) = http_get(port, &format!("/runs/{run}/events/page?after=3&limit=10"));
+    assert_eq!(code, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let seqs: Vec<u64> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["sequence"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![4, 5]);
+
+    // SSE 同样 410（带 Last-Event-ID 的自动重连场景）。
+    let (status, _) = sse_get(
+        port,
+        &format!("/runs/{run}/events"),
+        &[("Last-Event-ID", "1")],
+        Duration::from_secs(2),
+    );
+    assert!(status.contains("410"), "{status}");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 慢订阅者：一个不读的 SSE 客户端灌满发送缓冲，不得拖住
+/// 同进程的第二订阅者（响应头）与写端点（HTTP 写请求）。
+#[test]
+fn m15_slow_subscriber_does_not_block_other_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let plan = workflow::investigation("慢订阅者");
+    let run = RunId::new();
+    {
+        let mut store = Store::open(&db).unwrap();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        // 约 12MB 事件，足以灌满回环套接字的发送缓冲。
+        let blob = "x".repeat(40 * 1024);
+        for i in 0..300 {
+            store
+                .append_event(
+                    run,
+                    None,
+                    "test",
+                    "bulk",
+                    serde_json::json!({ "blob": blob, "i": i }),
+                    i,
+                )
+                .unwrap();
+        }
+    }
+    let (port, shutdown) = start_server(&db);
+
+    // 不读响应的慢订阅者。
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    slow.write_all(
+        format!("GET /runs/{run}/events?after=0 HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+
+    // 第二订阅者：响应头必须立即到达。
+    let started = std::time::Instant::now();
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(
+                format!("GET /runs/{run}/events?after=999999 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut status = String::new();
+        reader.read_line(&mut status).unwrap();
+        assert!(status.contains("200"), "第二订阅者被拖住: {status}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "第二订阅者响应头迟到: {:?}",
+        started.elapsed()
+    );
+
+    // 写端点：同样不能被慢订阅者拖住。
+    let started = std::time::Instant::now();
+    let (code, _) = http_post(port, &format!("/runs/{run}/accept"), "{}");
+    assert!(code != 0, "写端点应返回状态码");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "写端点被慢订阅者拖住: {:?}",
+        started.elapsed()
+    );
+
+    drop(slow);
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}

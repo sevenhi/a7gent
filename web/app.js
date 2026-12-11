@@ -232,7 +232,29 @@ function connect() {
     await refresh();
   });
 
-  src.onerror = () => {
+  src.onerror = async () => {
+    // 游标低于保留水位时服务端返回 410（历史已归档）；EventSource 看不到
+    // 状态码，用分页端点探测一次，命中就提示归档并停止重连。
+    try {
+      const res = await fetch(
+        `/runs/${state.runId}/events/page?after=${state.lastSeq}&limit=1`
+      );
+      if (res.status === 410) {
+        const body = await res.json().catch(() => ({}));
+        const li = document.createElement("li");
+        li.className = "muted";
+        li.textContent =
+          "较早的事件已超出保留水位并归档" +
+          (body.archive ? `：${body.archive}` : "") +
+          "，需要时请人工取阅。";
+        $("events").prepend(li);
+        src.close();
+        state.source = null;
+        return;
+      }
+    } catch {
+      // 网络仍不可用：交给 EventSource 自动重连。
+    }
     // EventSource 会自动重连；这里只提示。
     console.warn("事件流中断，正在重连…");
   };

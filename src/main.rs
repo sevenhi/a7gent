@@ -196,6 +196,7 @@ fn help_text() -> String {
             "  --claude --cwd <path>  用真实 Claude Code 执行\n",
             "  --parallel <n>         并行执行（默认 1，即串行）\n",
             "  --task-timeout <秒>    每个任务的整体执行时限（默认 1800）\n",
+            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档）\n",
             "  --db <path>            持久化到该数据库（默认内存，resume 必须 --db）\n",
             "\n",
             "resume 选项:\n",
@@ -203,6 +204,7 @@ fn help_text() -> String {
             "  --approve / --accept   同 run\n",
             "  --real / --claude      显式指定 provider（须与 Run 配置一致）\n",
             "  --parallel <n>         并行执行\n",
+            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档）\n",
             "  --db <path>            必须提供\n",
             "\n",
             "serve --worker 选项:\n",
@@ -210,6 +212,7 @@ fn help_text() -> String {
             "  --name <label>         worker 名称\n",
             "  --approve / --accept   同 run\n",
             "  --parallel <n>         并行执行\n",
+            "  --event-watermark <n>  单 Run 事件保留条数（默认 5000，0 = 不归档）\n",
             "  --db <path>            必须提供\n",
             "\n",
             "未知参数会直接报错。可用模板: investigation | bug-fix | feature\n"
@@ -320,6 +323,7 @@ struct RunOptions {
     claude: bool,
     parallel: usize,
     task_timeout: Option<u64>,
+    event_watermark: Option<usize>,
     cwd: Option<PathBuf>,
     db: Option<PathBuf>,
 }
@@ -349,6 +353,16 @@ fn positive_u64(args: &[String], name: &str) -> Result<Option<u64>, String> {
     Ok(Some(parsed))
 }
 
+/// `--event-watermark <n>`：单 Run 事件保留条数；0 关闭归档（M15' D2）。
+fn parse_event_watermark(args: &[String]) -> Result<Option<usize>, String> {
+    value(args, "--event-watermark")
+        .map(|raw| {
+            raw.parse::<usize>()
+                .map_err(|_| format!("--event-watermark 的值“{raw}”不合法；应为非负整数"))
+        })
+        .transpose()
+}
+
 fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
     let mut options = RunOptions {
         yes: has(args, "--yes"),
@@ -360,6 +374,7 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
             .map(|n| n as usize)
             .unwrap_or(1),
         task_timeout: positive_u64(args, "--task-timeout")?,
+        event_watermark: parse_event_watermark(args)?,
         plan_file: value(args, "--plan").map(PathBuf::from),
         cwd: value(args, "--cwd").map(PathBuf::from),
         db: value(args, "--db").map(PathBuf::from),
@@ -372,7 +387,8 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
         if args[index].starts_with("--") {
             // 白名单之外的 flag 已由 validate_flags 拦截；这里只负责跳过值。
             index += match args[index].as_str() {
-                "--plan" | "--cwd" | "--db" | "--parallel" | "--task-timeout" => 2,
+                "--plan" | "--cwd" | "--db" | "--parallel" | "--task-timeout"
+                | "--event-watermark" => 2,
                 "--yes" | "--approve" | "--accept" | "--real" | "--claude" => 1,
                 other => return Err(format!("未知参数: {other}")),
             };
@@ -425,9 +441,13 @@ fn print_risky_plan(text: &str) {
     print!("{annotated}");
 }
 
-fn open_run_store(path: Option<&Path>) -> Result<Store, String> {
+fn open_run_store(path: Option<&Path>, event_watermark: Option<usize>) -> Result<Store, String> {
     match path {
-        Some(path) => Store::open(path).map_err(|e| format!("打开存储失败: {e}")),
+        Some(path) => match event_watermark {
+            Some(watermark) => Store::open_with_event_watermark(path, watermark)
+                .map_err(|e| format!("打开存储失败: {e}")),
+            None => Store::open(path).map_err(|e| format!("打开存储失败: {e}")),
+        },
         None => Store::open_in_memory().map_err(|e| format!("打开内存存储失败: {e}")),
     }
 }
@@ -716,7 +736,7 @@ fn execute_plan(
 }
 
 /// `resume` 的合法参数；`--plan` 单列（识别但拒绝，错误信息更具体）。
-const RESUME_VALUE_FLAGS: &[&str] = &["--db", "--parallel", "--plan"];
+const RESUME_VALUE_FLAGS: &[&str] = &["--db", "--parallel", "--plan", "--event-watermark"];
 const RESUME_BOOL_FLAGS: &[&str] = &["--yes", "--approve", "--accept", "--real", "--claude"];
 
 fn resume_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
@@ -740,6 +760,7 @@ fn resume_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
             .parse::<usize>()
             .map_err(|_| format!("--parallel 的值“{raw}”不合法"))?;
     }
+    let event_watermark = parse_event_watermark(args)?;
     let real = has(args, "--real");
     let claude = has(args, "--claude");
     let requested_provider = if claude {
@@ -750,7 +771,7 @@ fn resume_run(run_id_str: &str, args: &[String]) -> Result<(), String> {
         None
     };
 
-    let store = Store::open(&db).map_err(|e| format!("打开存储失败: {e}"))?;
+    let store = open_run_store(Some(&db), event_watermark)?;
     let mut supervisor = RunSupervisor::new(store, run_id, format!("cli-{}", std::process::id()));
     let config = supervisor
         .load_config()
@@ -847,7 +868,7 @@ fn serve(args: &[String]) -> ExitCode {
     let worker = has(args, "--worker");
     let (value_flags, bool_flags): (&[&str], &[&str]) = if worker {
         (
-            &["--db", "--run", "--name", "--parallel"],
+            &["--db", "--run", "--name", "--parallel", "--event-watermark"],
             &["--worker", "--approve", "--accept"],
         )
     } else {
@@ -909,9 +930,15 @@ fn serve_worker(args: &[String]) -> Result<(), String> {
         .transpose()?
         .unwrap_or(1);
 
+    let event_watermark = parse_event_watermark(args)?;
+
     let identity = a7gent::fleet::load_or_create_device_identity(&name)
         .map_err(|e| format!("读取/创建设备身份失败: {e}"))?;
-    let mut store = Store::open(&db).map_err(|e| format!("打开存储失败: {e}"))?;
+    let mut store = match event_watermark {
+        Some(watermark) => Store::open_with_event_watermark(&db, watermark)
+            .map_err(|e| format!("打开存储失败: {e}"))?,
+        None => Store::open(&db).map_err(|e| format!("打开存储失败: {e}"))?,
+    };
     let device = a7gent::fleet::register_device_by_id(&mut store, &identity)
         .map_err(|e| format!("注册设备失败: {e}"))?;
     a7gent::fleet::bind_run_to_device(&mut store, run_id, &device.id)
@@ -960,7 +987,14 @@ fn serve_worker(args: &[String]) -> Result<(), String> {
 }
 
 /// `run` 的合法参数（与 usage 文本保持一致）。
-const RUN_VALUE_FLAGS: &[&str] = &["--plan", "--cwd", "--db", "--parallel", "--task-timeout"];
+const RUN_VALUE_FLAGS: &[&str] = &[
+    "--plan",
+    "--cwd",
+    "--db",
+    "--parallel",
+    "--task-timeout",
+    "--event-watermark",
+];
 const RUN_BOOL_FLAGS: &[&str] = &["--yes", "--approve", "--accept", "--real", "--claude"];
 
 fn run_command(args: &[String]) -> Result<(), String> {
@@ -1038,7 +1072,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         (plan, checks)
     };
 
-    let store = open_run_store(options.db.as_deref())?;
+    let store = open_run_store(options.db.as_deref(), options.event_watermark)?;
     if let Some(path) = &options.db {
         println!("持久化: {}", path.display());
     }

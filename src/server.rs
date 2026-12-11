@@ -123,6 +123,8 @@ struct Request {
     content_type: Option<String>,
     origin: Option<String>,
     host: Option<String>,
+    /// `Last-Event-ID` 请求头（SSE 断线重连时浏览器自动带上）。
+    last_event_id: Option<String>,
 }
 
 /// 请求体上限：控制命令与 mailbox 消息远小于此值。
@@ -241,13 +243,31 @@ fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
             let id = p.trim_start_matches("/runs/").trim_end_matches("/snapshot");
             snapshot(&mut stream, &ctx.db_path, id)
         }
-        ("GET", p) if p.starts_with("/runs/") && p.ends_with("/events") => {
-            let id = p.trim_start_matches("/runs/").trim_end_matches("/events");
+        ("GET", p) if p.starts_with("/runs/") && p.ends_with("/events/page") => {
+            let id = p
+                .trim_start_matches("/runs/")
+                .trim_end_matches("/events/page");
             let after = request
                 .param("after")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            stream_events(&mut stream, &ctx.db_path, id, after)
+            let limit = request
+                .param("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(200);
+            events_page(&mut stream, &ctx.db_path, id, after, limit)
+        }
+        ("GET", p) if p.starts_with("/runs/") && p.ends_with("/events") => {
+            let id = p.trim_start_matches("/runs/").trim_end_matches("/events");
+            // Last-Event-ID 头优先于 ?after=（M15' D2）：浏览器自动重连会带头，
+            // 而 URL 仍带着首次连接时的旧 after，以头为准才不会重复回放。
+            // 两者都没有 → live，从当前尾部起播，不回放历史。
+            let from_header = request
+                .last_event_id
+                .as_deref()
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let from_query = request.param("after").and_then(|v| v.parse::<u64>().ok());
+            stream_events(&mut stream, &ctx.db_path, id, from_header.or(from_query))
         }
         (_, p) if p.starts_with("/runs/") => {
             respond(&mut stream, 405, "text/plain", "method not allowed")
@@ -276,6 +296,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     let mut content_type: Option<String> = None;
     let mut origin: Option<String> = None;
     let mut host: Option<String> = None;
+    let mut last_event_id: Option<String> = None;
     let mut header_bytes = 0usize;
     loop {
         let mut line = String::new();
@@ -298,6 +319,8 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
             origin = Some(v.trim().to_string());
         } else if let Some(v) = lower.strip_prefix("host:") {
             host = Some(v.trim().to_string());
+        } else if let Some(v) = lower.strip_prefix("last-event-id:") {
+            last_event_id = Some(v.trim().to_string());
         }
     }
 
@@ -328,6 +351,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
         content_type,
         origin,
         host,
+        last_event_id,
     }))
 }
 
@@ -816,15 +840,112 @@ fn snapshot(stream: &mut TcpStream, db: &PathBuf, raw_id: &str) -> std::io::Resu
     )
 }
 
-fn stream_events(
+/// 事件分页（M15' D2）：`GET /runs/{id}/events/page?after=&limit=`。
+/// 返回 `{"events": [...], "next_after": N}`；游标推进到 `next_after` 即可续页。
+/// 低于保留水位时返回 410 + 归档文件引用（与 SSE 同口径）。
+fn events_page(
     stream: &mut TcpStream,
     db: &PathBuf,
     raw_id: &str,
-    mut after: u64,
+    after: u64,
+    limit: usize,
 ) -> std::io::Result<()> {
     let run_id: RunId = match raw_id.parse() {
         Ok(id) => id,
         Err(_) => return respond(stream, 400, "text/plain", "invalid run id"),
+    };
+    let store = match open(db) {
+        Ok(s) => s,
+        Err(e) => return respond(stream, 500, "text/plain", &e.to_string()),
+    };
+    if below_watermark(stream, &store, run_id, after)? {
+        return Ok(());
+    }
+    let events = match store.events_page(run_id, after, limit) {
+        Ok(events) => events,
+        Err(e) => return respond(stream, 500, "text/plain", &e.to_string()),
+    };
+    let next_after = events.last().map(|e| e.sequence).unwrap_or(after);
+    let events: Vec<serde_json::Value> = events.iter().map(event_json).collect();
+    respond_json(
+        stream,
+        serde_json::json!({ "events": events, "next_after": next_after }),
+    )
+}
+
+/// 请求游标低于保留水位（所需历史已归档）时写好 410 响应并返回 true。
+/// 返回 false 表示游标仍在保留范围内。
+fn below_watermark(
+    stream: &mut TcpStream,
+    store: &Store,
+    run_id: RunId,
+    after: u64,
+) -> std::io::Result<bool> {
+    let floor = store.event_floor(run_id).unwrap_or(0);
+    // floor = 1 表示一条都没删过；after + 1 < floor 才说明 after 与 floor 之间有空档。
+    if floor > 1 && after + 1 < floor {
+        let archive = store
+            .event_archive_path(run_id)
+            .ok()
+            .flatten()
+            .map(|p| p.display().to_string());
+        respond_json_status(
+            stream,
+            410,
+            serde_json::json!({
+                "ok": false,
+                "error": "请求的历史事件已超出保留水位并归档",
+                "watermark": floor,
+                "archive": archive,
+            }),
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// SSE 与分页共用的单条事件 JSON（detail 过大时瘦身）。
+fn event_json(event: &crate::store::EventEnvelope) -> serde_json::Value {
+    // detail 过大时瘦身：完整内容可按 sequence 单取，避免单条 SSE 几十 KB。
+    let mut payload = event.payload.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(detail) = obj.get("detail").cloned() {
+            obj.insert("detail".into(), slim(&detail));
+        }
+    }
+    serde_json::json!({
+        "sequence": event.sequence,
+        "kind": event.kind,
+        "task_id": event.task_id.map(|t| t.to_string()),
+        "actor": event.actor,
+        "payload": payload,
+        "ts_millis": event.ts_millis,
+    })
+}
+
+fn stream_events(
+    stream: &mut TcpStream,
+    db: &PathBuf,
+    raw_id: &str,
+    after: Option<u64>,
+) -> std::io::Result<()> {
+    let run_id: RunId = match raw_id.parse() {
+        Ok(id) => id,
+        Err(_) => return respond(stream, 400, "text/plain", "invalid run id"),
+    };
+    let store = match open(db) {
+        Ok(s) => s,
+        Err(e) => return respond(stream, 500, "text/plain", &e.to_string()),
+    };
+    let mut after = match after {
+        Some(after) => {
+            if below_watermark(stream, &store, run_id, after)? {
+                return Ok(());
+            }
+            after
+        }
+        // live：无 Last-Event-ID 也无 after，从当前尾部起播，不回放历史。
+        None => store.last_event_sequence(run_id).unwrap_or(0),
     };
 
     stream.write_all(
@@ -849,21 +970,7 @@ fn stream_events(
             .cloned()
             .collect();
         for event in pending {
-            // detail 过大时瘦身：完整内容可按 sequence 单取，避免单条 SSE 几十 KB。
-            let mut payload = event.payload.clone();
-            if let Some(obj) = payload.as_object_mut() {
-                if let Some(detail) = obj.get("detail").cloned() {
-                    obj.insert("detail".into(), slim(&detail));
-                }
-            }
-            let payload = serde_json::json!({
-                "sequence": event.sequence,
-                "kind": event.kind,
-                "task_id": event.task_id.map(|t| t.to_string()),
-                "actor": event.actor,
-                "payload": payload,
-                "ts_millis": event.ts_millis,
-            });
+            let payload = event_json(&event);
             write!(stream, "id: {}\ndata: {}\n\n", event.sequence, payload)?;
             after = event.sequence;
             wrote = true;
@@ -938,6 +1045,7 @@ fn respond(
         403 => "Forbidden",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        410 => "Gone",
         _ => "Internal Server Error",
     };
     write!(
