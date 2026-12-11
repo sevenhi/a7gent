@@ -1,0 +1,76 @@
+# a7gent 总览
+
+本文是 0.5.0 的产品能力总纲：能力状态矩阵（三档）、文档索引与发布流程。
+详细历史见 [CHANGELOG.md](../CHANGELOG.md)，使用方式见 [README](../README.md)。
+
+## 能力状态矩阵
+
+三档口径：
+
+- **结构（代码在位）** —— 实现已进主干，有单元/集成测试覆盖。
+- **API（接口可用）** —— CLI 或 HTTP 接口已对外可用，行为在集成测试中锁定。
+- **真实验收（运行证据）** —— 有真实运行证据（真实进程 / 真实浏览器 / 真实模型）。
+  标注「演示执行器」表示链路已用脚本化证据跑通，但未用真实模型验收。
+
+| 能力 | 结构 | API | 真实验收与证据指针 |
+| --- | --- | --- | --- |
+| Workflow 模板与任务图 | ✓ `src/workflow.rs`（investigation / bug-fix / feature） | ✓ `run <template>` | 演示执行器：acceptance 44 项；`release.sh` 解包自测跑通至「已验收」。真实模型：E5 阻塞（环境），见下 |
+| 门禁求值（产物 / diff / 复现 / 人工） | ✓ `src/plan.rs`、`src/engine.rs` | ✓ 状态机内置 | acceptance：`ac4_missing_artifact_blocks_success`、`ac5_reproduction_gate_rejects_unreproducible_fix`、`downstream_receives_upstream_artifacts` |
+| 单一执行循环 + 真实并行 | ✓ 串行/并行共用波次驱动循环 | ✓ `--parallel <n>` | `src/engine/tests/differential.rs` 串行/并行差分测试；`parallel_diff_gate_works_without_initial_commit` |
+| 状态持久化与恢复 | ✓ `src/store.rs` + `src/migrations.rs`（SCHEMA_VERSION 10） | ✓ `run --db` / `resume` / `show` | `dual_process_resume_dispatches_only_once`、`b3_pause_then_resume_completes`、`cli_resume_continues_after_stopping_at_human_gate` |
+| 执行所有权（租约 / generation / 文件锁） | ✓ lease、WorkspaceLock、RunSupervisor | ✓ `resume` / `serve --worker` | 双进程 resume 只派发一次；`worker_resumes_existing_run_without_creating_a_new_one` |
+| Agent 运行时（Codex / Claude Code） | ✓ parser + 录制 fixture | ✓ `--real` / `--claude` | adapter_contract 15 项（含 fixture 回放）；CLI 缺失探测见 `real_without_provider_cli_errors_instead_of_demo_fallback`。真实模型：E5 阻塞（环境） |
+| 事件流 SSE | ✓ `src/server.rs` `stream_events` | ✓ `GET /runs/{id}/events` | `m15_sse_last_event_id_wins_over_after_and_replays_only_increment`、`m15_sse_without_cursor_starts_from_tail`、`m15_slow_subscriber_does_not_block_other_connections`（真实 TCP） |
+| 事件分页与保留水位 | ✓ `Store::events_page` / `enforce_event_watermark` 同事务归档 | ✓ `GET /runs/{id}/events/page`、`--event-watermark` | `m15_events_page_cursor_walks_the_whole_log`、`m15_requests_below_watermark_get_410_with_archive_reference`；store 归档/翻页 3 项测试 |
+| Web UI | ✓ `web/`（零依赖） | ✓ `GET /` | HTTP 集成：`bug_fix_through_http_middle_gate_completes`、`feature_through_http_middle_gate_completes`。真实浏览器：`tests/browser/`（0.5.0 进仓，执行结果见下） |
+| 产物存储与读取 | ✓ 内容寻址、原子写、读一次校验 | ✓ `GET /runs/{id}/artifacts/{artifact_id}` | M14' 集成测试 + `server_security` GET Host/Origin 校验 |
+| `checks.cfg` 项目检查 | ✓ 批准时冻结 hash + 快照 | ✓ `feature` 模板 | `non_rust_feature_runs_checks_config_commands`、`approve_plan_freezes_checks_config_into_runtime_snapshot`、`approve_plan_rejects_dangerous_checks_config_command` |
+| 三态控制（accepted / applied / rejected） | ✓ 控制面 + 存储 | ✓ `POST /runs/{id}/{action}` | `m3_control_rejects_invalid_state_with_409`、`worker_continues_after_http_approve_and_accept` |
+| 常驻 worker | ✓ `serve --worker` 稳定 device id + 文件锁 | ✓ `--worker --run <id>` | `worker_stays_alive_and_applies_idle_pause`、`device_id_is_stable_across_independent_worker_processes` |
+| CLI 基本功 | ✓ 白名单参数解析、provider 探测 | ✓ `--version` / `--help` / 未知参数报错 | `tests/cli_basics.rs` 9 项；`--version` 与 `/health` 同源 |
+| 打包与分发 | ✓ `scripts/release.sh` | ✓ tar.gz + SHA256SUMS | 实跑通过：干净目录解包自测三步（`--version` / demo run / serve `/health`） |
+| 浏览器验收（含 R5 跨站） | ✓ `tests/browser/`（playwright + 系统 Chrome） | —（非产品接口） | 0.5.0 执行结果：待切片 6/7 回填 |
+| 设备 Fleet（注册 / 绑定） | ✓ 数据模型 + `fleet.rs` | 部分：`GET /devices`、`GET /runs/{id}/device` 只读 | 未接入调度（v0.6） |
+| Planner v1 | — | — | v0.6 |
+| 命令白名单与签名验证 | — | — | v0.6（当前是最小字面黑名单） |
+
+### E5 真实模型纵向
+
+M14' 起 E5（三模板真实模型纵向）阻塞于环境：provider CLI 已安装，但
+`api.openai.com` / `api.anthropic.com` 不可达。恢复步骤见
+[`docs/e5-scripts/README.md`](e5-scripts/README.md)；恢复后结果归档到 `docs/e5-results/`。
+在 E5 闭环前，0.5.0 属于**条件收口（带欠账）**，打 tag 须显式确认（M15' D8）。
+
+## 文档索引
+
+| 文档 | 状态 | 内容 |
+| --- | --- | --- |
+| [README.md](../README.md) | 维护中 | 安装、快速开始、接口与安全模型摘要 |
+| [CHANGELOG.md](../CHANGELOG.md) | 维护中 | 版本变更（Keep a Changelog） |
+| [docs/OVERVIEW.md](OVERVIEW.md) | 维护中 | 本文：能力矩阵、文档索引、发布流程 |
+| [docs/M15-EXECUTION-PLAN-2026-12-11.html](M15-EXECUTION-PLAN-2026-12-11.html) | 开发阶段 | M15' 开箱与发布准备（D1–D9、逐切片与验收映射） |
+| [docs/M14-EXECUTION-PLAN-2026-12-10.html](M14-EXECUTION-PLAN-2026-12-10.html) | 开发阶段 | M14' 常驻 owner + 可信交付 + UI 闭环 |
+| [docs/M13-EXECUTION-PLAN-2026-12-09.html](M13-EXECUTION-PLAN-2026-12-09.html) | 开发阶段 | M13' 执行所有权最小版 + CLI 续跑 |
+| [docs/M12-EXECUTION-PLAN-2026-12-07.html](M12-EXECUTION-PLAN-2026-12-07.html) | 开发阶段 | M12' 单一执行循环收敛 |
+| [docs/a7gent-plan-2026-12-07.html](a7gent-plan-2026-12-07.html) | 开发阶段 | 代码深度评审与后续路线 |
+| [docs/PLAN-v1.html](PLAN-v1.html) / [评测记录](PLAN-v1-REVIEW.html) | 开发阶段 | 架构总纲草案与评审 |
+| [docs/ANALYSIS-loopforge-codexhost.html](ANALYSIS-loopforge-codexhost.html) | 开发阶段 | 外部项目分析与取舍依据 |
+| [docs/e5-scripts/README.md](e5-scripts/README.md) | 开发阶段 | E5 恢复执行步骤（当前：阻塞（环境）） |
+
+文档约定：新文档一律用 Markdown（GitHub 可直接阅读）；`docs/` 下存量 HTML 开发文档维持原样。
+「开发阶段」文档（里程碑执行方案、评审记录、架构草案、E5 脚本）在正式发布时移到
+`docs/archive/`；仓库根只保留 README、CHANGELOG 与 `docs/OVERVIEW.md`。
+
+## 发布流程
+
+1. **门禁**：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全绿。
+2. **打包**：`./scripts/release.sh` —— 校验工作区干净 → release 构建 → 组装
+   `dist/a7gent-<version>-<target>/`（二进制 + README + LICENSE + CHANGELOG + `examples/`）→
+   tar.gz + SHA256SUMS（附构建机 libc / 工具链与产物 ldd 清单）→ 干净目录解包自测
+   （`--version` / demo run / serve `/health`）。
+3. **兼容性**：产物依赖构建机 glibc（构建基线 glibc 2.36 / Debian 12）。目标机更旧时按
+   `scripts/release.sh` 头部注释切换 musl 静态目标重出；真实兼容性以目标机实测为准。
+4. **发布**：合并 `main`（ff-only）→ annotated tag `v0.5.0` → GitHub Release 附 tar.gz 与
+   SHA256SUMS。E5 未闭环时，打 tag 须显式确认「带 E5 欠账发布」。
+5. **文档**：CHANGELOG 按版本记录；能力矩阵与 README 数字以实测回填；开发阶段文档移入
+   `docs/archive/`。
