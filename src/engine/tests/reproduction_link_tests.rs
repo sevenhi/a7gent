@@ -627,6 +627,9 @@ fn spec_or_tree_change_invalidates_frozen_approval() {
     let commit = |ws: &std::path::Path, file: &str| {
         std::fs::write(ws.join(file), file).unwrap();
         let add = std::process::Command::new("git")
+            // 隔离全局 excludesfile：否则用户级 gitignore（如 **/*.txt）会让 add 暂存不到任何文件
+            .arg("-c")
+            .arg("core.excludesfile=")
             .args(["add", "."])
             .current_dir(ws)
             .status()
