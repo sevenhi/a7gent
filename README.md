@@ -329,32 +329,16 @@ npm test        # 使用系统 Chrome（playwright channel: "chrome"），不下
 
 ### 文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | 能力状态矩阵（结构 / API / 真实验收三档）、文档索引与发布流程 |
-| [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录（Keep a Changelog） |
-| [`docs/archive/M15-EXECUTION-PLAN-2026-12-11.html`](docs/archive/M15-EXECUTION-PLAN-2026-12-11.html) | M15' 开箱与发布准备：设计决策 D1–D9、逐切片流程与验收映射 |
-| [`docs/archive/M14-EXECUTION-PLAN-2026-12-10.html`](docs/archive/M14-EXECUTION-PLAN-2026-12-10.html) | M14' 常驻 owner + 可信交付 + UI 闭环：设计决策 D1–D12、逐切片流程与验收映射 |
-| [`docs/archive/M13-EXECUTION-PLAN-2026-12-09.html`](docs/archive/M13-EXECUTION-PLAN-2026-12-09.html) | M13' 执行所有权最小版 + CLI 续跑：设计决策 D1–D10、逐切片流程与验收映射 |
-| [`docs/archive/M12-EXECUTION-PLAN-2026-12-07.html`](docs/archive/M12-EXECUTION-PLAN-2026-12-07.html) | M12' 单一执行循环收敛的执行流程：切片顺序、语义对照表、差分测试方案 |
-| [`docs/archive/a7gent-plan-2026-12-07.html`](docs/archive/a7gent-plan-2026-12-07.html) | 当前代码深度评审与后续路线：缺陷清单、补丁批、里程碑 |
-| [`docs/archive/PLAN-v1.html`](docs/archive/PLAN-v1.html) | 架构总纲（v1 草案） |
-| [`docs/archive/PLAN-v1-REVIEW.html`](docs/archive/PLAN-v1-REVIEW.html) | 总纲的评审记录 |
-| [`docs/archive/ANALYSIS-loopforge-codexhost.html`](docs/archive/ANALYSIS-loopforge-codexhost.html) | 外部项目分析与取舍依据 |
+- [`docs/OVERVIEW.md`](docs/OVERVIEW.md) —— 能力状态矩阵、文档索引与发布流程
+- [`CHANGELOG.md`](CHANGELOG.md) —— 版本变更记录
 
-文档约定：新文档一律用 Markdown（GitHub 可直接阅读）；`docs/` 下存量 HTML 开发文档维持原样。
-0.5.0 发布时已把开发阶段文档（里程碑执行方案、评审记录、架构草案、E5 脚本与证据）
-移入 `docs/archive/`；仓库根只保留 README、CHANGELOG 与 `docs/OVERVIEW.md`。
+历史开发阶段文档已归档至 `docs/archive/`，不再在 README 中逐一列出。
 
 ### Roadmap
 
-S0 止血补丁、S0.5 收尾、M12' 单一执行循环收敛、M13' 执行所有权 + CLI 续跑、
-M14' 常驻 owner + 可信交付 + UI 闭环、M15' 开箱与发布准备（0.5.0）已完成。
-
-下一步 **v0.6**：Planner v1、结构化 AgentReview、执行所有权 full（独立心跳与统一时钟源），
-以及命令白名单与签名验证。路线图中的 v0.6 / v0.7 是**里程碑代号**（内容集），
-与产品 semver 不一一对应（v0.6 交付时预计版本号 0.6.0）。
-能力现状见 [`docs/OVERVIEW.md`](docs/OVERVIEW.md)。
+当前版本 **v0.5.0**（「可信执行」）。下一步 **v0.6** 计划：Planner v1、
+结构化 AgentReview、执行所有权 full（独立心跳与统一时钟源），
+以及命令白名单与签名验证。能力现状见 [`docs/OVERVIEW.md`](docs/OVERVIEW.md)。
 
 ## 许可证
 
