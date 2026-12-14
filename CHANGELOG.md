@@ -48,7 +48,11 @@ M15' 收口「v0.5 可信执行」主题，对应产品版本 0.5.0。
   被自己触发的返工 fence 出局（bug-fix 复验失败触发返工时必然中断）。
   现在引擎在返工后刷新缓存代，续租（`lease::renew_owned`）在**缓存租约尚未过期**
   且仍是同一 owner 时采用当前代重试；缓存已过期时即便同名 owner（重启的 worker）
-  也不采纳，保持 R4 的接管 fencing。
+  也不采纳，保持 R4 的接管 fencing。终审复审补齐两处残余：引擎 drive 期间续租过的
+  租约同步回 supervisor（`sync_lease`，否则 drive 超过一个 TTL 后 supervisor 的
+  陈旧缓存仍会被自己 fence 出局）；`renew_owned` 采纳与返工后的缓存刷新都同时
+  要求**库中租约未过期**（过期的租约任何人都能获取，采纳它等于把执行权交回
+  不确定的持有者）。
 
 ### Changed
 

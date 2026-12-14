@@ -138,7 +138,10 @@ impl RunSupervisor {
     }
 
     pub fn acquire(&mut self, ttl_millis: i64) -> Result<Lease, SupervisorError> {
-        let now = crate::engine::now_millis();
+        self.acquire_at(crate::engine::now_millis(), ttl_millis)
+    }
+
+    fn acquire_at(&mut self, now: i64, ttl_millis: i64) -> Result<Lease, SupervisorError> {
         let lease =
             crate::lease::acquire(&mut self.store, self.run_id, &self.owner, now, ttl_millis)?;
         self.lease = Some(lease.clone());
@@ -150,14 +153,29 @@ impl RunSupervisor {
     /// 用 `renew_owned`：返工重置会原地把 Run 的 generation +1 做结果栅栏，
     /// 自己触发的返工不能把自己 fence 出局；他人接管仍按 Held 拒绝。
     pub fn renew(&mut self, ttl_millis: i64) -> Result<(), SupervisorError> {
+        self.renew_at(crate::engine::now_millis(), ttl_millis)
+    }
+
+    fn renew_at(&mut self, now: i64, ttl_millis: i64) -> Result<(), SupervisorError> {
         let Some(lease) = self.lease.clone() else {
             return Ok(());
         };
-        let now = crate::engine::now_millis();
         let renewed =
             crate::lease::renew_owned(&mut self.store, self.run_id, &lease, now, ttl_millis)?;
         self.lease = Some(renewed);
         Ok(())
+    }
+
+    /// 把引擎驱动期间刷新过的租约同步回本缓存。
+    ///
+    /// 引擎在 drive 循环里续租、返工刷新时只更新它自己的缓存副本；不同步
+    /// 回来的话，本缓存的 generation 与到期时间都是旧的：drive 时长超过
+    /// 一个 TTL 后再发生返工，下一次 [`Self::renew`] 的采纳条件（缓存未
+    /// 过期）不成立，会被自己 fence 出局。
+    pub fn sync_lease(&mut self, lease: Lease) {
+        if lease.owner == self.owner {
+            self.lease = Some(lease);
+        }
     }
 
     /// 先取租约再恢复：恢复过程中 Engine 接住已持有的 lease，不 reset 为 None。
@@ -241,6 +259,43 @@ mod tests {
         assert!(lease_ttl_for_plan(&very_long) > 10 * 60 * 1_000);
         let short = plan(1);
         assert!(lease_ttl_for_plan(&short) >= DEFAULT_TTL_MILLIS * 2);
+    }
+
+    /// 引擎 drive 期间续租过的租约必须同步回 supervisor（`sync_lease`）：
+    /// drive 时长超过一个 TTL 后再发生返工，同步过的缓存仍能采纳当前代，
+    /// 陈旧缓存会被自己 fence 出局（E5 复审发现的残余缺陷）。
+    #[test]
+    fn synced_engine_lease_survives_rework_beyond_original_ttl() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = plan(30);
+        let run = RunId::new();
+        store.create_run(run, &p, RunState::Draft).unwrap();
+        let task = p.tasks[0].id;
+        let mut supervisor = RunSupervisor::new(store, run, "cli-1".to_string());
+        // 1_000 获取，TTL 5_000：supervisor 缓存到期时间 6_000。
+        supervisor.acquire_at(1_000, 5_000).unwrap();
+        // 模拟 drive：引擎用自己的时钟续租，到期时间推进到真实 now + 60s。
+        let engine_lease = {
+            let mut engine = supervisor.engine().unwrap();
+            assert!(engine.renew_lease(60_000).unwrap());
+            engine.lease_info().cloned().unwrap()
+        };
+        supervisor.sync_lease(engine_lease);
+        // 返工原地把 generation +1（结果栅栏）。
+        {
+            let s = supervisor.store_mut();
+            s.transition_task_atomic_stub(run, task, TaskState::Running)
+                .unwrap();
+            s.rework_cascade(run, task, &[task], &[], "复验失败", 2_000)
+                .unwrap();
+        }
+        // now=10_000：原始 TTL 窗口（6_000）已过，但同步过的缓存未过期
+        // （真实 now + 60s），应采纳当前代续租，而不是被自己 fence 出局。
+        supervisor.renew_at(10_000, 5_000).unwrap();
+        assert_eq!(
+            supervisor.lease_info().unwrap().generation,
+            supervisor.store().generation(run).unwrap()
+        );
     }
 
     #[test]

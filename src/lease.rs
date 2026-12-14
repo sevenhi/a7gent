@@ -194,10 +194,14 @@ pub fn renew(
 ///
 /// 返工重置（`rework_cascade`）会**原地**递增 Run 的 generation 做结果栅栏，
 /// 但不更换租约持有者，持有者缓存的 generation 随之过期。仅当**缓存的租约
-/// 尚未过期**且库里仍是同一 owner 时才采用当前代重试：租约未过期就不可能
-/// 被他人获取（获取要求已过期或无人持有），generation 的差异只可能是本
-/// 持有者自己的返工递增的。缓存已过期时即便同名 owner（重启的 worker）
-/// 也可能是新进程重新获取的，保持 `Held` 拒绝（R4）。
+/// 与库中的租约均未过期**且库里仍是同一 owner 时才采用当前代重试。
+/// 采纳的安全性依赖两个前提：缓存未过期时他人无法通过 `acquire` 抢到
+/// （获取要求已过期或无人持有）；以及 release 只发生在持有进程退出
+/// （`RunSupervisor::Drop`）、owner 名字按进程唯一（CLI 是 `cli-<pid>`，
+/// worker 用持久 device id）——因此 generation 差异只可能是本持有者自己的
+/// 返工递增。库中租约同时要求未过期是额外收窄：过期的租约任何人都能获取，
+/// 采纳它等于把执行权交回不确定的持有者。缓存已过期时即便同名 owner
+/// （重启的 worker）也可能是新进程重新获取的，保持 `Held` 拒绝（R4）。
 pub fn renew_owned(
     store: &mut Store,
     run_id: RunId,
@@ -220,6 +224,7 @@ pub fn renew_owned(
             existing.owner == cached.owner
                 && existing.generation != cached.generation
                 && cached.expires_at_millis > now
+                && existing.expires_at_millis > now
         })
         .map(|existing| existing.generation);
     if let Some(adopted) = adoptable {
@@ -353,6 +358,25 @@ mod tests {
         acquire(&mut store, run, "a", 3_000, 30_000).unwrap();
         // renewed 到期于 2_000+5_000=7_000，now=8_000 时缓存已过期
         let err = renew_owned(&mut store, run, &renewed, 8_000, 30_000).unwrap_err();
+        assert!(
+            matches!(err, LeaseError::Held { ref owner, .. } if owner == "a"),
+            "{err}"
+        );
+    }
+
+    /// 库中租约已过期时即便 owner 相同、缓存未过期也不采纳：
+    /// 过期的租约任何人都能获取，采纳它等于把执行权交回不确定的持有者。
+    #[test]
+    fn renew_owned_does_not_adopt_expired_store_lease() {
+        let (mut store, run) = setup();
+        // 旧持有者缓存：1_000 获取，TTL 8_000（到期 9_000）
+        let old = acquire(&mut store, run, "a", 1_000, 8_000).unwrap();
+        // 同名重新获取（模拟 release 后重启进程），短 TTL 使库中先到期
+        store.release_lease(run, "a", old.generation).unwrap();
+        let reacquired = acquire(&mut store, run, "a", 2_000, 1_000).unwrap();
+        assert_ne!(old.generation, reacquired.generation);
+        // now=4_000：缓存未过期（9_000）但库中已过期（3_000）——不采纳。
+        let err = renew_owned(&mut store, run, &old, 4_000, 5_000).unwrap_err();
         assert!(
             matches!(err, LeaseError::Held { ref owner, .. } if owner == "a"),
             "{err}"

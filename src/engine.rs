@@ -2411,11 +2411,17 @@ impl<'a> Engine<'a> {
         self.store.bump_rework_count(self.run_id, requester)?;
         // rework_cascade 会递增 Run 的 generation（栅栏用），租约持有者缓存的
         // generation 随之过期；自己触发的返工不该把自己 fence 出局。仍是本
-        // 持有者时刷新缓存，被他人接管（owner 变化）则保持旧值，后续提交
-        // 会按 LeaseHeld 拒绝。
+        // 持有者且双方租约均未过期时刷新缓存（与 lease::renew_owned 的采纳
+        // 条件同款护栏）；缓存已过期时即便同名 owner（重启的 worker）也可能
+        // 是新进程重新获取的，保持旧值，后续提交会按 LeaseHeld 拒绝。
+        let now = self.lease_now();
         if let Some(lease) = self.lease.clone() {
             if let Some(current) = self.store.lease(self.run_id)? {
-                if current.owner == lease.owner && current.generation != lease.generation {
+                if current.owner == lease.owner
+                    && current.generation != lease.generation
+                    && lease.expires_at_millis > now
+                    && current.expires_at_millis > now
+                {
                     self.lease = Some(current);
                 }
             }

@@ -305,9 +305,9 @@ cargo fmt --check
 
 `cargo test` 默认不访问任何模型。3 项真实模型测试标了 `#[ignore]`，
 需要时用 `cargo test -- --ignored` 显式启用；启用后缺少 CLI 或调用失败会直接失败，不会跳过。
-0.5.0 收口实测（2026-12-11）：lib 323 通过、3 忽略；acceptance 46；adapter_contract 15；
+0.5.0 收口实测（2026-12-14）：lib 325 通过、3 忽略；acceptance 46；adapter_contract 15；
 checks_config 3；cli_basics 13；cli_timeout 5；server 24；server_security 7；worker 2；
-worker_control 2；合计 **440 通过、3 忽略**，fmt/clippy 零告警。
+worker_control 2；合计 **442 通过、3 忽略**，fmt/clippy 零告警。
 
 打包与干净目录自测：
 

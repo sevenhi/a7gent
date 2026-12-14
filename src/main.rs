@@ -563,7 +563,7 @@ fn drive_supervisor(
         }
 
         if awaiting.is_empty() {
-            let reports = {
+            let (reports, engine_lease) = {
                 let mut engine = supervisor
                     .engine()
                     .map_err(|e| format!("初始化引擎失败: {e}"))?;
@@ -574,7 +574,7 @@ fn drive_supervisor(
                         .map_err(|e| format!("批准计划失败: {e}"))?;
                     approve_plan = false;
                 }
-                if options.real || options.claude {
+                let reports = if options.real || options.claude {
                     let factory = CliFactory {
                         cwd: options.cwd.to_string_lossy().into_owned(),
                         claude: options.claude,
@@ -609,8 +609,16 @@ fn drive_supervisor(
                     let mut exec = DemoExecutor::for_plan(plan);
                     drive_with_sink(&mut engine, &mut exec, &mut sink, max_rounds, Some(ttl))
                         .map_err(|e| format!("运行失败: {e}"))?
-                }
+                };
+                (reports, engine.lease_info().cloned())
             };
+
+            // 引擎在 drive 内续租/返工刷新只更新它自己的缓存副本；同步回
+            // supervisor，否则 drive 超过一个 TTL 后 supervisor 缓存过期，
+            // 返工后的续租会被自己 fence 出局。
+            if let Some(lease) = engine_lease {
+                supervisor.sync_lease(lease);
+            }
 
             let report = reports
                 .last()
