@@ -43,6 +43,12 @@ M15' 收口「v0.5 可信执行」主题，对应产品版本 0.5.0。
   workspace 有 `checks.cfg` 时，`test` 命令作为 `repro` 检查由引擎在派发任务时自跑并按
   Before 记录，Agent 自报的同名结果作废；该命令也不再按 After 重跑。
 - `run --accept` 在 Run 已 Failed 时不再尝试验收，也不再打印误导性的「存储错误」。
+- 返工重置原地把 Run 的 `generation` +1 做结果栅栏，但租约持有者缓存的 generation
+  随之过期，导致持租约的 CLI 在返工后的下一轮续租/提交全部报「执行租约已失效」——
+  被自己触发的返工 fence 出局（bug-fix 复验失败触发返工时必然中断）。
+  现在引擎在返工后刷新缓存代，续租（`lease::renew_owned`）在**缓存租约尚未过期**
+  且仍是同一 owner 时采用当前代重试；缓存已过期时即便同名 owner（重启的 worker）
+  也不采纳，保持 R4 的接管 fencing。
 
 ### Changed
 

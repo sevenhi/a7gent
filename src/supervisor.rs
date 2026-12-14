@@ -146,19 +146,16 @@ impl RunSupervisor {
     }
 
     /// 内联续租（D10）：驱动循环每波首尾调用；失败即 fail-closed。
+    ///
+    /// 用 `renew_owned`：返工重置会原地把 Run 的 generation +1 做结果栅栏，
+    /// 自己触发的返工不能把自己 fence 出局；他人接管仍按 Held 拒绝。
     pub fn renew(&mut self, ttl_millis: i64) -> Result<(), SupervisorError> {
-        let Some(lease) = self.lease.as_ref() else {
+        let Some(lease) = self.lease.clone() else {
             return Ok(());
         };
         let now = crate::engine::now_millis();
-        let renewed = crate::lease::renew(
-            &mut self.store,
-            self.run_id,
-            &lease.owner,
-            lease.generation,
-            now,
-            ttl_millis,
-        )?;
+        let renewed =
+            crate::lease::renew_owned(&mut self.store, self.run_id, &lease, now, ttl_millis)?;
         self.lease = Some(renewed);
         Ok(())
     }

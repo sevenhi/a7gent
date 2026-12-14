@@ -1404,6 +1404,72 @@ fn cli_accept_on_failed_run_does_not_report_storage_error() {
     assert!(!stderr.contains("存储错误"), "{stderr}");
 }
 
+/// bug-fix + checks.cfg：复现基线由引擎自跑（前失败），复验失败触发返工。
+/// 返工会原地把 Run generation +1 做结果栅栏，曾使持有租约的 CLI 在下一轮
+/// 续租/提交全部 LeaseHeld——被自己触发的返工 fence 出局而中断（E5 第三轮
+/// 前发现的引擎侧缺陷）。
+#[test]
+fn cli_bug_fix_rework_survives_lease_generation_bump() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // 植入 sub 缺陷：单元测试基线必失败，演示执行器又修不好 → 复验失败 → 返工。
+    std::fs::write(ws.join("calc.py"), "def sub(a, b):\n    return a + b\n").unwrap();
+    std::fs::write(
+        ws.join("test_calc.py"),
+        "import unittest\nimport calc\n\nclass T(unittest.TestCase):\n    def test_sub(self):\n        self.assertEqual(calc.sub(2, 1), 1)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("checks.cfg"),
+        "{\"test\":\"python3 -m unittest -q\"}",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-c")
+            .arg("core.excludesfile=")
+            .args(args)
+            .current_dir(&ws)
+            .output()
+            .expect("git")
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "t"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_a7gent"))
+        .args(["run", "bug-fix", "修复 sub"])
+        .arg("--cwd")
+        .arg(&ws)
+        .args(["--yes", "--approve", "--accept"])
+        .arg("--db")
+        .arg(dir.path().join("a7.db"))
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .expect("CLI 应能启动");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("复现基线: python3 -m unittest -q · 失败（缺陷已复现）"),
+        "复现基线应由引擎自跑并判失败\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("rework.applied"),
+        "复验失败应触发返工\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("执行租约已失效") && !stdout.contains("续租失败"),
+        "返工不应把租约持有者自己 fence 出局\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("结果: Failed") || stdout.contains("rework.budget_exhausted"),
+        "返工预算耗尽后应收尾于 Failed\nstdout:\n{stdout}"
+    );
+}
+
 fn prepare_resumeable_investigation(dir: &Path, workspace: &Path) -> (std::path::PathBuf, RunId) {
     let db = dir.join("a7.db");
     let plan = workflow::investigation("双进程争抢");

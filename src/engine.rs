@@ -970,19 +970,15 @@ impl<'a> Engine<'a> {
     }
 
     /// 续租（由心跳调用）。
+    ///
+    /// 用 `renew_owned`：返工重置会原地把 Run 的 generation +1 做结果栅栏，
+    /// 自己触发的返工不能把自己 fence 出局；他人接管仍按 Held 拒绝。
     pub fn renew_lease(&mut self, ttl_millis: i64) -> Result<bool, EngineError> {
         let Some(lease) = self.lease.clone() else {
             return Ok(false);
         };
         let now = self.lease_now();
-        match crate::lease::renew(
-            self.store,
-            self.run_id,
-            &lease.owner,
-            lease.generation,
-            now,
-            ttl_millis,
-        ) {
+        match crate::lease::renew_owned(self.store, self.run_id, &lease, now, ttl_millis) {
             Ok(l) => {
                 self.lease = Some(l);
                 Ok(true)
@@ -2413,6 +2409,17 @@ impl<'a> Engine<'a> {
             (self.clock)(),
         )?;
         self.store.bump_rework_count(self.run_id, requester)?;
+        // rework_cascade 会递增 Run 的 generation（栅栏用），租约持有者缓存的
+        // generation 随之过期；自己触发的返工不该把自己 fence 出局。仍是本
+        // 持有者时刷新缓存，被他人接管（owner 变化）则保持旧值，后续提交
+        // 会按 LeaseHeld 拒绝。
+        if let Some(lease) = self.lease.clone() {
+            if let Some(current) = self.store.lease(self.run_id)? {
+                if current.owner == lease.owner && current.generation != lease.generation {
+                    self.lease = Some(current);
+                }
+            }
+        }
 
         self.store.append_event(
             self.run_id,

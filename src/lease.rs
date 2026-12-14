@@ -190,6 +190,56 @@ pub fn renew(
     }
 }
 
+/// 续租（容忍自己触发的返工重置）。
+///
+/// 返工重置（`rework_cascade`）会**原地**递增 Run 的 generation 做结果栅栏，
+/// 但不更换租约持有者，持有者缓存的 generation 随之过期。仅当**缓存的租约
+/// 尚未过期**且库里仍是同一 owner 时才采用当前代重试：租约未过期就不可能
+/// 被他人获取（获取要求已过期或无人持有），generation 的差异只可能是本
+/// 持有者自己的返工递增的。缓存已过期时即便同名 owner（重启的 worker）
+/// 也可能是新进程重新获取的，保持 `Held` 拒绝（R4）。
+pub fn renew_owned(
+    store: &mut Store,
+    run_id: RunId,
+    cached: &Lease,
+    now: i64,
+    ttl_millis: i64,
+) -> LeaseResult<Lease> {
+    let ttl = ttl_millis.max(1_000);
+    let expires = now.saturating_add(ttl);
+    if store.renew_lease(run_id, &cached.owner, cached.generation, expires)? {
+        return Ok(Lease {
+            owner: cached.owner.clone(),
+            generation: store.generation(run_id)?,
+            expires_at_millis: expires,
+        });
+    }
+    let adoptable = store
+        .lease(run_id)?
+        .filter(|existing| {
+            existing.owner == cached.owner
+                && existing.generation != cached.generation
+                && cached.expires_at_millis > now
+        })
+        .map(|existing| existing.generation);
+    if let Some(adopted) = adoptable {
+        if store.renew_lease(run_id, &cached.owner, adopted, expires)? {
+            return Ok(Lease {
+                owner: cached.owner.clone(),
+                generation: adopted,
+                expires_at_millis: expires,
+            });
+        }
+    }
+    match store.lease(run_id)? {
+        Some(current) => Err(LeaseError::Held {
+            owner: current.owner,
+            expires_at_millis: current.expires_at_millis,
+        }),
+        None => Err(LeaseError::NotFound(run_id)),
+    }
+}
+
 /// 释放：条件 UPDATE，只释放自己的。
 pub fn release(
     store: &mut Store,
@@ -218,6 +268,21 @@ mod tests {
         let run = RunId::new();
         store.create_run(run, &plan, RunState::Draft).unwrap();
         (store, run)
+    }
+
+    fn setup_with_task() -> (Store, RunId, crate::domain::TaskId) {
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = Plan {
+            objective: "o".into(),
+            workflow: "w".into(),
+            workflow_version: 1,
+            tasks: vec![TaskSpec::new("t", "dev", Access::Read)],
+            max_parallel: 1,
+        };
+        let task = plan.tasks[0].id;
+        let run = RunId::new();
+        store.create_run(run, &plan, RunState::Draft).unwrap();
+        (store, run, task)
     }
 
     /// 两个实例争抢：只有一个成功。
@@ -259,6 +324,39 @@ mod tests {
         assert!(renewed.expires_at_millis > 1_000 + 5_000);
         let err = renew(&mut store, run, "b", lease.generation, 2_000, 5_000).unwrap_err();
         assert!(matches!(err, LeaseError::Held { .. }), "{err}");
+    }
+
+    /// 返工重置原地把 generation +1（结果栅栏用）但不换持有者、不动到期时间：
+    /// 持有者用旧代续租应自动采用当前代，而不是被自己触发的返工 fence 出局。
+    /// 同名 owner 重新获取（会重写到期时间）不满足采纳条件，旧代仍然 Held（R4）。
+    #[test]
+    fn renew_owned_adopts_current_generation_after_in_place_bump() {
+        let (mut store, run, task) = setup_with_task();
+        let lease = acquire(&mut store, run, "a", 1_000, 5_000).unwrap();
+        // 模拟 rework_cascade 的原地递增：重置一个非 Pending 任务
+        store
+            .set_task_state_raw(run, task, crate::domain::TaskState::Running)
+            .unwrap();
+        store
+            .rework_cascade(run, task, &[task], &[], "返工", 1_000)
+            .unwrap();
+        assert_eq!(
+            store.generation(run).unwrap(),
+            lease.generation + 1,
+            "前置：返工重置应原地把 generation +1"
+        );
+        let renewed = renew_owned(&mut store, run, &lease, 2_000, 5_000).unwrap();
+        assert_eq!(renewed.generation, lease.generation + 1, "应采用当前代续租");
+        // 缓存的租约已过期时，同名 owner（重启的 worker）可能已重新获取：
+        // 不满足采纳条件，旧代仍被拒（R4）。
+        store.release_lease(run, "a", renewed.generation).unwrap();
+        acquire(&mut store, run, "a", 3_000, 30_000).unwrap();
+        // renewed 到期于 2_000+5_000=7_000，now=8_000 时缓存已过期
+        let err = renew_owned(&mut store, run, &renewed, 8_000, 30_000).unwrap_err();
+        assert!(
+            matches!(err, LeaseError::Held { ref owner, .. } if owner == "a"),
+            "{err}"
+        );
     }
 
     /// 释放：只释放自己的。

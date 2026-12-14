@@ -14,12 +14,12 @@
 
 | 能力 | 结构 | API | 真实验收与证据指针 |
 | --- | --- | --- | --- |
-| Workflow 模板与任务图 | ✓ `src/workflow.rs`（investigation / bug-fix / feature） | ✓ `run <template>` | 演示执行器：acceptance 45 项；`release.sh` 解包自测跑通至「已验收」。真实模型：E5 两轮失败已定位引擎侧缺陷并修复，待重出包重跑，见下 |
+| Workflow 模板与任务图 | ✓ `src/workflow.rs`（investigation / bug-fix / feature） | ✓ `run <template>` | 演示执行器：acceptance 46 项；`release.sh` 解包自测跑通至「已验收」。真实模型：E5 两轮失败已定位引擎侧缺陷并修复，待重出包重跑，见下 |
 | 计划导出与示例 | ✓ `run --print-plan-json`；`examples/` 三套模板计划 + 非 Rust Python 项目 | ✓ 导出 JSON 直接喂 `run --plan` | `print_plan_json_exports_template_plan`、`print_plan_json_rejects_plan_file`；Python 示例的 `compileall` / `unittest` 手工实测通过 |
 | 门禁求值（产物 / diff / 复现 / 人工） | ✓ `src/plan.rs`、`src/engine.rs` | ✓ 状态机内置 | acceptance：`ac4_missing_artifact_blocks_success`、`ac5_reproduction_gate_rejects_unreproducible_fix`、`downstream_receives_upstream_artifacts`；E5 修复回归：`runtime_report_is_registered_under_declared_artifact_kind`（真实回复按任务声明种类登记）、`engine_runs_reproduction_baseline_and_ignores_agent_claim`（基线引擎自跑，Agent 谎报无效） |
 | 单一执行循环 + 真实并行 | ✓ 串行/并行共用波次驱动循环 | ✓ `--parallel <n>` | `src/engine/tests/differential.rs` 串行/并行差分测试；`parallel_diff_gate_works_without_initial_commit` |
 | 状态持久化与恢复 | ✓ `src/store.rs` + `src/migrations.rs`（SCHEMA_VERSION 10） | ✓ `run --db` / `resume` / `show` | `dual_process_resume_dispatches_only_once`、`b3_pause_then_resume_completes`、`cli_resume_continues_after_stopping_at_human_gate` |
-| 执行所有权（租约 / generation / 文件锁） | ✓ lease、WorkspaceLock、RunSupervisor | ✓ `resume` / `serve --worker` | 双进程 resume 只派发一次；`worker_resumes_existing_run_without_creating_a_new_one` |
+| 执行所有权（租约 / generation / 文件锁） | ✓ lease、WorkspaceLock、RunSupervisor | ✓ `resume` / `serve --worker` | 双进程 resume 只派发一次；`worker_resumes_existing_run_without_creating_a_new_one`；返工后租约持有者不被自己 fence 出局（`renew_owned_adopts_current_generation_after_in_place_bump`、`cli_bug_fix_rework_survives_lease_generation_bump`） |
 | Agent 运行时（Codex / Claude Code） | ✓ parser + 录制 fixture | ✓ `--real` / `--claude` | adapter_contract 15 项（含 fixture 回放）；CLI 缺失探测见 `real_without_provider_cli_errors_instead_of_demo_fallback`。真实模型：E5 两轮 provider 全程健康，失败均在引擎侧，已修复待重跑 |
 | 事件流 SSE | ✓ `src/server.rs` `stream_events` | ✓ `GET /runs/{id}/events` | `m15_sse_last_event_id_wins_over_after_and_replays_only_increment`、`m15_sse_without_cursor_starts_from_tail`、`m15_slow_subscriber_does_not_block_other_connections`（真实 TCP） |
 | 事件分页与保留水位 | ✓ `Store::events_page` / `enforce_event_watermark` 同事务归档 | ✓ `GET /runs/{id}/events/page`、`--event-watermark` | `m15_events_page_cursor_walks_the_whole_log`、`m15_requests_below_watermark_get_410_with_archive_reference`、`m15_huge_cursor_returns_empty_without_wrapping`；store 归档/翻页 3 项测试 |
