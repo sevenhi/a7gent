@@ -69,8 +69,9 @@ a7gent 是一个流程驱动的多 Agent 工作台：用户给出目标，系统
 | 源码构建 | Rust 1.100.1（由 `rust-toolchain.toml` 固定，rustup 自动安装）、`cc` / `ar`（构建 bundled SQLite） |
 | 真实模式 | 本机已安装并登录 `codex` 或 `claude` CLI |
 
-发布产物在 Debian 12（glibc 2.36）上构建。目标机 glibc 更旧时，用源码构建，
-或按 `scripts/release.sh` 头部注释切换 musl 静态目标重编译。
+发布产物的 glibc 基线随构建机而定（`dist/SHA256SUMS` 记录构建机 libc，
+deb 的 `Depends` 按产物符号自动写入 `libc6` 下限）。目标机 glibc 更旧时，
+用源码构建，或按 `scripts/release.sh` 头部注释切换 musl 静态目标重编译。
 
 ### 方式一：下载产物
 
@@ -83,7 +84,19 @@ a7gent --version        # a7gent 0.5.0
 
 `a7gent --version` 与 `GET /health` 返回的 `version` 同源（同一个编译期常量）。
 
-### 方式二：源码构建
+### 方式二：deb 包（Ubuntu/Debian）
+
+```bash
+./scripts/build-deb.sh
+sudo apt install ./dist/a7gent_<version>_amd64.deb
+```
+
+deb 额外安装桌面集成：应用菜单出现 a7gent 图标，点击即启动本地 Web 界面
+（`/usr/bin/a7gent-web`：后台拉起 `serve` 并打开浏览器，首次启动自动种一个演示 Run）。
+数据目录在 `~/.local/share/a7gent/`（数据库 `a7gent.db` 与 CLI 共用）；
+停止常驻服务：`kill "$(cat ~/.local/share/a7gent/serve.pid)"`。
+
+### 方式三：源码构建
 
 ```bash
 git clone git@github.com:sevenhi/a7gent.git

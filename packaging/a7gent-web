@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# a7gent 桌面启动器（由 deb 安装到 /usr/bin/a7gent-web）
+#
+# 行为:
+#   1. serve 已在跑（$DATA_DIR/serve.pid 存活）→ 直接打开浏览器
+#   2. 否则从 7777 起选一个空闲端口，后台启动 a7gent serve（常驻）
+#   3. 首次启动（还没有演示 Run）时跑一个演示 Run，让页面打开就有内容
+#   4. 打开浏览器
+#
+# 数据目录: ${XDG_DATA_HOME:-$HOME/.local/share}/a7gent
+#   a7gent.db   Run 数据库（与 CLI 共用；a7gent resume/show 传同一 --db 即可）
+#   serve.log   serve 与演示 Run 的输出
+#   serve.pid / serve.port   常驻服务的进程号与端口
+# 停止服务: kill "$(cat ~/.local/share/a7gent/serve.pid)"
+
+set -euo pipefail
+
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/a7gent"
+DB="$DATA_DIR/a7gent.db"
+PID_FILE="$DATA_DIR/serve.pid"
+PORT_FILE="$DATA_DIR/serve.port"
+LOG="$DATA_DIR/serve.log"
+SEED_MARK="$DATA_DIR/.seeded"
+mkdir -p "$DATA_DIR"
+
+die() { echo "a7gent-web: $*" >&2; exit 1; }
+
+command -v a7gent >/dev/null 2>&1 || die "未找到 a7gent，请先安装 a7gent 包"
+command -v xdg-open >/dev/null 2>&1 || die "未找到 xdg-open"
+
+open_browser() { xdg-open "http://127.0.0.1:$1" >/dev/null 2>&1 || true; }
+
+# 已在运行：直接打开浏览器
+if [ -f "$PID_FILE" ] && [ -f "$PORT_FILE" ] \
+    && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    open_browser "$(cat "$PORT_FILE")"
+    exit 0
+fi
+rm -f "$PID_FILE" "$PORT_FILE"
+
+# 选空闲端口
+PORT=""
+for p in $(seq 7777 7790); do
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+        PORT="$p"
+        break
+    fi
+done
+[ -n "$PORT" ] || die "7777-7790 没有空闲端口"
+
+nohup a7gent serve --bind "127.0.0.1:$PORT" --db "$DB" >"$LOG" 2>&1 &
+PID=$!
+echo "$PID" >"$PID_FILE"
+echo "$PORT" >"$PORT_FILE"
+
+# 等待就绪（最多 10 秒）
+for _ in $(seq 1 100); do
+    if ! kill -0 "$PID" 2>/dev/null; then break; fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then break; fi
+    sleep 0.1
+done
+(exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || die "serve 启动失败，见 $LOG"
+
+# 首次运行种一个演示 Run（演示执行器，不调用模型）
+if [ ! -f "$SEED_MARK" ]; then
+    a7gent run investigation "示例：梳理请求处理链路" \
+        --db "$DB" --yes --approve --accept >>"$LOG" 2>&1 || true
+    touch "$SEED_MARK"
+fi
+
+open_browser "$PORT"

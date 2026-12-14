@@ -17,6 +17,11 @@
 #   # 或
 #   sudo dpkg -i ./dist/a7gent_<version>_<arch>.deb
 #
+# 桌面集成:
+#   packaging/ 存在时，随包安装 /usr/bin/a7gent-web（启动器脚本）、
+#   /usr/share/applications/a7gent.desktop 与 hicolor 图标；
+#   点击应用菜单的 a7gent 即启动本地 serve 并打开浏览器。
+#
 # glibc 说明:
 #   二进制动态链接构建机的 glibc，Depends 的 libc6 下限从产物符号自动推导。
 #   目标机更旧时改用 musl 静态目标重打（见 scripts/release.sh 头部）。
@@ -63,6 +68,16 @@ install -m 0644 README.md CHANGELOG.md LICENSE "$STAGE/usr/share/doc/a7gent/"
 cp "$STAGE/usr/share/doc/a7gent/LICENSE" "$STAGE/usr/share/doc/a7gent/copyright"
 if [ -d examples ]; then
     cp -R examples "$STAGE/usr/share/doc/a7gent/examples"
+fi
+
+# 桌面集成：启动器脚本 + .desktop + 图标（点击应用菜单图标即打开 Web 界面）
+if [ -d packaging ]; then
+    install -m 0755 packaging/a7gent-web "$STAGE/usr/bin/a7gent-web"
+    install -d "$STAGE/usr/share/applications" \
+               "$STAGE/usr/share/icons/hicolor/scalable/apps"
+    install -m 0644 packaging/a7gent.desktop "$STAGE/usr/share/applications/a7gent.desktop"
+    install -m 0644 packaging/a7gent.svg \
+        "$STAGE/usr/share/icons/hicolor/scalable/apps/a7gent.svg"
 fi
 
 INSTALLED_SIZE="$(du -sk "$STAGE" | cut -f1)"
@@ -116,6 +131,14 @@ got="$("$TEST_DIR/usr/bin/a7gent" --version)"
 echo "    --version: $got"
 [ -f "$TEST_DIR/usr/share/doc/a7gent/README.md" ] || fail "缺少 README.md"
 [ -f "$TEST_DIR/usr/share/doc/a7gent/CHANGELOG.md" ] || fail "缺少 CHANGELOG.md"
+if [ -d packaging ]; then
+    [ -x "$TEST_DIR/usr/bin/a7gent-web" ] || fail "缺少桌面启动器 a7gent-web"
+    [ -f "$TEST_DIR/usr/share/applications/a7gent.desktop" ] || fail "缺少 a7gent.desktop"
+    [ -f "$TEST_DIR/usr/share/icons/hicolor/scalable/apps/a7gent.svg" ] || fail "缺少图标 a7gent.svg"
+    bash -n "$TEST_DIR/usr/bin/a7gent-web" || fail "a7gent-web 语法错误"
+    grep -q "^Exec=/usr/bin/a7gent-web$" "$TEST_DIR/usr/share/applications/a7gent.desktop" \
+        || fail "a7gent.desktop 的 Exec 不符"
+fi
 
 SUM="$(sha256sum "$DEB" | cut -d' ' -f1)"
 {
