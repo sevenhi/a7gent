@@ -92,7 +92,9 @@ sudo apt install ./dist/a7gent_<version>_amd64.deb
 ```
 
 deb 额外安装桌面集成：应用菜单出现 a7gent 图标，点击即启动本地 Web 界面
-（`/usr/bin/a7gent-web`：后台拉起 `serve` 并打开浏览器，首次启动自动种一个演示 Run）。
+（`/usr/bin/a7gent-web`：后台拉起 `serve` 并打开浏览器）。页面右上角「新建运行」
+填目标、选模板与工作目录即可开始；创建后 `serve` 会自动拉起执行进程，
+放行 / 验收都在页面上完成，不需要再开终端。
 数据目录在 `~/.local/share/a7gent/`（数据库 `a7gent.db` 与 CLI 共用）；
 停止常驻服务：`kill "$(cat ~/.local/share/a7gent/serve.pid)"`。
 
@@ -181,25 +183,32 @@ a7gent run feature "给 calc 增加 safe_div" --yes --approve --accept --db /tmp
 ### Web 服务
 
 ```bash
-# 先建一个 Run（--yes 批准计划，Run 停在人工门禁前；--approve 会自动放行，
-# 想在页面里点「放行」就不要带它）
-a7gent run bug-fix "修复滚动抖动" --db ./a7gent.db --yes
-
-# 启动 Web 服务（默认 127.0.0.1:7777）和一个常驻 worker（执行方）
-a7gent serve --bind 127.0.0.1:7777 --db ./a7gent.db
-a7gent serve --worker --db ./a7gent.db --run <run-id> --name w1
+a7gent serve --db ./a7gent.db
 ```
 
 打开 <http://127.0.0.1:7777>：
 
-- 左侧是任务清单（✓ 成功 / ● 运行中 / ○ 待处理 / ✗ 失败），右侧是所选任务的过程时间线
+- 右上角「新建运行」填目标、选工作流（investigation / bug-fix / feature）、
+  工作目录与执行器（演示 / Codex / Claude Code）即可创建；创建动作等价
+  `run <template> "..." --yes`，即创建时批准模板计划
+- `serve` 会为每个新建的 Run 自动拉起 `serve --worker` 子进程执行，子进程日志是
+  `<db 目录>/driver-<run_id>.log`；页面放行 / 验收后由同一个进程续跑
+- 顶部下拉框切换 Run；左侧是任务清单（✓ 成功 / ● 运行中 / ○ 待处理 / ✗ 失败），
+  右侧是所选任务或整条 Run 的过程时间线（活动 + 状态机迁移）
 - 底部浮出「需要你处理」的事项；按钮可**批准 / 验收 / 暂停 / 继续 / 取消**
 - 页面通过 SSE 实时更新；断线自动重连（`Last-Event-ID`），只补增量，不重复回放全量
 - 事件超过保留水位（默认 5000 条/Run）时，旧事件归档到
   `<workspace>/.a7gent/events-archive/<run_id>.jsonl`，页面会提示归档位置
 
-`serve` 只提供读取与控制接口，本身不执行任务；`serve --worker` 持有 Run 并在
-你放行后续跑。不用常驻 worker 的话，也可以在页面放行后用 `resume` 推进：
+也可以用 CLI 建 Run、页面只做放行（旧工作流；`serve` 的自动执行同样适用）：
+
+```bash
+# --yes 批准计划，Run 停在人工门禁前；不带 --approve 才能在页面里点「放行」
+a7gent run bug-fix "修复滚动抖动" --db ./a7gent.db --yes
+```
+
+`serve` 本身不执行任务：执行交给它为每个 Run 拉起的 `serve --worker` 子进程。
+子进程持有 Run 的租约，服务重启后不会重复拉起；也可以用 CLI 手动接管：
 
 ```bash
 a7gent resume <run-id> --db ./a7gent.db --yes
@@ -265,7 +274,9 @@ a7gent run --plan plan.json --yes --cwd /path/to/repo --db ./a7gent.db
 | 接口 | 说明 |
 | --- | --- |
 | `GET /health` | 健康检查（`version` 与 `--version` 同源） |
-| `GET /runs` | Run 列表 |
+| `GET /config` | 页面新建运行所需的默认值与本机能力（工作目录、provider 是否可用） |
+| `GET /runs` | Run 列表（含目标与状态） |
+| `POST /runs` | 新建 Run：`{objective, template, cwd, runtime}`；创建即批准计划，并拉起执行进程 |
 | `GET /runs/{id}/snapshot` | 状态快照（任务、证据、owner 在线、控制态、最近事件） |
 | `GET /runs/{id}/events?after=<seq>` | 事件流（SSE）；`Last-Event-ID` 头优先于 `after`；无游标从尾部起播 |
 | `GET /runs/{id}/events/page?after=<seq>&limit=<n>` | 事件游标分页（JSON，`{events, next_after}`） |
@@ -282,7 +293,9 @@ a7gent run --plan plan.json --yes --cwd /path/to/repo --db ./a7gent.db
   提交侧校验 owner + generation + 租约未过期，人工门禁不可被执行器伪造放行。
 - **来源与内容校验** —— 写端点校验 `Origin` / 非回环 `Host`（防跨站与 DNS rebinding），
   有请求大小上限、读写超时与并发上限；Web 写接口默认只在回环绑定开放，
-  绑定其他地址需显式 `--allow-remote-writes`。
+  绑定其他地址需显式 `--allow-remote-writes`。`POST /runs` 与放行一样会驱动真实
+  Agent 执行命令，因此走同一道守卫；页面只放行内置模板生成的计划，
+  计划命中危险命令规则时直接拒绝，确认风险需改用 CLI。
 - **风险关卡** —— `run --plan` 与 `checks.cfg` 中的命令经过同一道内置危险命令规则，
   命中即拒绝；确认风险后显式 `--yes` 才放行。
 - **冻结** —— 批准计划时冻结执行配置（workspace / runtime / deadline）、`checks.cfg`

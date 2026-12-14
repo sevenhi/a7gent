@@ -15,6 +15,7 @@ pub mod gate;
 pub mod lease;
 pub mod migrations;
 pub mod plan;
+pub mod provision;
 pub mod risk;
 pub mod runner;
 pub mod runtime;

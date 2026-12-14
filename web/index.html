@@ -4,16 +4,18 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>a7gent</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234a8fe0'/%3E%3Ctext x='16' y='23' font-size='18' text-anchor='middle' fill='white' font-family='sans-serif'%3Ea7%3C/text%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
     <header class="bar">
       <div class="brand">a7gent</div>
       <div class="run-meta">
-        <span id="workflow" class="muted"></span>
+        <select id="run-select" title="切换运行" aria-label="切换运行"></select>
         <span id="run-state" class="state">—</span>
       </div>
       <div class="actions">
+        <button id="btn-new" type="button" class="primary">新建运行</button>
         <button id="btn-pause" type="button">暂停</button>
         <button id="btn-resume" type="button">继续</button>
         <button id="btn-cancel" type="button" class="danger">取消</button>
@@ -37,6 +39,44 @@
       <span id="pending-text"></span>
       <button id="btn-approve" type="button" class="primary">放行</button>
     </footer>
+
+    <dialog id="new-run-dialog">
+      <form id="new-run-form">
+        <h2>新建运行</h2>
+        <label class="field">
+          <span>目标</span>
+          <textarea id="nr-objective" rows="3" required
+            placeholder="要做什么？例如：修复滚动抖动"></textarea>
+        </label>
+        <div class="grid2">
+          <label class="field">
+            <span>工作流</span>
+            <select id="nr-template">
+              <option value="investigation">investigation · 调查 → 结论</option>
+              <option value="bug-fix">bug-fix · 复现 → 根因 → 修复 → 复验 → 审查</option>
+              <option value="feature">feature · 影响面 → 方案 → 实现 → 验证 → 审查</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>执行器</span>
+            <select id="nr-runtime">
+              <option value="demo">演示（不调用模型）</option>
+              <option value="codex">Codex（真实）</option>
+              <option value="claude">Claude Code（真实）</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>工作目录</span>
+          <input id="nr-cwd" type="text" spellcheck="false" placeholder="/path/to/repo" />
+        </label>
+        <p class="hint" id="nr-hint">feature 需要工作目录里有 checks.cfg。</p>
+        <div class="dialog-actions">
+          <button type="button" id="nr-cancel">取消</button>
+          <button type="submit" id="nr-submit" class="primary">创建并开始</button>
+        </div>
+      </form>
+    </dialog>
 
     <script type="module" src="/app.js"></script>
   </body>

@@ -17,6 +17,14 @@ use std::time::Duration;
 
 /// 起一个真实服务，返回端口。
 fn start_server(db: &std::path::Path) -> (u16, Arc<AtomicBool>) {
+    start_server_with_driver(db, None)
+}
+
+/// 起一个真实服务；`driver` 为 `Some` 时允许页面新建 Run 后拉起执行进程。
+fn start_server_with_driver(
+    db: &std::path::Path,
+    driver: Option<std::path::PathBuf>,
+) -> (u16, Arc<AtomicBool>) {
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         probe.local_addr().unwrap().port()
@@ -26,6 +34,7 @@ fn start_server(db: &std::path::Path) -> (u16, Arc<AtomicBool>) {
         bind: format!("127.0.0.1:{port}"),
         db_path: db.to_path_buf(),
         allow_remote_writes: false,
+        driver,
     };
     let flag = shutdown.clone();
     std::thread::spawn(move || {
@@ -176,6 +185,7 @@ fn m10_mailbox_endpoint_queues_message() {
         bind: format!("127.0.0.1:{port}"),
         db_path: db.clone(),
         allow_remote_writes: false,
+        driver: None,
     };
     std::thread::spawn(move || {
         serve_with_mailbox(config, flag, mailbox).unwrap();
@@ -787,6 +797,7 @@ fn u6_remote_bind_blocks_writes_by_default() {
                 bind: format!("0.0.0.0:{port}"),
                 db_path: db2,
                 allow_remote_writes: false,
+                driver: None,
             },
             flag,
         );
@@ -1275,5 +1286,183 @@ fn m15_slow_subscriber_does_not_block_other_connections() {
     );
 
     drop(slow);
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 页面「新建运行」：建 Run、批准计划、返回快照。
+#[test]
+fn m16_web_create_run_creates_and_approves_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (port, shutdown) = start_server(&db);
+
+    let body = serde_json::json!({
+        "objective": "从页面创建",
+        "template": "investigation",
+        "cwd": workspace.to_string_lossy(),
+        "runtime": "demo",
+    })
+    .to_string();
+    let (code, text) = http_post(port, "/runs", &body);
+    assert_eq!(code, 201, "{text}");
+    let created: serde_json::Value = serde_json::from_str(&text).unwrap();
+    // 测试没有配置 driver：只建 Run，不自动执行。
+    assert_eq!(created["driver"], "disabled", "{text}");
+    let run_id = created["run_id"].as_str().expect("run_id");
+
+    let (code, text) = http_get(port, &format!("/runs/{run_id}/snapshot"));
+    assert_eq!(code, 200, "{text}");
+    let snap: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(snap["state"], "ready", "计划应在创建时被批准: {snap}");
+    assert_eq!(snap["workflow"], "investigation");
+    assert_eq!(snap["objective"], "从页面创建");
+    assert_eq!(snap["tasks"].as_array().unwrap().len(), 2);
+    // 首屏事件包含状态机迁移（不再只剩 task.activity）。
+    assert!(
+        snap["recent_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "plan.approved"),
+        "recent_events 应包含计划批准事件: {snap}"
+    );
+
+    let (_, text) = http_get(port, "/runs");
+    let runs: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|run| run["run_id"] == run_id && run["objective"] == "从页面创建"));
+
+    // 表单默认值：测试没配 driver，模板列表固定。
+    let (code, text) = http_get(port, "/config");
+    assert_eq!(code, 200, "{text}");
+    let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(config["driver"], false);
+    assert_eq!(config["providers"]["demo"], true);
+    assert_eq!(config["templates"][0], "investigation");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 页面「新建运行」的入参校验：错误要在创建前挡掉。
+#[test]
+fn m16_web_create_run_validates_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (port, shutdown) = start_server(&db);
+    let cwd = workspace.to_string_lossy().into_owned();
+
+    let (code, text) = http_post(port, "/runs", r#"{"objective":"  "}"#);
+    assert_eq!(code, 400, "{text}");
+    assert!(text.contains("目标不能为空"), "{text}");
+
+    let body = serde_json::json!({
+        "objective": "加分页", "template": "feature", "cwd": cwd, "runtime": "demo",
+    })
+    .to_string();
+    let (code, text) = http_post(port, "/runs", &body);
+    assert_eq!(code, 400, "{text}");
+    assert!(text.contains("checks.cfg"), "{text}");
+
+    let body = serde_json::json!({
+        "objective": "看现状", "template": "investigation", "cwd": cwd, "runtime": "gpt",
+    })
+    .to_string();
+    let (code, text) = http_post(port, "/runs", &body);
+    assert_eq!(code, 400, "{text}");
+    assert!(text.contains("未知执行器"), "{text}");
+
+    let body = serde_json::json!({
+        "objective": "看现状", "template": "investigation",
+        "cwd": dir.path().join("missing").to_string_lossy(), "runtime": "demo",
+    })
+    .to_string();
+    let (code, text) = http_post(port, "/runs", &body);
+    assert_eq!(code, 400, "{text}");
+    assert!(text.contains("工作目录不存在"), "{text}");
+
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 页面「新建运行」→ 自动拉起 driver → 放行 → 验收的完整闭环。
+#[test]
+fn m16_web_create_run_driver_completes_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a7.db");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (port, shutdown) = start_server_with_driver(
+        &db,
+        Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_a7gent"))),
+    );
+
+    let body = serde_json::json!({
+        "objective": "从页面跑完整条流程",
+        "template": "investigation",
+        "cwd": workspace.to_string_lossy(),
+        "runtime": "demo",
+    })
+    .to_string();
+    let (code, text) = http_post(port, "/runs", &body);
+    assert_eq!(code, 201, "{text}");
+    let created: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(created["driver"], "started", "{text}");
+    let run_id = created["run_id"].as_str().expect("run_id").to_string();
+
+    let snap = || -> serde_json::Value {
+        let (_, text) = http_get(port, &format!("/runs/{run_id}/snapshot"));
+        serde_json::from_str(&text).unwrap()
+    };
+    let wait_for = |predicate: &dyn Fn(&serde_json::Value) -> bool, what: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let snap = snap();
+            if predicate(&snap) {
+                return snap;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "等待超时：{what}；最后快照: {snap}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // 演示执行器跑到人工门禁。
+    let snap = wait_for(
+        &|snap| {
+            snap["state"] == "blocked"
+                && snap["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|task| task["state"] == "awaiting_input")
+        },
+        "Run 停在人工门禁",
+    );
+    let awaiting = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["state"] == "awaiting_input")
+        .unwrap();
+    let task_id = awaiting["task_id"].as_str().unwrap();
+
+    let body = serde_json::json!({ "task_id": task_id }).to_string();
+    let (code, text) = http_post(port, &format!("/runs/{run_id}/approve"), &body);
+    assert_eq!(code, 200, "{text}");
+
+    wait_for(&|snap| snap["state"] == "reviewing", "Run 进入待验收");
+
+    let (code, text) = http_post(port, &format!("/runs/{run_id}/accept"), "{}");
+    assert_eq!(code, 200, "{text}");
+    wait_for(&|snap| snap["state"] == "accepted", "Run 验收完成");
+
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 }

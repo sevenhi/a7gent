@@ -1396,6 +1396,17 @@ impl Store {
         }
     }
 
+    pub fn run_objective(&self, run_id: RunId) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT objective FROM runs WHERE id = ?1",
+                params![run_id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
     pub fn load_plan(&self, run_id: RunId) -> StoreResult<Option<Plan>> {
         let header: Option<(String, String, i64, i64)> = self
             .conn

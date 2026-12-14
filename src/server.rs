@@ -7,11 +7,14 @@
 
 use crate::domain::{RunId, TaskState};
 use crate::store::{Store, StoreError};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// 并发连接数上限：超限的连接直接拒绝。
 const MAX_CONNECTIONS: usize = 64;
@@ -26,6 +29,9 @@ pub struct ServerConfig {
     /// 非回环地址上是否允许写操作（会驱动真实 Agent 执行命令）。
     /// 默认 false：只有显式开启才能远程下发操作。
     pub allow_remote_writes: bool,
+    /// 页面「新建运行」后用来拉起执行进程的 a7gent 可执行文件。
+    /// `None` 表示只建 Run 不自动执行（测试与非安装态）。
+    pub driver: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -34,6 +40,7 @@ impl Default for ServerConfig {
             bind: "127.0.0.1:7777".to_string(),
             db_path: PathBuf::from("a7gent.db"),
             allow_remote_writes: false,
+            driver: None,
         }
     }
 }
@@ -74,6 +81,8 @@ pub fn serve_with_registries(
         bind_host: host.to_string(),
         mailbox,
         cancels,
+        driver: config.driver,
+        drivers: Mutex::new(HashMap::new()),
         connections: Arc::new(AtomicUsize::new(0)),
     });
     loop {
@@ -152,6 +161,10 @@ pub struct ServerCtx {
     pub bind_host: String,
     pub mailbox: crate::executor::MailboxRegistry,
     pub cancels: crate::executor::CancelRegistry,
+    /// 拉起执行进程用的可执行文件；`None` 时只有控制面，不自动执行。
+    pub driver: Option<PathBuf>,
+    /// 每个 Run 目前由本服务拉起的执行进程（`serve --worker`）。
+    pub drivers: Mutex<HashMap<RunId, std::process::Child>>,
     /// 当前并发连接数。
     pub connections: Arc<AtomicUsize>,
 }
@@ -193,7 +206,10 @@ fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
     // DNS rebinding 下可被跨源枚举。`/runs/` 子路径与列表端点一起纳入校验，忽略
     // `/health` 与静态页面。
     if request.method.as_str() == "GET"
-        && (path == "/runs" || path == "/devices" || path.starts_with("/runs/"))
+        && (path == "/runs"
+            || path == "/devices"
+            || path == "/config"
+            || path.starts_with("/runs/"))
         && !validate_get_origin(&request, ctx)
     {
         return respond_json_status(
@@ -226,6 +242,8 @@ fn handle(mut stream: TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
             include_str!("../web/style.css"),
         ),
         ("GET", "/runs") => list_runs(&mut stream, &ctx.db_path),
+        ("GET", "/config") => server_config(&mut stream, ctx),
+        ("POST", "/runs") => create_run(&mut stream, ctx, &request),
         ("GET", "/devices") => devices(&mut stream, &ctx.db_path),
         ("POST", p) if p.starts_with("/runs/") => write_action(&mut stream, ctx, &request, p),
         ("GET", p) if p.starts_with("/runs/") && p.ends_with("/device") => {
@@ -368,24 +386,27 @@ fn respond_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
-/// 处理 POST /runs/{id}/{action}。
-fn write_action(
+/// 写端点的公共守卫：来源、Host、内容类型与写权限。
+///
+/// 会驱动真实 Agent 执行命令的端点（控制操作、新建运行）都必须先过这一关。
+/// 返回 `Ok(false)` 表示已经回复了拒绝响应。
+fn guard_write(
     stream: &mut TcpStream,
     ctx: &ServerCtx,
     request: &Request,
-    path: &str,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     // 来源校验：写端点会驱动真实 Agent 执行命令，不能接受任意来源。
     // Origin 存在时必须与 Host 一致（浏览器跨站请求会带上外源 Origin）；
     // 同源 curl / 测试客户端不带 Origin，允许。
     if let Some(origin) = &request.origin {
         let expected_host = request_host(request);
         if !origin_is_same(origin, &expected_host) {
-            return respond_json_status(
+            respond_json_status(
                 stream,
                 403,
                 serde_json::json!({ "ok": false, "error": "拒绝跨站写请求" }),
-            );
+            )?;
+            return Ok(false);
         }
     }
     // 回环绑定（默认本地模式）：Host 还必须是回环主机名/地址或与 `--bind` 的主机一致。
@@ -393,11 +414,12 @@ fn write_action(
     // 127.0.0.1 时两者相同，写端点就对浏览器开放了。
     // 非回环绑定 + `--allow-remote-writes` 时无法用回环规则判断，保持上面的 Origin == Host 校验。
     if ctx.bind_is_loopback && !host_is_loopback_or_bind(&request_host(request), &ctx.bind_host) {
-        return respond_json_status(
+        respond_json_status(
             stream,
             403,
             serde_json::json!({ "ok": false, "error": "写请求的 Host 不是本机地址" }),
-        );
+        )?;
+        return Ok(false);
     }
     // 内容类型必须是 JSON：浏览器"简单请求"（text/plain）不允许触发写操作。
     let is_json = request
@@ -405,21 +427,36 @@ fn write_action(
         .as_deref()
         .is_some_and(|ct| ct.split(';').next().unwrap_or("").trim() == "application/json");
     if !is_json {
-        return respond_json_status(
+        respond_json_status(
             stream,
             415,
             serde_json::json!({ "ok": false, "error": "写请求要求 Content-Type: application/json" }),
-        );
+        )?;
+        return Ok(false);
     }
     if !ctx.writes_allowed() {
-        return respond_json_status(
+        respond_json_status(
             stream,
             403,
             serde_json::json!({
                 "ok": false,
                 "error": "写操作已禁用：服务监听在非回环地址，需显式加 --allow-remote-writes"
             }),
-        );
+        )?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// 处理 POST /runs/{id}/{action}。
+fn write_action(
+    stream: &mut TcpStream,
+    ctx: &ServerCtx,
+    request: &Request,
+    path: &str,
+) -> std::io::Result<()> {
+    if !guard_write(stream, ctx, request)? {
+        return Ok(());
     }
 
     let rest = path.trim_start_matches("/runs/");
@@ -521,6 +558,13 @@ fn write_action(
 
     match result {
         Ok(command) => {
+            // 放行/继续/验收后确保有执行进程接着跑；worker 已在跑时这里不会重复拉起。
+            if matches!(
+                action,
+                "approve" | "accept" | "resume" | "wake" | "approve_reproduction"
+            ) {
+                let _ = ctx.ensure_driver(run_id);
+            }
             // 回传操作后的真实状态，便于调用方确认写操作生效。
             respond_json_status(
                 stream,
@@ -692,10 +736,312 @@ fn list_runs(stream: &mut TcpStream, db: &PathBuf) -> std::io::Result<()> {
             serde_json::json!({
                 "run_id": id.to_string(),
                 "state": store.run_state(id).ok().flatten(),
+                "objective": store.run_objective(id).ok().flatten(),
             })
         })
         .collect();
     respond_json(stream, serde_json::json!({ "runs": items }))
+}
+
+/// GET /config：页面「新建运行」表单需要的默认值与本机能力。
+fn server_config(stream: &mut TcpStream, ctx: &ServerCtx) -> std::io::Result<()> {
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    respond_json(
+        stream,
+        serde_json::json!({
+            "cwd": cwd,
+            "templates": ["investigation", "bug-fix", "feature"],
+            "providers": {
+                "demo": true,
+                "codex": provider_on_path("codex"),
+                "claude": provider_on_path("claude"),
+            },
+            "driver": ctx.driver.is_some(),
+        }),
+    )
+}
+
+/// POST /runs：页面上的「新建运行」。
+///
+/// 建 Run 与批准计划是同一个动作（等价 CLI `run <template> "..." --yes`）：
+/// 用户点「创建并开始」即认可模板生成的计划。随后由本服务拉起 `serve --worker`
+/// 驱动该 Run，页面只负责放行 / 验收等控制操作。
+fn create_run(stream: &mut TcpStream, ctx: &ServerCtx, request: &Request) -> std::io::Result<()> {
+    if !guard_write(stream, ctx, request)? {
+        return Ok(());
+    }
+    let body: serde_json::Value = if request.body.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(&request.body) {
+            Ok(v) => v,
+            Err(_) => return respond(stream, 400, "text/plain", "invalid json body"),
+        }
+    };
+
+    let objective = body
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if objective.is_empty() {
+        return respond_json_status(
+            stream,
+            400,
+            serde_json::json!({ "ok": false, "error": "目标不能为空" }),
+        );
+    }
+    if objective.chars().count() > 2000 {
+        return respond_json_status(
+            stream,
+            400,
+            serde_json::json!({ "ok": false, "error": "目标过长（上限 2000 字）" }),
+        );
+    }
+    let template = body
+        .get("template")
+        .and_then(|v| v.as_str())
+        .unwrap_or("investigation")
+        .trim()
+        .to_string();
+    if !matches!(
+        template.as_str(),
+        "investigation" | "bug-fix" | "bugfix" | "feature"
+    ) {
+        return respond_json_status(
+            stream,
+            400,
+            serde_json::json!({ "ok": false, "error": format!("未知模板: {template}") }),
+        );
+    }
+    let provider = body
+        .get("runtime")
+        .and_then(|v| v.as_str())
+        .unwrap_or("demo")
+        .trim();
+    let provider = match provider {
+        "" | "demo" => "demo",
+        "codex" => "codex",
+        "claude" => "claude",
+        other => {
+            return respond_json_status(
+                stream,
+                400,
+                serde_json::json!({ "ok": false, "error": format!("未知执行器: {other}") }),
+            )
+        }
+    };
+    if provider != "demo" && !provider_on_path(provider) {
+        return respond_json_status(
+            stream,
+            409,
+            serde_json::json!({
+                "ok": false,
+                "error": format!("未找到 {provider} CLI；先安装并登录，或改用演示执行器"),
+            }),
+        );
+    }
+
+    let cwd = body
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let workspace = match cwd.canonicalize() {
+        Ok(path) if path.is_dir() => path,
+        Ok(path) => {
+            return respond_json_status(
+                stream,
+                400,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("工作目录不是目录: {}", path.display()),
+                }),
+            )
+        }
+        Err(e) => {
+            return respond_json_status(
+                stream,
+                400,
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("工作目录不存在: {}（{e}）", cwd.display()),
+                }),
+            )
+        }
+    };
+
+    let built = match crate::provision::build_plan(&template, &objective, &workspace) {
+        Ok(built) => built,
+        Err(e) => {
+            return respond_json_status(stream, 400, serde_json::json!({ "ok": false, "error": e }))
+        }
+    };
+    let hits = crate::risk::scan_plan(&built.plan);
+    if !hits.is_empty() {
+        let details: Vec<String> = hits
+            .iter()
+            .map(|hit| format!("{}: {}", hit.rule, hit.detail))
+            .collect();
+        return respond_json_status(
+            stream,
+            400,
+            serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "计划命中危险命令规则，页面不能直接放行；请用 CLI 确认后执行：{}",
+                    details.join("；")
+                ),
+            }),
+        );
+    }
+
+    let mut store = match open(&ctx.db_path) {
+        Ok(s) => s,
+        Err(e) => return respond(stream, 500, "text/plain", &e.to_string()),
+    };
+    let run = match crate::provision::create_run(
+        &mut store,
+        &built.plan,
+        &workspace,
+        provider,
+        built.checks,
+    ) {
+        Ok(run) => run,
+        Err(e) => {
+            return respond_json_status(
+                stream,
+                500,
+                serde_json::json!({ "ok": false, "error": format!("创建 run 失败: {e}") }),
+            )
+        }
+    };
+    // 页面上的「创建并开始」即批准计划；失败时 Run 留在 Draft，不会被驱动。
+    if let Err(e) =
+        crate::engine::Engine::new(&mut store, run).and_then(|mut engine| engine.approve_plan())
+    {
+        return respond_json_status(
+            stream,
+            500,
+            serde_json::json!({ "ok": false, "error": format!("批准计划失败: {e}") }),
+        );
+    }
+    drop(store);
+
+    let mut warning = None;
+    let driver = match ctx.ensure_driver(run) {
+        Ok(true) => "started",
+        Ok(false) => "disabled",
+        Err(e) => {
+            warning = Some(format!("执行进程未启动：{e}"));
+            "failed"
+        }
+    };
+    respond_json_status(
+        stream,
+        201,
+        serde_json::json!({
+            "ok": true,
+            "run_id": run.to_string(),
+            "driver": driver,
+            "warning": warning,
+        }),
+    )
+}
+
+/// `PATH` 上是否存在可执行的 provider CLI。
+fn provider_on_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(name);
+        std::fs::metadata(&candidate)
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
+}
+
+impl ServerCtx {
+    /// 确保该 Run 有一个执行进程。返回是否「现在有进程在跑」：
+    /// `Ok(false)` 表示没有配置 driver（只建 Run 不执行）。
+    ///
+    /// 同一 Run 已有进程时不重复拉起；进程已退出且 Run 未终态时重开。
+    /// 别的进程（例如用户自己起的 worker）持有未过期租约时也不抢。
+    fn ensure_driver(&self, run_id: RunId) -> Result<bool, String> {
+        let Some(exe) = self.driver.as_ref() else {
+            return Ok(false);
+        };
+        let mut drivers = self
+            .drivers
+            .lock()
+            .map_err(|_| "执行进程表锁已损坏".to_string())?;
+        if let Some(child) = drivers.get_mut(&run_id) {
+            match child.try_wait() {
+                Ok(None) => return Ok(true),
+                _ => {
+                    drivers.remove(&run_id);
+                }
+            }
+        }
+
+        let store = open(&self.db_path).map_err(|e| e.to_string())?;
+        if let Some(state) = store.run_state(run_id).map_err(|e| e.to_string())? {
+            if state.is_terminal() {
+                return Ok(false);
+            }
+        }
+        if let Some(lease) = store.lease(run_id).map_err(|e| e.to_string())? {
+            if lease.expires_at_millis > crate::engine::now_millis() {
+                // 已有存活 owner（可能是重启前拉起的 worker），不重复拉起。
+                return Ok(true);
+            }
+        }
+
+        let log_path = driver_log_path(&self.db_path, run_id);
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| format!("打开执行日志 {} 失败: {e}", log_path.display()))?;
+        let log_err = log
+            .try_clone()
+            .map_err(|e| format!("复制执行日志句柄失败: {e}"))?;
+        let child = Command::new(exe)
+            .arg("serve")
+            .arg("--worker")
+            .arg("--db")
+            .arg(&self.db_path)
+            .arg("--run")
+            .arg(run_id.to_string())
+            .arg("--name")
+            .arg("a7gent-web")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
+            // 独立进程组：服务停止或终端关闭时不连带杀掉正在推进的 Run。
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("拉起执行进程失败: {e}"))?;
+        drivers.insert(run_id, child);
+        Ok(true)
+    }
+}
+
+fn driver_log_path(db: &Path, run_id: RunId) -> PathBuf {
+    let dir = db.parent().filter(|path| !path.as_os_str().is_empty());
+    let file = format!("driver-{run_id}.log");
+    match dir {
+        Some(dir) => dir.join(file),
+        None => PathBuf::from(file),
+    }
 }
 
 fn devices(stream: &mut TcpStream, db: &PathBuf) -> std::io::Result<()> {
@@ -802,23 +1148,32 @@ fn snapshot(stream: &mut TcpStream, db: &PathBuf, raw_id: &str) -> std::io::Resu
         _ => serde_json::json!(null),
     };
 
-    // 首屏补空白：只带活动事件（不含状态机迁移），最多 50 条。
+    // 首屏补空白：最近 50 条事件（活动 + 状态机迁移都带上）。
+    // 只给活动会让演示执行器 / 纯状态迁移的 Run 时间线永远空白——用户看到的
+    // 是「还没有活动记录」，但 Run 实际上已经跑完了。
     let recent: Vec<serde_json::Value> = events
         .iter()
-        .filter(|e| e.kind == "task.activity")
         .rev()
         .take(50)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
         .map(|e| {
+            // task.activity 的 detail 在 payload.detail；其余事件的 payload
+            // 本身就是 from/to/reason 这类结构化细节。
+            let detail = if e.kind == "task.activity" {
+                e.payload.get("detail").cloned()
+            } else {
+                Some(e.payload.clone())
+            };
             serde_json::json!({
                 "sequence": e.sequence,
                 "task_id": e.task_id.map(|t| t.to_string()),
                 "ts_millis": e.ts_millis,
+                "kind": e.kind,
                 "activity": e.payload.get("activity"),
                 "summary": e.payload.get("summary"),
-                "detail": slim(&e.payload.get("detail").cloned().unwrap_or(serde_json::Value::Null)),
+                "detail": slim(&detail.unwrap_or(serde_json::Value::Null)),
             })
         })
         .collect();

@@ -16,6 +16,7 @@ fn start_server(db: &std::path::Path) -> u16 {
         bind: format!("127.0.0.1:{port}"),
         db_path: db.to_path_buf(),
         allow_remote_writes: false,
+        driver: None,
     };
     let flag = shutdown.clone();
     std::thread::spawn(move || {

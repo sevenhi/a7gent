@@ -13,9 +13,8 @@ use a7gent::executor::{outcome, Executor, ScriptedExecutor, TaskOutcome};
 use a7gent::filelock::WorkspaceLock;
 use a7gent::plan::TaskSpec;
 use a7gent::runtime::{ProcessEvent, ProcessSink};
-use a7gent::store::{RuntimeSnapshot, Store};
+use a7gent::store::Store;
 use a7gent::supervisor::{lease_ttl_for_plan, RunSupervisor};
-use a7gent::workflow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -424,12 +423,6 @@ fn canonical_workspace(path: Option<&Path>) -> Result<PathBuf, String> {
         .map_err(|e| format!("工作目录 `{}` 无法规范化: {e}", path.display()))
 }
 
-fn deadline_millis_for(plan: &a7gent::plan::Plan) -> i64 {
-    a7gent::engine::now_millis().saturating_add(plan.tasks.iter().fold(0_i64, |acc, task| {
-        acc.saturating_add(task.timeout_secs.saturating_mul(1_000) as i64)
-    }))
-}
-
 fn plan_from_file(path: &Path) -> Result<(a7gent::plan::Plan, String), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("无法读取计划文件 `{}`: {e}", path.display()))?;
@@ -698,30 +691,14 @@ fn execute_plan(
     checks: Option<a7gent::checks::ChecksConfig>,
     options: &RunOptions,
 ) -> Result<RunId, String> {
-    let run = RunId::new();
-    let runtime_snapshot = RuntimeSnapshot {
-        provider: if options.claude {
-            "claude"
-        } else if options.real {
-            "codex"
-        } else {
-            "demo"
-        }
-        .into(),
-        supports_mailbox: false,
-        supports_cancel: options.real || options.claude,
-        checks_cfg_hash: checks.as_ref().map(|c| c.hash()).unwrap_or_default(),
-        checks,
+    let provider = if options.claude {
+        "claude"
+    } else if options.real {
+        "codex"
+    } else {
+        "demo"
     };
-    store
-        .create_run_with_config(
-            run,
-            &plan,
-            RunState::Draft,
-            Some(&workspace),
-            Some(&runtime_snapshot),
-            Some(deadline_millis_for(&plan)),
-        )
+    let run = a7gent::provision::create_run(&mut store, &plan, &workspace, provider, checks)
         .map_err(|e| format!("创建 run 失败: {e}"))?;
     if options.db.is_none() {
         println!("持久化: 内存（此 Run 无法 resume；用 --db 保留）");
@@ -927,6 +904,8 @@ fn serve(args: &[String]) -> ExitCode {
         bind,
         db_path: PathBuf::from(db),
         allow_remote_writes,
+        // 页面「新建运行」后由本服务拉起执行进程（`serve --worker`）。
+        driver: std::env::current_exe().ok(),
     };
     println!("按 Ctrl-C 停止");
     match a7gent::server::serve(config, shutdown) {
@@ -1080,39 +1059,9 @@ fn run_command(args: &[String]) -> Result<(), String> {
             return Err("run 需要 <template> 与 <objective>，或使用 --plan <file>".into());
         };
         // D9/F-3：feature 的项目检查由 workspace 的 checks.cfg 提供，不默认 Cargo。
-        let (mut plan, checks) = if template == "feature" {
-            let loaded = a7gent::checks::load(&workspace)
-                .map_err(|e| format!("加载项目检查配置失败: {e}"))?;
-            let Some(config) = loaded else {
-                return Err(
-                    "run feature 需要项目检查配置：请在 workspace 放一个 checks.cfg，\
-                     或改用 --plan 自定义计划"
-                        .to_string(),
-                );
-            };
-            if let Some((phase, command, hit)) = config.scan_dangerous() {
-                return Err(format!("检查配置 {phase} 命令 {command} {hit}"));
-            }
-            let plan = workflow::feature_with_checks(objective, Some(&config))?;
-            (plan, Some(config))
-        } else if template == "bug-fix" || template == "bugfix" {
-            // 有 checks.cfg 时项目测试命令作为引擎自跑的复现基线；没有时保持
-            // 模板原样（基线由真实 Agent 的命令历史提供）。
-            let loaded = a7gent::checks::load(&workspace)
-                .map_err(|e| format!("加载项目检查配置失败: {e}"))?;
-            if let Some((phase, command, hit)) = loaded.as_ref().and_then(|c| c.scan_dangerous()) {
-                return Err(format!("检查配置 {phase} 命令 {command} {hit}"));
-            }
-            (
-                workflow::bug_fix_with_checks(objective, loaded.as_ref()),
-                loaded,
-            )
-        } else {
-            let Some(plan) = workflow::by_name(template, objective) else {
-                return Err(format!("未知模板: {template}"));
-            };
-            (plan, None)
-        };
+        // 模板构造与 Web「新建运行」共用 `provision::build_plan`，避免两套规则跑偏。
+        let built = a7gent::provision::build_plan(template, objective, &workspace)?;
+        let (mut plan, checks) = (built.plan, built.checks);
         if let Some(secs) = options.task_timeout {
             for task in &mut plan.tasks {
                 task.timeout_secs = secs;

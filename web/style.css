@@ -42,6 +42,22 @@ body {
   display: flex;
   gap: 10px;
   align-items: center;
+  min-width: 0;
+}
+
+#run-select {
+  background: #202634;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 13px;
+  max-width: min(46vw, 560px);
+}
+
+#run-select:focus {
+  outline: 1px solid var(--run);
 }
 
 .muted {
@@ -152,6 +168,11 @@ button.primary {
   background: #202736;
 }
 
+#task-list li.all .all-label {
+  color: var(--muted);
+  font-size: 13px;
+}
+
 #task-list .glyph {
   width: 1em;
   flex: none;
@@ -229,6 +250,11 @@ button.primary {
   align-items: center;
 }
 
+/* `hidden` 属性会被上面的 display:flex 覆盖，必须显式让位。 */
+.pending[hidden] {
+  display: none;
+}
+
 #pending-text {
   flex: 1;
 }
@@ -247,4 +273,101 @@ button.primary {
 }
 .glyph.idle {
   color: var(--muted);
+}
+
+/* ---- 新建运行对话框 ---- */
+
+dialog {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 20px;
+  width: min(600px, calc(100vw - 32px));
+}
+
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+dialog h2 {
+  margin: 0 0 14px;
+  font-size: 16px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+
+.field > span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.field input,
+.field textarea,
+.field select {
+  background: #12151c;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px;
+  font: inherit;
+  width: 100%;
+}
+
+.field textarea {
+  resize: vertical;
+}
+
+.field input:focus,
+.field textarea:focus,
+.field select:focus {
+  outline: 1px solid var(--run);
+}
+
+.grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 0;
+  min-height: 1.6em;
+}
+
+@media (max-width: 760px) {
+  .bar {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .actions {
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
+  .layout {
+    grid-template-columns: 1fr;
+  }
+  .tasks {
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    max-height: 32vh;
+  }
+  .grid2 {
+    grid-template-columns: 1fr;
+  }
 }
