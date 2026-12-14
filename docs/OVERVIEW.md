@@ -14,13 +14,13 @@
 
 | 能力 | 结构 | API | 真实验收与证据指针 |
 | --- | --- | --- | --- |
-| Workflow 模板与任务图 | ✓ `src/workflow.rs`（investigation / bug-fix / feature） | ✓ `run <template>` | 演示执行器：acceptance 46 项；`release.sh` 解包自测跑通至「已验收」。真实模型：E5 两轮失败已定位引擎侧缺陷并修复，待重出包重跑，见下 |
+| Workflow 模板与任务图 | ✓ `src/workflow.rs`（investigation / bug-fix / feature） | ✓ `run <template>` | 演示执行器：acceptance 46 项；`release.sh` 解包自测跑通至「已验收」。真实模型：E5 已通过（候选包 `d537f88c`，三模板均「已验收」），见下 |
 | 计划导出与示例 | ✓ `run --print-plan-json`；`examples/` 三套模板计划 + 非 Rust Python 项目 | ✓ 导出 JSON 直接喂 `run --plan` | `print_plan_json_exports_template_plan`、`print_plan_json_rejects_plan_file`；Python 示例的 `compileall` / `unittest` 手工实测通过 |
 | 门禁求值（产物 / diff / 复现 / 人工） | ✓ `src/plan.rs`、`src/engine.rs` | ✓ 状态机内置 | acceptance：`ac4_missing_artifact_blocks_success`、`ac5_reproduction_gate_rejects_unreproducible_fix`、`downstream_receives_upstream_artifacts`；E5 修复回归：`runtime_report_is_registered_under_declared_artifact_kind`（真实回复按任务声明种类登记）、`engine_runs_reproduction_baseline_and_ignores_agent_claim`（基线引擎自跑，Agent 谎报无效） |
 | 单一执行循环 + 真实并行 | ✓ 串行/并行共用波次驱动循环 | ✓ `--parallel <n>` | `src/engine/tests/differential.rs` 串行/并行差分测试；`parallel_diff_gate_works_without_initial_commit` |
 | 状态持久化与恢复 | ✓ `src/store.rs` + `src/migrations.rs`（SCHEMA_VERSION 10） | ✓ `run --db` / `resume` / `show` | `dual_process_resume_dispatches_only_once`、`b3_pause_then_resume_completes`、`cli_resume_continues_after_stopping_at_human_gate` |
 | 执行所有权（租约 / generation / 文件锁） | ✓ lease、WorkspaceLock、RunSupervisor | ✓ `resume` / `serve --worker` | 双进程 resume 只派发一次；`worker_resumes_existing_run_without_creating_a_new_one`；返工后租约持有者不被自己 fence 出局（`renew_owned_adopts_current_generation_after_in_place_bump`、`cli_bug_fix_rework_survives_lease_generation_bump`） |
-| Agent 运行时（Codex / Claude Code） | ✓ parser + 录制 fixture | ✓ `--real` / `--claude` | adapter_contract 15 项（含 fixture 回放）；CLI 缺失探测见 `real_without_provider_cli_errors_instead_of_demo_fallback`。真实模型：E5 两轮 provider 全程健康，失败均在引擎侧，已修复待重跑 |
+| Agent 运行时（Codex / Claude Code） | ✓ parser + 录制 fixture | ✓ `--real` / `--claude` | adapter_contract 15 项（含 fixture 回放）；CLI 缺失探测见 `real_without_provider_cli_errors_instead_of_demo_fallback`。真实模型：E5 已通过（codex-cli 0.177.4，三模板均「已验收」） |
 | 事件流 SSE | ✓ `src/server.rs` `stream_events` | ✓ `GET /runs/{id}/events` | `m15_sse_last_event_id_wins_over_after_and_replays_only_increment`、`m15_sse_without_cursor_starts_from_tail`、`m15_slow_subscriber_does_not_block_other_connections`（真实 TCP） |
 | 事件分页与保留水位 | ✓ `Store::events_page` / `enforce_event_watermark` 同事务归档 | ✓ `GET /runs/{id}/events/page`、`--event-watermark` | `m15_events_page_cursor_walks_the_whole_log`、`m15_requests_below_watermark_get_410_with_archive_reference`、`m15_huge_cursor_returns_empty_without_wrapping`；store 归档/翻页 3 项测试 |
 | Web UI | ✓ `web/`（零依赖） | ✓ `GET /` | HTTP 集成：`bug_fix_through_http_middle_gate_completes`、`feature_through_http_middle_gate_completes`。真实浏览器：`tests/browser/`（0.5.0 进仓，执行结果见下） |
@@ -37,14 +37,22 @@
 
 ### E5 真实模型纵向
 
-环境恢复后已跑两轮（2026-12-11，干净 Ubuntu 24.04 机器，codex-cli 0.177.0）：
-两轮（候选包 `dc345f39…` 与 `c2e56b96…`）三模板均 Failed，但均为**引擎侧缺陷**而非环境——
-缺陷 1：模板产物门禁用语义化 kind（`investigation_report` 等），真实适配器只产 `report`，
-全等匹配下分析任务必然失败；缺陷 2：复现基线依赖 Agent 命令的裸退出码，
-Agent 用 `; echo $?` 即可抹掉。两者已修复（见 CHANGELOG 0.5.0 Fixed 与
-`docs/e5-results/2026-12-11-ubuntu2404-clean-c2e56b96/` 的结果报告），回归测试进 lib。
-恢复步骤见 [`docs/e5-scripts/README.md`](e5-scripts/README.md)；结果归档到 `docs/e5-results/`。
-在 E5 闭环前，0.5.0 属于**条件收口（带欠账）**，打 tag 须显式确认（M15' D8）。
+**已通过（2026-12-14，候选包 `d537f88c…af9b0a`，干净 Ubuntu 24.04 机器，codex-cli 0.177.4）。**
+三条纵向全部到达终态「已验收」：
+
+| 模板 | Run | 关键验证点 |
+| --- | --- | --- |
+| investigation | run-af1b90b5 | 产物门禁（`investigation_report` / `conclusion`）通过 |
+| bug-fix | run-0f173d88 | 引擎自跑基线（修复前 unittest 失败 → 修复后通过），diff 门禁取证 |
+| feature | run-7b8c9823 | `safe_div` + 5 个新用例全过，`checks.cfg` 冻结哈希落库 |
+
+证据归档 `docs/e5-results/2026-12-14-ubuntu2404-clean-d537f88c/`，前两轮失败证据保留作对照。
+前两轮（`dc345f39…` / `c2e56b96…`，均 Failed）暴露的三个引擎侧缺陷已修复并回归：
+产物 kind 断链、复现基线依赖 Agent 裸退出码、返工后租约世代过期（见 CHANGELOG 0.5.0 Fixed）。
+遗留观察（不阻断）：① bug-fix 首跑出现过一次 codex 进程瞬时退出（重跑未复现），
+建议后续给 `codex exec` 传 `approval_policy="never"`，并评估进程级失败重试；
+② 无 `checks.cfg` 的项目仍走「从 Agent 命令推导基线」的旧路径。
+E5 已闭环，0.5.0 按 D9 收口；打 tag 与 GitHub Release 须用户显式确认。
 
 ## 文档索引
 
@@ -60,7 +68,7 @@ Agent 用 `; echo $?` 即可抹掉。两者已修复（见 CHANGELOG 0.5.0 Fixed
 | [docs/a7gent-plan-2026-12-07.html](a7gent-plan-2026-12-07.html) | 开发阶段 | 代码深度评审与后续路线 |
 | [docs/PLAN-v1.html](PLAN-v1.html) / [评测记录](PLAN-v1-REVIEW.html) | 开发阶段 | 架构总纲草案与评审 |
 | [docs/ANALYSIS-loopforge-codexhost.html](ANALYSIS-loopforge-codexhost.html) | 开发阶段 | 外部项目分析与取舍依据 |
-| [docs/e5-scripts/README.md](e5-scripts/README.md) | 开发阶段 | E5 恢复执行步骤（当前：阻塞（环境）） |
+| [docs/e5-scripts/README.md](e5-scripts/README.md) | 已闭环 | E5 恢复执行步骤（2026-12-14 通过；保留供复跑） |
 
 文档约定：新文档一律用 Markdown（GitHub 可直接阅读）；`docs/` 下存量 HTML 开发文档维持原样。
 「开发阶段」文档（里程碑执行方案、评审记录、架构草案、E5 脚本）在正式发布时移到

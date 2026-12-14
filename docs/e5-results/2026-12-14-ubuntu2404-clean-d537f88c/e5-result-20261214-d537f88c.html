@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>E5 验收结果（候选包 d537f88c）— a7gent 0.5.0（2026-12-14）</title>
+<style>
+  body{font-family:-apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif;max-width:960px;margin:32px auto;padding:0 20px;line-height:1.65;color:#222}
+  h1{border-bottom:2px solid #ddd;padding-bottom:8px}
+  h2{margin-top:32px;color:#0a4}
+  code{background:#f4f4f4;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;font-size:92%}
+  pre{background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:10px 14px;overflow-x:auto;font-size:88%}
+  table{border-collapse:collapse;width:100%;margin:12px 0}
+  th,td{border:1px solid #ddd;padding:6px 10px;text-align:center}
+  th{background:#f6f6f6}
+  .fail{color:#b00;font-weight:600}
+  .ok{color:#080;font-weight:600}
+  .note{border-left:4px solid #b60;padding:8px 16px;background:#fffbe8;margin:16px 0}
+  .meta{color:#666;font-size:90%}
+</style>
+</head>
+<body>
+<h1>E5 干净机器验收结果 — 候选包 d537f88c</h1>
+<p class="meta">执行日期 2026-12-14 · 产物：a7gent-0.5.0-x86_64-unknown-linux-gnu.tar.gz · SHA256 <code>d537f88c7602ad7093047bfabd7af627d27a1ad85074436f8be044968aaf9b0a</code>（本地实测与 SHA256SUMS 一致，校验 OK）· 构建时间 2026-12-14T01:19:15Z · 对应源码 <code>d94c7e9 fix(m15): E5 第二轮返工——真实运行产物 kind 对齐、复现基线引擎自跑</code> 等</p>
+
+<h2>结论：<span class="ok">E5 通过</span></h2>
+<p>三条真实模型纵向全部到达终态<strong>「已验收」</strong>。此前两轮报告的两个缺陷均确认修复：产物 kind 断链已由引擎把 agent 最终消息按任务所需 kind 落受管存储解决；复现基线改为引擎自跑 checks.cfg 的测试命令，不再依赖 agent 命令的裸退出码。按 §8 口径「全部勾选 → E5 通过，0.5.0 可按 D9 收口（打 tag 仍需用户确认）」。</p>
+
+<h2>三条纵向结果</h2>
+<table>
+<tr><th>模板</th><th>Run</th><th>终态</th><th>要点</th></tr>
+<tr><td>investigation</td><td>run-af1b90b5</td><td class="ok">已验收</td><td>调查现状 / 汇总结论均 Succeeded，产物门禁（investigation_report / conclusion）通过</td></tr>
+<tr><td>bug-fix</td><td>run-0f173d88</td><td class="ok">已验收</td><td>六任务全 Succeeded：引擎自跑基线（修复前 unittest 失败→修复后通过，ReproductionChanged 生效）；<code>sub</code> 恢复 <code>a - b</code>，diff 门禁取证 2 项；真实模型一次通过，<strong>未触发返工</strong></td></tr>
+<tr><td>feature</td><td>run-7b8c9823</td><td class="ok">已验收</td><td>六任务全 Succeeded；<code>safe_div</code> 已实现（除零返回 None）并新增 5 个用例，unittest/compileall 全过；<code>checks.cfg</code> 冻结记录在 runs 表 <code>runtime_snapshot</code>（checks_cfg_hash <code>308c241d…</code> + 完整命令快照）</td></tr>
+</table>
+
+<h2>清单观察点逐项核对</h2>
+<h3>§3 investigation</h3>
+<ul>
+<li>✅ 终态 <code>结果: 已验收</code></li>
+<li>✅ 时间线为真实 Agent 活动（会话建立/读码/跑命令/整理结论，无「模拟完成」）</li>
+<li>✅ 产物计数与角色匹配（investigator 产物 1、writer 产物 1）</li>
+</ul>
+<h3>§4 bug-fix</h3>
+<ul>
+<li>✅ 复现任务：基线<strong>前失败</strong>（引擎自跑 <code>python3 -m unittest -q</code>：1 failure，exit 1）→ 修复后<strong>后通过</strong>（ReproductionChanged 生效，复验检查 3 条全过）</li>
+<li>✅ 实施修复产出 diff 门禁证据（产物 2：git_diff + 自述）</li>
+<li>✅ 真实模型一次通过，如实记录「未触发返工」（时间线无 task.rejected / 重派发事件）</li>
+<li>✅ 终态 <code>结果: 已验收</code>，工作区 <code>calc.py</code> 仅一行改动（<code>a + b</code> → <code>a - b</code>），独立审查 LGTM</li>
+</ul>
+<h3>§5 feature</h3>
+<ul>
+<li>✅ <code>checks.cfg</code> 冻结：runs 表 <code>runtime_snapshot.checks_cfg_hash = 308c241d911eae36267b4647747f5d49626edcae6d20a5b84899a913ca9671f3</code>，含 test/lint 完整命令快照（注：冻结记录存于 db 的 runtime_snapshot，不在时间线事件里）</li>
+<li>✅ 实现任务检查 <code>python3 -m unittest -q</code> + <code>python3 -m compileall -q</code> 引擎执行通过（检查 2）</li>
+<li>✅ 终态 <code>结果: 已验收</code></li>
+<li>✅ <code>ws/calc.py</code> 出现 <code>safe_div</code>（除零返回 None），配套 5 个新用例全过</li>
+</ul>
+
+<h2>遗留观察（不阻断，如实记录）</h2>
+<div class="note">
+<p><strong>1. bug-fix 首次尝试出现过一次瞬时崩溃（重跑未复现）。</strong>第一次 bug-fix run（run-3d4e19ab，日志与 db 已被重跑覆盖，仅存过程摘录）在「定位根因」任务派发后 codex 进程立即退出（exit 1），无任何 agent 活动，失败原因记录为：</p>
+<pre>Agent 进程退出码 Some(1)；最终回复: 无；stderr 尾部: WARNING: This thread is configured
+to ask a human for approval. `codex exec` runs non-interactively and immediately
+rejects approval requests it receives. …</pre>
+<p>手动以相同参数（<code>codex exec --json -s read-only</code>）复测正常；随后原样重跑 bug-fix 六任务全过。判定为<strong>非稳定复现的瞬时故障</strong>，未计入 E5 判定。建议后续关注两点：a7gent 可考虑给 codex exec 传 <code>--config approval_policy="never"</code> 消除审批拒绝路径；「定位根因」类任务 max_attempts=1 无重试，瞬时故障会直接打断整链，可评估对进程级失败增加一次重试。</p>
+</div>
+<div class="note">
+<p><strong>2. 上轮缺陷 2 的根因代码路径仍在（不再被走到）。</strong><code>codex_exec.rs</code> 从 agent 失败命令推导基线的逻辑保留，但 checks.cfg 存在时基线由引擎自跑，主路径不再依赖 agent 命令写法；无 checks.cfg 的项目仍走旧路径，届时旧风险仍在——不阻断本次验收，供后续迭代参考。</p>
+</div>
+
+<h2>安装机环境</h2>
+<table>
+<tr><th>项</th><th>值</th></tr>
+<tr><td>系统</td><td>Ubuntu 24.04，Linux 7.0.0-44-generic x86_64</td></tr>
+<tr><td>glibc</td><td>2.39（≥ 2.36 要求）</td></tr>
+<tr><td>sha256sum -c</td><td class="ok">OK（d537f88c…）</td></tr>
+<tr><td>a7gent --version</td><td>a7gent 0.5.0</td></tr>
+<tr><td>Provider</td><td>codex-cli 0.177.0（--real 实际使用）+ claude 2.1.341</td></tr>
+<tr><td>git / python3</td><td>2.43.0 / 3.12.3</td></tr>
+</table>
+
+<h2>证据清单</h2>
+<pre>evidence/
+├── investigation.log      # §3 完整日志（run-af1b90b5，已验收）
+├── bugfix.log             # §4 完整日志（run-0f173d88，已验收；首次瞬时失败见上文说明）
+├── feature.log            # §5 完整日志（run-7b8c9823，已验收）
+├── show-investigation.txt # a7gent show 三条 Run
+├── show-bugfix.txt
+├── show-feature.txt
+├── install-machine.txt    # sha256 / version / ldd / uname / provider
+├── ws-final-calc.py       # feature 后 calc.py 最终内容（含 safe_div）
+└── ws-final-diff.patch    # 工作区最终 diff（bug-fix + feature 累计改动）</pre>
+<p>另附原始 db：e5-investigation.db、e5-bugfix.db、e5-feature.db（可 <code>a7gent show</code> 复核）。历史两轮失败候选包的证据在 <code>docs/e5-results/2026-12-11-ubuntu2404-clean/</code> 与 <code>…-c2e56b96/</code>，作修复前后对照保留。</p>
+
+<h2>§8 判定</h2>
+<p><strong>全部勾选 → E5 通过。</strong>0.5.0 可按 D9 收口；打 tag 与 GitHub Release 需用户显式确认后执行。</p>
+</body>
+</html>

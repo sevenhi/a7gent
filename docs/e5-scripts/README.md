@@ -1,13 +1,14 @@
-# M14' E5 真实模型纵向 — 阻塞（环境）
+# M14' E5 真实模型纵向 — 已闭环（2026-12-14）
 
 > 0.5.0 候选包（2026-12-14，SHA256 `d537f88c…af9b0a`，E5 第二轮返工 + 返工租约修复后重出）的干净机器验收步骤，
 > 见 [`docs/e5-checklist.md`](../e5-checklist.md)。本文档保留 M14' 的历史步骤与阻塞说明。
 
 ## 状态
 
-**E5 阻塞（环境）。** Provider CLI（codex 0.172.0 / claude 2.1.332）已安装，
-但 `api.openai.com` / `api.anthropic.com` DNS/TLS 不可达。
-不阻塞 E4 判定。
+**已闭环。** 2026-12-14 用候选包 `d537f88c…af9b0a` 在干净 Ubuntu 24.04 机器上
+跑完三模板真实模型纵向（investigation / bug-fix / feature 均「已验收」），
+证据见 [`docs/e5-results/2026-12-14-ubuntu2404-clean-d537f88c/`](../e5-results/2026-12-14-ubuntu2404-clean-d537f88c/)。
+下方步骤保留供复跑。
 
 ## 规格
 
