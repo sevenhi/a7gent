@@ -46,7 +46,7 @@
 | bug-fix | run-538b0b2f | 时间线出现引擎自跑基线 `复现基线: python3 -m unittest -q · 失败（缺陷已复现）`，修复后复验通过 |
 | feature | run-f015a630 | `safe_div`（含 0.0 / -0.0 处理）+ 新用例全过，`checks.cfg` 冻结哈希落库 |
 
-证据归档 `docs/e5-results/2026-12-14-ubuntu2404-clean-2e649151/`；
+证据归档 `docs/archive/e5-results/2026-12-14-ubuntu2404-clean-2e649151/`；
 第三轮（`d537f88c`）同样通过，但终审复审返工（drive 后租约同步）后重出包，以第四轮为准。
 更早两轮（`dc345f39…` / `c2e56b96…`，均 Failed）暴露的三个引擎侧缺陷已修复并回归：
 产物 kind 断链、复现基线依赖 Agent 裸退出码、返工后租约世代过期（见 CHANGELOG 0.5.0 Fixed）。
@@ -62,18 +62,18 @@ E5 已闭环，0.5.0 按 D9 收口。
 | [README.md](../README.md) | 维护中 | 安装、快速开始、接口与安全模型摘要 |
 | [CHANGELOG.md](../CHANGELOG.md) | 维护中 | 版本变更（Keep a Changelog） |
 | [docs/OVERVIEW.md](OVERVIEW.md) | 维护中 | 本文：能力矩阵、文档索引、发布流程 |
-| [docs/M15-EXECUTION-PLAN-2026-12-11.html](M15-EXECUTION-PLAN-2026-12-11.html) | 开发阶段 | M15' 开箱与发布准备（D1–D9、逐切片与验收映射） |
-| [docs/M14-EXECUTION-PLAN-2026-12-10.html](M14-EXECUTION-PLAN-2026-12-10.html) | 开发阶段 | M14' 常驻 owner + 可信交付 + UI 闭环 |
-| [docs/M13-EXECUTION-PLAN-2026-12-09.html](M13-EXECUTION-PLAN-2026-12-09.html) | 开发阶段 | M13' 执行所有权最小版 + CLI 续跑 |
-| [docs/M12-EXECUTION-PLAN-2026-12-07.html](M12-EXECUTION-PLAN-2026-12-07.html) | 开发阶段 | M12' 单一执行循环收敛 |
-| [docs/a7gent-plan-2026-12-07.html](a7gent-plan-2026-12-07.html) | 开发阶段 | 代码深度评审与后续路线 |
-| [docs/PLAN-v1.html](PLAN-v1.html) / [评测记录](PLAN-v1-REVIEW.html) | 开发阶段 | 架构总纲草案与评审 |
-| [docs/ANALYSIS-loopforge-codexhost.html](ANALYSIS-loopforge-codexhost.html) | 开发阶段 | 外部项目分析与取舍依据 |
-| [docs/e5-scripts/README.md](e5-scripts/README.md) | 已闭环 | E5 恢复执行步骤（2026-12-14 通过；保留供复跑） |
+| [docs/archive/M15-EXECUTION-PLAN-2026-12-11.html](archive/M15-EXECUTION-PLAN-2026-12-11.html) | 开发阶段 | M15' 开箱与发布准备（D1–D9、逐切片与验收映射） |
+| [docs/archive/M14-EXECUTION-PLAN-2026-12-10.html](archive/M14-EXECUTION-PLAN-2026-12-10.html) | 开发阶段 | M14' 常驻 owner + 可信交付 + UI 闭环 |
+| [docs/archive/M13-EXECUTION-PLAN-2026-12-09.html](archive/M13-EXECUTION-PLAN-2026-12-09.html) | 开发阶段 | M13' 执行所有权最小版 + CLI 续跑 |
+| [docs/archive/M12-EXECUTION-PLAN-2026-12-07.html](archive/M12-EXECUTION-PLAN-2026-12-07.html) | 开发阶段 | M12' 单一执行循环收敛 |
+| [docs/archive/a7gent-plan-2026-12-07.html](archive/a7gent-plan-2026-12-07.html) | 开发阶段 | 代码深度评审与后续路线 |
+| [docs/archive/PLAN-v1.html](archive/PLAN-v1.html) / [评测记录](archive/PLAN-v1-REVIEW.html) | 开发阶段 | 架构总纲草案与评审 |
+| [docs/archive/ANALYSIS-loopforge-codexhost.html](archive/ANALYSIS-loopforge-codexhost.html) | 开发阶段 | 外部项目分析与取舍依据 |
+| [docs/archive/e5-scripts/README.md](archive/e5-scripts/README.md) | 已闭环 | E5 恢复执行步骤（2026-12-14 通过；保留供复跑） |
 
 文档约定：新文档一律用 Markdown（GitHub 可直接阅读）；`docs/` 下存量 HTML 开发文档维持原样。
-「开发阶段」文档（里程碑执行方案、评审记录、架构草案、E5 脚本）在正式发布时移到
-`docs/archive/`；仓库根只保留 README、CHANGELOG 与 `docs/OVERVIEW.md`。
+0.5.0 发布时已把「开发阶段」文档（里程碑执行方案、评审记录、架构草案、E5 脚本与证据）
+移入 `docs/archive/`；仓库根只保留 README、CHANGELOG 与 `docs/OVERVIEW.md`。
 
 ## 发布流程
 

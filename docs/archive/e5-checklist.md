@@ -1,7 +1,7 @@
 # a7gent 0.5.0 E5 干净机器验收清单
 
 > **状态（2026-12-14）：已通过。** 发布候选包 `2e649151…2a572` 三模板真实模型纵向全部「已验收」
-> （零门禁失败、零返工），证据见 `docs/e5-results/2026-12-14-ubuntu2404-clean-2e649151/`。
+> （零门禁失败、零返工），证据见 `docs/archive/e5-results/2026-12-14-ubuntu2404-clean-2e649151/`。
 > 本清单保留供复跑。
 
 E5 = 在**没有源码仓库、没有 cargo** 的干净机器上，只按发布产物与本文档完成
@@ -9,7 +9,7 @@ E5 = 在**没有源码仓库、没有 cargo** 的干净机器上，只按发布�
 
 - 候选产物：`a7gent-0.5.0-x86_64-unknown-linux-gnu.tar.gz`
 - 校验文件：`SHA256SUMS`（附构建机 glibc、内核、工具链与产物 `ldd` 清单）
-- 判定口径：见 `docs/M15-EXECUTION-PLAN-2026-12-11.html` D8；E5 是 0.5.0 第一条退出标准
+- 判定口径：见 `docs/archive/M15-EXECUTION-PLAN-2026-12-11.html` D8；E5 是 0.5.0 第一条退出标准
 
 ## 0. 前提条件
 
@@ -116,7 +116,7 @@ cd tests/browser && npm install && npm test
 - `sha256sum -c SHA256SUMS` 与 `a7gent --version` 的输出
 - 安装机的 `ldd --version`、`uname -a`
 
-回传后归档到仓库 `docs/e5-results/`，并把 `docs/e5-scripts/README.md` 与
+回传后归档到仓库 `docs/e5-results/`，并把 `docs/archive/e5-scripts/README.md` 与
 `docs/OVERVIEW.md` 的「阻塞（环境）」改为实测结论。
 
 ## 8. 判定
