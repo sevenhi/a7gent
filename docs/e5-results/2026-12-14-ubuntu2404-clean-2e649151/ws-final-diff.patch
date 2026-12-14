@@ -1,0 +1,54 @@
+diff --git a/calc.py b/calc.py
+index c1a0a93..406a8ce 100644
+--- a/calc.py
++++ b/calc.py
+@@ -2,4 +2,11 @@ def add(a, b):
+     return a + b
+ 
+ def sub(a, b):
+-    return a + b
++    return a - b
++
++
++def safe_div(a, b):
++    """返回 a / b；当 b == 0（含 0.0、-0.0、Decimal 零）时返回 None。"""
++    if b == 0:
++        return None
++    return a / b
+diff --git a/test_calc.py b/test_calc.py
+index 1324e28..6502c3c 100644
+--- a/test_calc.py
++++ b/test_calc.py
+@@ -1,6 +1,7 @@
+ import unittest
++from decimal import Decimal
+ 
+-from calc import add, sub
++from calc import add, sub, safe_div
+ 
+ 
+ class CalcTest(unittest.TestCase):
+@@ -10,6 +11,23 @@ class CalcTest(unittest.TestCase):
+     def test_sub(self):
+         self.assertEqual(sub(5, 3), 2)
+ 
++    def test_safe_div_normal(self):
++        self.assertEqual(safe_div(6, 3), 2)
++        self.assertEqual(safe_div(-7, 2), -3.5)
++        self.assertEqual(safe_div(5.0, 2), 2.5)
++
++    def test_safe_div_by_int_zero(self):
++        self.assertIsNone(safe_div(1, 0))
++        self.assertIsNone(safe_div(0, 0))
++
++    def test_safe_div_by_float_zero(self):
++        self.assertIsNone(safe_div(1, 0.0))
++        self.assertIsNone(safe_div(1, -0.0))
++
++    def test_safe_div_by_decimal_zero(self):
++        self.assertIsNone(safe_div(Decimal("1"), Decimal("0")))
++        self.assertEqual(safe_div(Decimal("1"), Decimal("2")), Decimal("0.5"))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

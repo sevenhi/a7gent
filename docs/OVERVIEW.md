@@ -14,7 +14,7 @@
 
 | 能力 | 结构 | API | 真实验收与证据指针 |
 | --- | --- | --- | --- |
-| Workflow 模板与任务图 | ✓ `src/workflow.rs`（investigation / bug-fix / feature） | ✓ `run <template>` | 演示执行器：acceptance 46 项；`release.sh` 解包自测跑通至「已验收」。真实模型：E5 已通过（候选包 `d537f88c`，三模板均「已验收」），见下 |
+| Workflow 模板与任务图 | ✓ `src/workflow.rs`（investigation / bug-fix / feature） | ✓ `run <template>` | 演示执行器：acceptance 46 项；`release.sh` 解包自测跑通至「已验收」。真实模型：E5 已通过（发布候选包 `2e649151`，三模板均「已验收」），见下 |
 | 计划导出与示例 | ✓ `run --print-plan-json`；`examples/` 三套模板计划 + 非 Rust Python 项目 | ✓ 导出 JSON 直接喂 `run --plan` | `print_plan_json_exports_template_plan`、`print_plan_json_rejects_plan_file`；Python 示例的 `compileall` / `unittest` 手工实测通过 |
 | 门禁求值（产物 / diff / 复现 / 人工） | ✓ `src/plan.rs`、`src/engine.rs` | ✓ 状态机内置 | acceptance：`ac4_missing_artifact_blocks_success`、`ac5_reproduction_gate_rejects_unreproducible_fix`、`downstream_receives_upstream_artifacts`；E5 修复回归：`runtime_report_is_registered_under_declared_artifact_kind`（真实回复按任务声明种类登记）、`engine_runs_reproduction_baseline_and_ignores_agent_claim`（基线引擎自跑，Agent 谎报无效） |
 | 单一执行循环 + 真实并行 | ✓ 串行/并行共用波次驱动循环 | ✓ `--parallel <n>` | `src/engine/tests/differential.rs` 串行/并行差分测试；`parallel_diff_gate_works_without_initial_commit` |
@@ -37,22 +37,23 @@
 
 ### E5 真实模型纵向
 
-**已通过（2026-12-14，候选包 `d537f88c…af9b0a`，干净 Ubuntu 24.04 机器，codex-cli 0.177.4）。**
-三条纵向全部到达终态「已验收」：
+**最终通过（2026-12-14 第四轮，候选包 `2e649151…2a572`，与发布二进制一致；干净 Ubuntu 24.04 机器，codex-cli 0.177.4）。**
+三条纵向全部到达终态「已验收」，零门禁失败、零返工：
 
 | 模板 | Run | 关键验证点 |
 | --- | --- | --- |
-| investigation | run-af1b90b5 | 产物门禁（`investigation_report` / `conclusion`）通过 |
-| bug-fix | run-0f173d88 | 引擎自跑基线（修复前 unittest 失败 → 修复后通过），diff 门禁取证 |
-| feature | run-7b8c9823 | `safe_div` + 5 个新用例全过，`checks.cfg` 冻结哈希落库 |
+| investigation | run-04be941f | 两任务全 Succeeded，产物门禁（`investigation_report` / `conclusion`）通过 |
+| bug-fix | run-538b0b2f | 时间线出现引擎自跑基线 `复现基线: python3 -m unittest -q · 失败（缺陷已复现）`，修复后复验通过 |
+| feature | run-f015a630 | `safe_div`（含 0.0 / -0.0 处理）+ 新用例全过，`checks.cfg` 冻结哈希落库 |
 
-证据归档 `docs/e5-results/2026-12-14-ubuntu2404-clean-d537f88c/`，前两轮失败证据保留作对照。
-前两轮（`dc345f39…` / `c2e56b96…`，均 Failed）暴露的三个引擎侧缺陷已修复并回归：
+证据归档 `docs/e5-results/2026-12-14-ubuntu2404-clean-2e649151/`；
+第三轮（`d537f88c`）同样通过，但终审复审返工（drive 后租约同步）后重出包，以第四轮为准。
+更早两轮（`dc345f39…` / `c2e56b96…`，均 Failed）暴露的三个引擎侧缺陷已修复并回归：
 产物 kind 断链、复现基线依赖 Agent 裸退出码、返工后租约世代过期（见 CHANGELOG 0.5.0 Fixed）。
-遗留观察（不阻断）：① bug-fix 首跑出现过一次 codex 进程瞬时退出（重跑未复现），
+遗留观察（不阻断）：① bug-fix 首跑曾出现一次 codex 进程瞬时退出（后续轮次未复现），
 建议后续给 `codex exec` 传 `approval_policy="never"`，并评估进程级失败重试；
 ② 无 `checks.cfg` 的项目仍走「从 Agent 命令推导基线」的旧路径。
-E5 已闭环，0.5.0 按 D9 收口；打 tag 与 GitHub Release 须用户显式确认。
+E5 已闭环，0.5.0 按 D9 收口。
 
 ## 文档索引
 

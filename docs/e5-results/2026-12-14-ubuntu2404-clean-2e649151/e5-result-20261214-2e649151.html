@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>E5 验收结果（候选包 2e649151）— a7gent 0.5.0（2026-12-14 第四轮）</title>
+<style>
+  body{font-family:-apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif;max-width:960px;margin:32px auto;padding:0 20px;line-height:1.65;color:#222}
+  h1{border-bottom:2px solid #ddd;padding-bottom:8px}
+  h2{margin-top:32px;color:#0a4}
+  code{background:#f4f4f4;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;font-size:92%}
+  pre{background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:10px 14px;overflow-x:auto;font-size:88%}
+  table{border-collapse:collapse;width:100%;margin:12px 0}
+  th,td{border:1px solid #ddd;padding:6px 10px;text-align:center}
+  th{background:#f6f6f6}
+  .ok{color:#080;font-weight:600}
+  .meta{color:#666;font-size:90%}
+</style>
+</head>
+<body>
+<h1>E5 干净机器验收结果 — 候选包 2e649151（第四轮）</h1>
+<p class="meta">执行日期 2026-12-14 · 产物：a7gent-0.5.0-x86_64-unknown-linux-gnu.tar.gz · SHA256 <code>2e649151a197eef17d57e84952e445b5e8ac705ae8fc1c6eaba85d09cdf2a572</code>（本地实测与 SHA256SUMS 一致，校验 OK）· 构建时间 2026-12-14T02:31:45Z（glibc 2.36 基线）</p>
+
+<h2>结论：<span class="ok">E5 通过</span></h2>
+<p>三条真实模型纵向全部到达终态<strong>「已验收」</strong>，本轮<strong>零异常</strong>：无门禁失败、无返工、无瞬时崩溃（第三轮 bug-fix 首试的瞬时 codex 退出本轮未再出现）。本轮返工修复的部分（drive 后租约同步）按约定由服务器侧回归测试覆盖，正常一次通过的 run 不显式走到，未专门构造。</p>
+
+<h2>三条纵向结果</h2>
+<table>
+<tr><th>模板</th><th>Run</th><th>终态</th><th>要点</th></tr>
+<tr><td>investigation</td><td>run-04be941f</td><td class="ok">已验收</td><td>调查现状 / 汇总结论均 Succeeded，产物门禁通过</td></tr>
+<tr><td>bug-fix</td><td>run-538b0b2f</td><td class="ok">已验收</td><td>六任务全 Succeeded；时间线出现指定观察点 <code>复现基线: python3 -m unittest -q · 失败（缺陷已复现）</code>；修复后复验通过（ReproductionChanged 生效）；<code>sub</code> 恢复 <code>a - b</code>；零返工</td></tr>
+<tr><td>feature</td><td>run-f015a630</td><td class="ok">已验收</td><td>六任务全 Succeeded；<code>safe_div</code> 已实现（除零返回 None，含 0.0/-0.0）并新增用例；unittest/compileall 引擎检查通过；<code>checks_cfg_hash</code> 冻结记录存在于 runs 表 runtime_snapshot</td></tr>
+</table>
+
+<h2>观察点核对</h2>
+<ul>
+<li>✅ 三条终态均为 <code>结果: 已验收</code></li>
+<li>✅ bug-fix：基线前失败（引擎自跑 <code>python3 -m unittest -q</code>，exit 1）→ 修复后通过；diff 门禁产物 2；时间线无 task.rejected / 重派发，如实记录「未触发返工」</li>
+<li>✅ feature：<code>ws/calc.py</code> 出现 <code>safe_div</code>（grep 命中）；实现检查 2 条引擎执行通过；<code>checks_cfg_hash</code> 在 runtime_snapshot（与第三轮口径一致）</li>
+<li>✅ 三条时间线均为真实 Agent 活动，无「模拟完成」</li>
+</ul>
+
+<h2>安装机环境</h2>
+<table>
+<tr><th>项</th><th>值</th></tr>
+<tr><td>系统</td><td>Ubuntu 24.04，Linux 7.0.0-44-generic x86_64</td></tr>
+<tr><td>glibc</td><td>2.39</td></tr>
+<tr><td>sha256sum -c</td><td class="ok">OK（2e649151…）</td></tr>
+<tr><td>a7gent --version</td><td>a7gent 0.5.0</td></tr>
+<tr><td>Provider</td><td>codex-cli 0.177.0（--real）+ claude 2.1.341</td></tr>
+<tr><td>git / python3</td><td>2.43.0 / 3.12.3</td></tr>
+</table>
+
+<h2>证据清单</h2>
+<pre>evidence/
+├── investigation.log      # run-04be941f（已验收）
+├── bugfix.log             # run-538b0b2f（已验收）
+├── feature.log            # run-f015a630（已验收）
+├── show-investigation.txt # a7gent show 三条 Run
+├── show-bugfix.txt
+├── show-feature.txt
+├── install-machine.txt    # sha256 / version / ldd / uname / provider
+├── ws-final-calc.py       # feature 后 calc.py 最终内容（含 safe_div）
+└── ws-final-diff.patch    # 工作区最终 diff</pre>
+<p>另附原始 db：e5-investigation.db、e5-bugfix.db、e5-feature.db。历史轮次证据：第三轮 <code>…-d537f88c/</code>、失败候选包对照 <code>2026-12-11-ubuntu2404-clean{,-c2e56b96}/</code>。</p>
+
+<h2>§8 判定</h2>
+<p><strong>全部勾选 → E5 通过。</strong>0.5.0 可按 D9 收口；打 tag 与 GitHub Release 需用户显式确认后执行。</p>
+</body>
+</html>
